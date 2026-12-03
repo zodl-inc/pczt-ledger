@@ -24,6 +24,35 @@ fn device_caps_thresholds() {
     let full = DeviceCaps::from_version(3, 9, 2);
     assert!(full.pczt());
     assert!(full.ironwood());
+    assert!(!full.account_extension());
+    assert!(!full.user_address_extension());
+
+    let account_only = DeviceCaps::from_version(3, 10, 0);
+    assert!(account_only.account_extension());
+    assert!(!account_only.user_address_extension());
+
+    let both = DeviceCaps::from_version(3, 11, 0);
+    assert!(both.account_extension());
+    assert!(both.user_address_extension());
+}
+
+/// Every released version from v3.9.3 gets its own set by exact match, the
+/// v3.6.0–v3.9.2 line shares the oldest, and any other version from v3.9.3 up
+/// — unreleased in between, or above the pin — gets none.
+#[test]
+fn every_released_version_maps_to_its_set() {
+    let set = |v: (u8, u8, u8)| DeviceCaps::from_version(v.0, v.1, v.2).bounds();
+    assert_eq!(set((3, 6, 0)), Some(DeviceBounds::V3_9_2));
+    assert_eq!(set((3, 9, 2)), Some(DeviceBounds::V3_9_2));
+    assert_eq!(set((3, 9, 3)), Some(DeviceBounds::V3_9_3));
+    assert_eq!(set((3, 9, 4)), Some(DeviceBounds::V3_9_4));
+    assert_eq!(set((3, 10, 0)), Some(DeviceBounds::V3_10_0));
+    assert_eq!(set((3, 11, 0)), Some(DeviceBounds::V3_10_0));
+    assert_eq!(set((3, 11, 1)), Some(DeviceBounds::V3_11_1));
+    assert_eq!(set(FIRMWARE_PIN), Some(DeviceBounds::V3_11_1));
+    for unknown in [(3, 9, 5), (3, 10, 1), (3, 11, 3), (3, 12, 0), (4, 0, 0)] {
+        assert_eq!(set(unknown), None, "{unknown:?}");
+    }
 }
 
 #[test]
@@ -179,6 +208,8 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
         ("3.9.2", DeviceBounds::V3_9_2),
         ("3.9.3", DeviceBounds::V3_9_3),
         ("3.9.4", DeviceBounds::V3_9_4),
+        ("3.10.0", DeviceBounds::V3_10_0),
+        ("3.11.1", DeviceBounds::V3_11_1),
         ("most restrictive", DeviceBounds::MOST_RESTRICTIVE),
         ("most permissive", DeviceBounds::MOST_PERMISSIVE),
     ] {
@@ -253,18 +284,21 @@ fn the_fallback_bounds_bracket_every_real_set() {
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
         DeviceBounds::V3_9_4,
+        DeviceBounds::V3_10_0,
+        DeviceBounds::V3_11_1,
     ];
     let most = DeviceBounds::MOST_PERMISSIVE;
     let strictest = DeviceBounds::MOST_RESTRICTIVE;
 
     /// A count's name and how to read it off a bounds set.
     type Count = (&'static str, fn(&DeviceBounds) -> usize);
-    let counts: [Count; 5] = [
+    let counts: [Count; 6] = [
         ("transparent inputs", |b| b.transparent_inputs()),
         ("transparent outputs", |b| b.transparent_outputs()),
         ("Orchard actions", |b| b.orchard_actions()),
         ("Ironwood actions", |b| b.ironwood_actions()),
         ("change outputs", |b| b.change_outputs()),
+        ("declared accounts", |b| b.declared_accounts()),
     ];
     for (what, count) in counts {
         let over_real = real.iter().map(count);
@@ -281,13 +315,34 @@ fn the_fallback_bounds_bracket_every_real_set() {
         strictest.hashed_memo_review(),
         real.iter().all(DeviceBounds::hashed_memo_review)
     );
-    // Likewise a branch: NU7 is known to no real app, so to neither set.
-    assert_eq!(most.nu7_branch(), real.iter().any(DeviceBounds::nu7_branch));
+    // Likewise a branch, the change split, and the review of a zero-valued
+    // output (reviewing it is the stricter answer: it takes a displayed slot).
+    type Flag = (&'static str, fn(&DeviceBounds) -> bool);
+    let permissive_when_true: [Flag; 2] = [
+        ("NU7 branch", DeviceBounds::nu7_branch),
+        ("change split", DeviceBounds::split_change),
+    ];
+    for (what, flag) in permissive_when_true {
+        assert_eq!(flag(&most), real.iter().any(flag), "{what}");
+        assert_eq!(flag(&strictest), real.iter().all(flag), "{what}");
+    }
     assert_eq!(
-        strictest.nu7_branch(),
-        real.iter().all(DeviceBounds::nu7_branch)
+        most.zero_valued_outputs_reviewed(),
+        real.iter().all(DeviceBounds::zero_valued_outputs_reviewed)
     );
-    assert!(!most.nu7_branch());
+    assert_eq!(
+        strictest.zero_valued_outputs_reviewed(),
+        real.iter().any(DeviceBounds::zero_valued_outputs_reviewed)
+    );
+    // The retained budget: absent is unbounded, so the permissive set has none
+    // and the restrictive one the smallest any real app has.
+    assert_eq!(most.retained_shielded_outputs(), None);
+    assert_eq!(
+        strictest.retained_shielded_outputs(),
+        real.iter()
+            .filter_map(DeviceBounds::retained_shielded_outputs)
+            .min()
+    );
 
     for bounds in [most, strictest].iter().chain(real.iter()) {
         assert_eq!(
@@ -295,10 +350,22 @@ fn the_fallback_bounds_bracket_every_real_set() {
             MAX_DISPLAYED_SHIELDED_OUTPUTS
         );
         assert_eq!(bounds.retained_memo_bytes(), MAX_RETAINED_MEMO_BYTES);
-        // One change output on every known version (`is_change_found`).
-        assert_eq!(bounds.change_outputs(), MAX_CHANGE_OUTPUTS);
+        // One change output for a set that does not split change
+        // (`is_change_found`), the split bound for one that does.
+        let expected_change = if bounds.split_change() {
+            MAX_SPLIT_CHANGE_OUTPUTS
+        } else {
+            MAX_CHANGE_OUTPUTS
+        };
+        assert_eq!(bounds.change_outputs(), expected_change);
     }
     assert_eq!(MAX_CHANGE_OUTPUTS, 1);
+    // From v3.10.0 (`src/consts.rs`): six retained, five change notes beside
+    // one recipient, four declared accounts.
+    assert_eq!(MAX_RETAINED_SHIELDED_OUTPUTS, 6);
+    assert_eq!(MAX_SPLIT_CHANGE_OUTPUTS, 5);
+    assert_eq!(MAX_DECLARED_ACCOUNTS, 4);
+    assert_eq!(MAX_TRANSPARENT_CHANGE_OUTPUTS, 1);
     // The budgets are the firmware's, exactly (`src/consts.rs` and
     // `src/parser/pczt.rs` @ `22dc385`).
     assert_eq!(MAX_DISPLAYED_SHIELDED_OUTPUTS, 4);

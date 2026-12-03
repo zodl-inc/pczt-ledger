@@ -3258,10 +3258,10 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
     );
 
     // NU7: a branch this crate's `zcash_protocol` knows and the extractor
-    // accepts for a v6 transaction, but no known app's header parser does
-    // (`zcash_protocol` 0.10.4 without `zcash_unstable = "nu7"`). The plan
-    // builds; validation against the device's bounds refuses it, before any
-    // APDU is queued.
+    // accepts for a v6 transaction, but no app before v3.10.0 parses at the
+    // header (`zcash_protocol` 0.10.4 without `zcash_unstable = "nu7"`). The
+    // plan builds; validation against such a device's bounds refuses it,
+    // before any APDU is queued, and a v3.10.0 or later app's bounds accept it.
     let nu7 = u32::from(BranchId::Nu7);
     assert_eq!(nu7, 0x7719_0AD9);
     let v6 = fixture_v6_ironwood();
@@ -3272,11 +3272,22 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
         DeviceBounds::V3_9_4,
-        DeviceBounds::MOST_PERMISSIVE,
+        DeviceBounds::MOST_RESTRICTIVE,
     ] {
-        let violations = validate_plan(&plan, &bounds).expect_err("no app knows NU7");
+        let violations = validate_plan(&plan, &bounds).expect_err("this app does not know NU7");
         assert!(
             violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu7 }),
+            "{violations:?}"
+        );
+    }
+    for bounds in [
+        DeviceBounds::V3_10_0,
+        DeviceBounds::V3_11_1,
+        DeviceBounds::MOST_PERMISSIVE,
+    ] {
+        let violations = validate_plan(&plan, &bounds).err().unwrap_or_default();
+        assert!(
+            !violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu7 }),
             "{violations:?}"
         );
     }
@@ -3503,10 +3514,19 @@ fn device_bounds_are_derived_from_the_reported_version() {
         DeviceCaps::from_version(3, 9, 4).bounds(),
         Some(DeviceBounds::V3_9_4)
     );
-    // A version above the pin is one this crate has not been checked against:
-    // it is not assumed to keep the raised bounds, and it is not assumed into
-    // the strictest set either. The caller makes that choice.
-    for v in [(3, 9, 5), (3, 10, 0), (4, 0, 0)] {
+    assert_eq!(
+        DeviceCaps::from_version(3, 10, 0).bounds(),
+        Some(DeviceBounds::V3_10_0)
+    );
+    assert_eq!(
+        DeviceCaps::from_version(3, 11, 2).bounds(),
+        Some(DeviceBounds::V3_11_1)
+    );
+    // A version this crate has not been checked against — unreleased between
+    // two known ones, or above the pin — is not assumed to keep the raised
+    // bounds, and it is not assumed into the strictest set either. The caller
+    // makes that choice.
+    for v in [(3, 9, 5), (3, 10, 1), (3, 11, 3), (4, 0, 0)] {
         assert_eq!(
             DeviceCaps::from_version(v.0, v.1, v.2).bounds(),
             None,

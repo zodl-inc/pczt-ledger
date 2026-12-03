@@ -32,16 +32,18 @@ The wallet owns transaction construction, proving, and broadcast.
   `transport-hid` (USB HID via `hidapi`) and `transport-speculos` (TCP to the
   [speculos] emulator). BLE
   embeddings use the frame codec in `framing` directly.
-- **Pinned firmware.** Written against `LedgerHQ/app-zcash` v3.9.4
-  (`1a0f649`), with v3.9.3 (`22dc385`) and v3.9.2 (`0e048bb`) supported
-  through runtime version gating of the device bounds. An app older than
+- **Pinned firmware.** Written against `LedgerHQ/app-zcash` v3.11.2, with
+  v3.11.1, v3.11.0, v3.10.0, v3.9.4 (`1a0f649`), v3.9.3 (`22dc385`) and v3.9.2
+  (`0e048bb`) supported through runtime version gating of the device bounds
+  and of the output extensions (the destination account from v3.10.0, the
+  user address from v3.11.0). An app older than
   v3.6.0 has no PCZT instructions and is refused before a transaction byte is
   sent. v3.9.4 and v3.9.3 share their bounds, and v3.6.0 through v3.9.2 are
   held to v3.9.2's, whose record counts they share. Before v3.9.4 the app
   hashes a memo it cannot show as text with an uninitialized context, so on
   those versions a transaction whose review would show a hashed memo is
   refused, when viewing keys let the host see the memos. An app newer than
-  v3.9.4 is one the crate
+  v3.11.2 is one the crate
   has not been checked against: it is refused before a transaction byte is
   sent unless the caller names the bounds to hold it to
   (`SessionParams::with_unknown_version_bounds`).

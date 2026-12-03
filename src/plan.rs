@@ -48,7 +48,8 @@ use crate::apdu::encode::{
 };
 use crate::limits::{
     hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Section,
-    MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
+    MAX_TRANSPARENT_CHANGE_OUTPUTS, MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID,
+    V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
 
 /// The `common::Global` fields the `PCZT_HEADER` record needs.
@@ -873,6 +874,16 @@ pub struct Plan {
     /// device is the first to count them against its retention budget
     /// ([`crate::limits::DeviceBounds::retained_memo_bytes`]).
     pub(crate) displayed_memos: Option<Vec<(Section, usize, MemoDisplay)>>,
+    /// The zero-valued outputs among [`Self::displayed_shielded_outputs`]:
+    /// those the account's external OVK opens, as `(section, index)`.
+    ///
+    /// An app up to v3.11.0 displays them; from v3.11.1 a zero-valued output
+    /// is a dummy, never decrypted and never shown
+    /// ([`crate::limits::DeviceBounds::zero_valued_outputs_reviewed`]), so
+    /// [`validate_plan`] takes them out of the displayed count and the memo
+    /// budget for such an app. Empty for a plan built without viewing keys,
+    /// which cannot open them.
+    pub(crate) zero_valued_displayed: Vec<(Section, usize)>,
     /// Actions whose `zip32_derivation` was absent and was replaced by a
     /// placeholder so the plan could still be built for validation.
     ///
@@ -925,6 +936,13 @@ impl Plan {
     /// the plan was built without the viewing keys that reveal them.
     pub fn displayed_memos(&self) -> Option<&[(Section, usize, MemoDisplay)]> {
         self.displayed_memos.as_deref()
+    }
+
+    /// The zero-valued outputs counted in [`Self::displayed_shielded_outputs`],
+    /// as `(section, index)`: displayed by an app up to v3.11.0 and never by a
+    /// later one.
+    pub fn zero_valued_displayed_outputs(&self) -> &[(Section, usize)] {
+        &self.zero_valued_displayed
     }
 
     /// The transaction format the plan streams.
@@ -1000,10 +1018,19 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         Err(violations) => violations,
     };
 
+    // An app from v3.11.1 never decrypts a zero-valued output, so the ones the
+    // OVK opens are not on its review; see `Plan::zero_valued_displayed`.
+    let unreviewed: &[(Section, usize)] = if bounds.zero_valued_outputs_reviewed {
+        &[]
+    } else {
+        &plan.zero_valued_displayed
+    };
+    let displayed = plan.displayed_shielded_outputs - unreviewed.len();
+
     let max = bounds.displayed_shielded_outputs;
-    if plan.displayed_shielded_outputs > max {
+    if displayed > max {
         out.push(LimitViolation::TooManyDisplayedShieldedOutputs {
-            got: plan.displayed_shielded_outputs,
+            got: displayed,
             max,
             exact: plan.displayed_count_is_exact(),
         });
@@ -1017,6 +1044,9 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         let max = bounds.retained_memo_bytes;
         let mut retained = 0usize;
         for &(section, index, memo) in memos {
+            if unreviewed.contains(&(section, index)) {
+                continue;
+            }
             let budget = max.saturating_sub(retained);
             match memo {
                 MemoDisplay::Empty => {}
@@ -1049,7 +1079,7 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     // check runs only with them. See `LimitViolation::NoReviewableOutputs`.
     if plan.stream.transparent_outputs.is_empty()
         && plan.shielded_change_outputs == Some(0)
-        && plan.displayed_shielded_outputs == 0
+        && displayed == 0
     {
         out.push(LimitViolation::NoReviewableOutputs);
     }
@@ -1073,10 +1103,67 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         .filter(|o| o.derivation.is_some())
         .count();
     let shielded = plan.shielded_change_outputs;
-    let got = shielded.unwrap_or(0) + transparent;
     let max = bounds.change_outputs;
-    if got > max {
-        out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
+    if bounds.split_change {
+        // From v3.10.0 the shielded parsers no longer share the change flag
+        // with the transparent one: transparent change is one output, never
+        // beside a shielded change note, and shielded change may be split up
+        // to the bound.
+        if transparent > MAX_TRANSPARENT_CHANGE_OUTPUTS {
+            out.push(LimitViolation::TooManyChangeOutputs {
+                got: transparent,
+                max: MAX_TRANSPARENT_CHANGE_OUTPUTS,
+                shielded,
+            });
+        }
+        if let Some(shielded_count) = shielded {
+            if transparent > 0 && shielded_count > 0 {
+                out.push(LimitViolation::TransparentAndShieldedChange {
+                    shielded: shielded_count,
+                });
+            }
+            if shielded_count > max {
+                out.push(LimitViolation::TooManyChangeOutputs {
+                    got: shielded_count,
+                    max,
+                    shielded,
+                });
+            }
+        }
+    } else {
+        let got = shielded.unwrap_or(0) + transparent;
+        if got > max {
+            out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
+        }
+    }
+
+    // The retained-output budget, displayed outputs and change notes together
+    // (`claim_retained_shielded_output`); with the keys the change is counted.
+    if let Some(max) = bounds.retained_shielded_outputs {
+        let got = displayed + shielded.unwrap_or(0);
+        if got > max {
+            out.push(LimitViolation::TooManyRetainedShieldedOutputs { got, max });
+        }
+    }
+
+    // A transaction with no external output shows its change notes instead
+    // (`reveal_self_outputs` at the trailer), so they must fit the displayed
+    // budget; whether every output is change takes the keys to know.
+    let external_transparent = plan
+        .stream
+        .transparent_outputs
+        .iter()
+        .any(|o| o.derivation.is_none());
+    if let Some(shielded_count) = shielded {
+        if !external_transparent
+            && displayed == 0
+            && shielded_count > bounds.displayed_shielded_outputs
+        {
+            out.push(LimitViolation::TooManyRevealedChangeOutputs {
+                got: shielded_count,
+                max: bounds.displayed_shielded_outputs,
+            });
+        }
     }
 
     // A branch this crate knows and the connected app does not; see
@@ -1464,6 +1551,11 @@ pub fn build_plan_with_keys(
             memos.extend(ironwood.displayed_memos);
             memos
         }),
+        zero_valued_displayed: {
+            let mut outputs = orchard.zero_valued_displayed;
+            outputs.extend(ironwood.zero_valued_displayed);
+            outputs
+        },
         missing_zip32,
     })
 }
@@ -1484,6 +1576,9 @@ struct BundleRecords {
     /// The displayed outputs' memos, classified, in action order. Empty when
     /// no viewing keys were supplied.
     displayed_memos: Vec<(Section, usize, MemoDisplay)>,
+    /// The displayed outputs of this bundle that carry no value. Empty when no
+    /// viewing keys were supplied.
+    zero_valued_displayed: Vec<(Section, usize)>,
     missing_zip32: Vec<(Section, usize)>,
 }
 
@@ -1822,6 +1917,9 @@ fn convert_bundle(
             }
             if value != 0 || matches!(recovered, Some(Some(_))) {
                 out.displayed_outputs += 1;
+                if value == 0 {
+                    out.zero_valued_displayed.push((section, index));
+                }
                 // With keys every displayed output was just opened, so its
                 // memo is in hand for the retention budget.
                 if let Some(Some(memo)) = &recovered {

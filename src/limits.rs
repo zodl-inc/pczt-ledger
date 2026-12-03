@@ -12,7 +12,12 @@
 //! set of constants would be wrong for one firmware or the other. v3.9.4
 //! (`1a0f649`) kept v3.9.3's bounds and fixed how the review hashes a memo it
 //! cannot show as text; [`DeviceBounds::hashed_memo_review`] carries that
-//! difference.
+//! difference. v3.10.0 kept the record bounds and added a retained-output
+//! budget, change split across several shielded notes, transfers declared to
+//! another account of the seed and the NU7 branch; v3.11.0 added the user
+//! address extension; v3.11.1 stopped decrypting zero-valued shielded
+//! outputs, which are dummies to it whatever they hold. v3.11.2, the pin,
+//! changed only the build.
 //! [`DeviceBounds`] carries one set, [`DeviceBounds::for_caps`] picks the
 //! set for a reported version, and [`validate_records`] takes the set rather
 //! than reading a constant. The two review budgets v3.9.3 added are the one
@@ -65,6 +70,27 @@ pub const MAX_RETAINED_MEMO_BYTES: usize = 1024;
 /// The change outputs every known app version accepts in one transaction,
 /// across every pool together; see [`DeviceBounds::change_outputs`].
 pub const MAX_CHANGE_OUTPUTS: usize = 1;
+
+/// `MAX_PCZT_SHIELDED_RETAINED_OUTPUTS_NUMBER` — the shielded outputs one
+/// transaction may keep for its review, displayed outputs and hidden change
+/// notes together, across both shielded pools (`src/consts.rs` @ v3.10.0:
+/// "Six (one recipient, five change notes) fits Nano X"). New in v3.10.0; see
+/// [`DeviceBounds::retained_shielded_outputs`].
+pub const MAX_RETAINED_SHIELDED_OUTPUTS: usize = 6;
+
+/// The shielded change notes an app from v3.10.0 accepts beside one
+/// recipient: the retained budget less that recipient's slot
+/// (`docs/PCZT_APDU.md`, "Common rules": "up to five beside one recipient").
+pub const MAX_SPLIT_CHANGE_OUTPUTS: usize = MAX_RETAINED_SHIELDED_OUTPUTS - 1;
+
+/// The transparent change outputs every known app version accepts: one
+/// (`finish_transparent_output`, "Multiple change outputs detected").
+pub const MAX_TRANSPARENT_CHANGE_OUTPUTS: usize = 1;
+
+/// `MAX_PCZT_OWN_ACCOUNTS` — the distinct other accounts of the seed one
+/// transaction may pay through a declared output, from v3.10.0
+/// (`src/consts.rs`: "each costs one Orchard derivation").
+pub const MAX_DECLARED_ACCOUNTS: usize = 4;
 
 /// `MEMO_HASH_DISPLAY_LEN` — what a memo rendered as its hash retains: 64
 /// hex characters (`src/parser/pczt.rs` @ `22dc385`).
@@ -147,17 +173,24 @@ pub struct DeviceBounds {
     /// cannot be recovered, so such a plan is streamed and the app's hashing
     /// is the user's only view of the memo.
     pub(crate) hashed_memo_review: bool,
-    /// The change outputs one transaction may carry, across every pool
-    /// together.
+    /// The shielded change notes one transaction may carry.
     ///
-    /// One on every known version: `TxInfo::is_change_found` is cleared when
-    /// the transparent output count arrives and set by the change branch of
-    /// the transparent, Orchard and Ironwood parsers alike, and the second
-    /// change output the device meets is refused mid-stream with `"Multiple
-    /// change outputs detected"` (`finish_transparent_output`,
-    /// `push_deciphered_orchard_output` and `push_deciphered_ironwood_output`,
-    /// the same at `0e048bb`, `22dc385` and `1a0f649`). A firmware that
-    /// raises it gets a set saying so when the pin moves.
+    /// One before v3.10.0, and then for every pool together:
+    /// `TxInfo::is_change_found` is cleared when the transparent output count
+    /// arrives and set by the change branch of the transparent, Orchard and
+    /// Ironwood parsers alike, and the second change output the device meets
+    /// is refused mid-stream with `"Multiple change outputs detected"`
+    /// (`finish_transparent_output`, `push_deciphered_orchard_output` and
+    /// `push_deciphered_ironwood_output`, the same at `0e048bb`, `22dc385` and
+    /// `1a0f649`).
+    ///
+    /// From v3.10.0 the shielded parsers no longer read the flag: change may
+    /// be split across [`MAX_SPLIT_CHANGE_OUTPUTS`] notes, bounded together
+    /// with the displayed outputs by
+    /// [`DeviceBounds::retained_shielded_outputs`]. Transparent change stays
+    /// at [`MAX_TRANSPARENT_CHANGE_OUTPUTS`] on every version and is refused
+    /// beside a shielded change note (`"Transparent and shielded change
+    /// outputs detected"`); see [`LimitViolation::TransparentAndShieldedChange`].
     ///
     /// A wallet that splits change across several notes reads this before it
     /// builds the transaction, from the bounds of the version the device
@@ -166,15 +199,48 @@ pub struct DeviceBounds {
     pub(crate) change_outputs: usize,
     /// Whether the app accepts the NU7 consensus branch id (`0x77190AD9`).
     ///
-    /// No known version does. Every supported app links `zcash_protocol`
-    /// 0.10.4 (`Cargo.lock` at `0e048bb`, `22dc385` and `1a0f649`), where
+    /// Not before v3.10.0. Those apps link `zcash_protocol` 0.10.4
+    /// (`Cargo.lock` at `0e048bb`, `22dc385` and `1a0f649`), where
     /// `BranchId::Nu7` exists only under `cfg(zcash_unstable = "nu7")`, which
     /// the app's build does not set, so `parse_global`'s `BranchId::try_from`
     /// refuses the id at the header. This crate's `zcash_protocol` 0.11
     /// accepts it unconditionally, so without this the refusal would come from
-    /// the device instead of before the first APDU. See
+    /// the device instead of before the first APDU. v3.10.0 accepts it ("Accept
+    /// the NU7 consensus branch id"). See
     /// [`LimitViolation::BranchIdUnsupportedByDevice`].
     pub(crate) nu7_branch: bool,
+    /// `MAX_PCZT_SHIELDED_RETAINED_OUTPUTS_NUMBER`: the displayed shielded
+    /// outputs and hidden change notes one transaction may hold for its review
+    /// together, or `None` for an app without the budget.
+    ///
+    /// `claim_retained_shielded_output` (`src/parser/pczt.rs` @ v3.10.0) claims a
+    /// slot for every shielded output it keeps, change included, and refuses
+    /// the one past the budget with `NotEnoughMemorySpace`. Before v3.10.0 a
+    /// transaction holds at most one change note, so the displayed budget and
+    /// [`DeviceBounds::change_outputs`] bound it on their own. See
+    /// [`LimitViolation::TooManyRetainedShieldedOutputs`].
+    pub(crate) retained_shielded_outputs: Option<usize>,
+    /// `MAX_PCZT_OWN_ACCOUNTS`: the distinct other accounts of the seed one
+    /// transaction may declare outputs to (output extension tag `0x01`), or
+    /// zero for an app that does not read the extension.
+    pub(crate) declared_accounts: usize,
+    /// Whether the app reviews a zero-valued shielded output that its account's
+    /// outgoing viewing key opens.
+    ///
+    /// Up to v3.11.0 it does: a zero-valued output is trial-decrypted like any
+    /// other and, when the OVK opens it, displayed with its memo. From v3.11.1
+    /// "zero-valued shielded outputs are accepted only as dummy outputs and are
+    /// never shown": the output is settled by its note commitment and never
+    /// decrypted, so it takes neither a displayed slot nor any memo budget.
+    pub(crate) zero_valued_outputs_reviewed: bool,
+    /// Whether the app lets shielded change be split across several notes.
+    ///
+    /// Before v3.10.0 one change output is accepted for the whole
+    /// transaction, every pool together. From v3.10.0 the shielded parsers keep
+    /// no such flag: transparent change stays at one output and is refused
+    /// beside shielded change, and shielded change is bounded by
+    /// [`DeviceBounds::change_outputs`] and the retained budget.
+    pub(crate) split_change: bool,
 }
 
 impl DeviceBounds {
@@ -216,17 +282,43 @@ impl DeviceBounds {
         self.hashed_memo_review
     }
 
-    /// The change outputs one transaction may carry, across every pool
-    /// together: how many notes a wallet may split its change into. One on
-    /// every known version; see [`LimitViolation::TooManyChangeOutputs`].
+    /// The shielded change notes one transaction may carry: how many notes a
+    /// wallet may split its change into. One before v3.10.0,
+    /// [`MAX_SPLIT_CHANGE_OUTPUTS`] from it; see
+    /// [`LimitViolation::TooManyChangeOutputs`].
     pub const fn change_outputs(&self) -> usize {
         self.change_outputs
     }
 
-    /// Whether the app accepts the NU7 consensus branch id; `false` on every
-    /// known version. See [`LimitViolation::BranchIdUnsupportedByDevice`].
+    /// Whether the app accepts the NU7 consensus branch id; `true` from
+    /// v3.10.0. See [`LimitViolation::BranchIdUnsupportedByDevice`].
     pub const fn nu7_branch(&self) -> bool {
         self.nu7_branch
+    }
+
+    /// `MAX_PCZT_SHIELDED_RETAINED_OUTPUTS_NUMBER`, or `None` for an app
+    /// without the budget; see [`LimitViolation::TooManyRetainedShieldedOutputs`].
+    pub const fn retained_shielded_outputs(&self) -> Option<usize> {
+        self.retained_shielded_outputs
+    }
+
+    /// `MAX_PCZT_OWN_ACCOUNTS`, or zero for an app that does not read the
+    /// destination-account extension.
+    pub const fn declared_accounts(&self) -> usize {
+        self.declared_accounts
+    }
+
+    /// Whether the app reviews a zero-valued shielded output its account's
+    /// outgoing viewing key opens; `false` from v3.11.1, which treats every
+    /// zero-valued output as a dummy.
+    pub const fn zero_valued_outputs_reviewed(&self) -> bool {
+        self.zero_valued_outputs_reviewed
+    }
+
+    /// Whether the app lets shielded change be split across several notes,
+    /// from v3.10.0; see [`LimitViolation::TransparentAndShieldedChange`].
+    pub const fn split_change(&self) -> bool {
+        self.split_change
     }
 
     /// v3.6.0 through v3.9.2: ten of everything (`src/consts.rs` @
@@ -251,6 +343,10 @@ impl DeviceBounds {
         hashed_memo_review: false,
         change_outputs: MAX_CHANGE_OUTPUTS,
         nu7_branch: false,
+        retained_shielded_outputs: None,
+        declared_accounts: 0,
+        zero_valued_outputs_reviewed: true,
+        split_change: false,
     };
 
     /// v3.9.3.
@@ -274,9 +370,13 @@ impl DeviceBounds {
         hashed_memo_review: false,
         change_outputs: MAX_CHANGE_OUTPUTS,
         nu7_branch: false,
+        retained_shielded_outputs: None,
+        declared_accounts: 0,
+        zero_valued_outputs_reviewed: true,
+        split_change: false,
     };
 
-    /// v3.9.4, the firmware pin.
+    /// v3.9.4.
     ///
     /// v3.9.3's record bounds and review budgets, unchanged: between
     /// `22dc385` and `1a0f649` neither `src/consts.rs` nor any parser but
@@ -293,6 +393,56 @@ impl DeviceBounds {
         hashed_memo_review: true,
         change_outputs: MAX_CHANGE_OUTPUTS,
         nu7_branch: false,
+        retained_shielded_outputs: None,
+        declared_accounts: 0,
+        zero_valued_outputs_reviewed: true,
+        split_change: false,
+    };
+
+    /// v3.10.0 and v3.11.0.
+    ///
+    /// v3.9.4's record bounds and review budgets, unchanged in `src/consts.rs`
+    /// through v3.11.2. What moved is the change and review model: shielded
+    /// change may be split across [`MAX_SPLIT_CHANGE_OUTPUTS`] notes under the
+    /// new [`MAX_RETAINED_SHIELDED_OUTPUTS`] budget, an output may be declared to
+    /// one of [`MAX_DECLARED_ACCOUNTS`] other accounts of the seed, and the
+    /// NU7 branch is accepted. v3.11.0 adds the user address extension, which
+    /// is a capability rather than a bound ([`DeviceCaps::user_address_extension`]).
+    pub const V3_10_0: DeviceBounds = DeviceBounds {
+        transparent_inputs: 32,
+        transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
+        orchard_actions: 32,
+        ironwood_actions: 32,
+        displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
+        retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
+        hashed_memo_review: true,
+        change_outputs: MAX_SPLIT_CHANGE_OUTPUTS,
+        nu7_branch: true,
+        retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
+        declared_accounts: MAX_DECLARED_ACCOUNTS,
+        zero_valued_outputs_reviewed: true,
+        split_change: true,
+    };
+
+    /// v3.11.1 and v3.11.2, the firmware pin.
+    ///
+    /// [`DeviceBounds::V3_10_0`] except that a zero-valued shielded output is a
+    /// dummy and never reviewed ([`DeviceBounds::zero_valued_outputs_reviewed`]).
+    /// v3.11.2 changed only the build.
+    pub const V3_11_1: DeviceBounds = DeviceBounds {
+        transparent_inputs: 32,
+        transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
+        orchard_actions: 32,
+        ironwood_actions: 32,
+        displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
+        retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
+        hashed_memo_review: true,
+        change_outputs: MAX_SPLIT_CHANGE_OUTPUTS,
+        nu7_branch: true,
+        retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
+        declared_accounts: MAX_DECLARED_ACCOUNTS,
+        zero_valued_outputs_reviewed: false,
+        split_change: true,
     };
 
     /// The strictest set any supported app is held to.
@@ -303,10 +453,10 @@ impl DeviceBounds {
     /// validated against it is streamable to *every* app this crate knows,
     /// while the reverse is not true. It promises nothing about an app this
     /// crate does not know: one that lowers a bound below every known set
-    /// refuses, mid-stream, a plan this set passes. At the current pins the
-    /// combination is [`DeviceBounds::V3_9_2`], number for number; the two are
-    /// kept apart because they are chosen for different reasons and need not
-    /// stay equal.
+    /// refuses, mid-stream, a plan this set passes. At the current pins its
+    /// counts are [`DeviceBounds::V3_9_2`]'s, number for number, with the
+    /// retained-output budget of the newer sets added and zero-valued outputs
+    /// reviewed, which counts them against the displayed budget.
     ///
     /// This is one of the two sets a caller chooses between for an app version
     /// this crate has not been checked against, which
@@ -322,6 +472,10 @@ impl DeviceBounds {
         hashed_memo_review: false,
         change_outputs: MAX_CHANGE_OUTPUTS,
         nu7_branch: false,
+        retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
+        declared_accounts: 0,
+        zero_valued_outputs_reviewed: true,
+        split_change: false,
     };
 
     /// The most permissive set any supported app is held to.
@@ -346,18 +500,24 @@ impl DeviceBounds {
         displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
         retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
         hashed_memo_review: true,
-        change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
+        change_outputs: MAX_SPLIT_CHANGE_OUTPUTS,
+        nu7_branch: true,
+        retained_shielded_outputs: None,
+        declared_accounts: MAX_DECLARED_ACCOUNTS,
+        zero_valued_outputs_reviewed: false,
+        split_change: true,
     };
 
     /// The bounds a reported app version enforces, or `None` for a version
     /// this crate has not been checked against.
     ///
-    /// Exactly [`MIN_VERSION_MEMO_HASH_FIX`] gets [`DeviceBounds::V3_9_4`] and
-    /// exactly [`MIN_VERSION_RAISED_BOUNDS`] gets [`DeviceBounds::V3_9_3`];
-    /// anything below that — v3.6.0 through v3.9.2, the versions that share
-    /// `0e048bb`'s constants — gets [`DeviceBounds::V3_9_2`]; anything above
-    /// v3.9.4 answers `None`. A newer app is *not* assumed to be at least as
+    /// Each released version from v3.9.3 gets its set by exact match: v3.9.3
+    /// [`DeviceBounds::V3_9_3`], v3.9.4 [`DeviceBounds::V3_9_4`], v3.10.0 and
+    /// v3.11.0 [`DeviceBounds::V3_10_0`], v3.11.1 and v3.11.2
+    /// [`DeviceBounds::V3_11_1`]. Anything below v3.9.3 — v3.6.0 through
+    /// v3.9.2, the versions that share `0e048bb`'s constants — gets
+    /// [`DeviceBounds::V3_9_2`]; any other version from v3.9.3 up, unreleased or
+    /// above [`FIRMWARE_PIN`], answers `None`. A newer app is *not* assumed to be at least as
     /// permissive, and this crate has not read its constants either, so there
     /// is no set to return: moving the firmware pin is the deliberate step
     /// that gives such a version one.
@@ -370,7 +530,15 @@ impl DeviceBounds {
     /// signing session takes that choice.
     #[must_use]
     pub const fn for_caps(caps: &DeviceCaps) -> Option<DeviceBounds> {
-        if version_equals(caps.version, MIN_VERSION_MEMO_HASH_FIX) {
+        if version_equals(caps.version, FIRMWARE_PIN)
+            || version_equals(caps.version, MIN_VERSION_ZERO_VALUE_DUMMIES)
+        {
+            Some(DeviceBounds::V3_11_1)
+        } else if version_equals(caps.version, MIN_VERSION_USER_ADDRESS)
+            || version_equals(caps.version, MIN_VERSION_SPLIT_CHANGE)
+        {
+            Some(DeviceBounds::V3_10_0)
+        } else if version_equals(caps.version, MIN_VERSION_MEMO_HASH_FIX) {
             Some(DeviceBounds::V3_9_4)
         } else if version_equals(caps.version, MIN_VERSION_RAISED_BOUNDS) {
             Some(DeviceBounds::V3_9_3)
@@ -531,6 +699,21 @@ pub const MIN_VERSION_RAISED_BOUNDS: (u8, u8, u8) = (3, 9, 3);
 /// (`c07c46e`, released as `1a0f649`); see
 /// [`DeviceBounds::hashed_memo_review`].
 pub const MIN_VERSION_MEMO_HASH_FIX: (u8, u8, u8) = (3, 9, 4);
+/// First app version with the retained-output budget, shielded change split
+/// across several notes, the destination-account output extension (tag
+/// `0x01`) and the NU7 branch.
+pub const MIN_VERSION_SPLIT_CHANGE: (u8, u8, u8) = (3, 10, 0);
+/// First app version with the user address output extension (tag `0x02`),
+/// and with the warning screen shown before the review when a displayed
+/// shielded output carries none.
+pub const MIN_VERSION_USER_ADDRESS: (u8, u8, u8) = (3, 11, 0);
+/// First app version that treats every zero-valued shielded output as a dummy,
+/// and that answers `Deny` from a `Transaction cannot be verified` screen when
+/// a shielded output fails its checks.
+pub const MIN_VERSION_ZERO_VALUE_DUMMIES: (u8, u8, u8) = (3, 11, 1);
+/// The firmware pin: the newest app version this crate was checked against
+/// (`LedgerHQ/app-zcash` `docs/PCZT_APDU.md` and `src/` at the v3.11.2 tags).
+pub const FIRMWARE_PIN: (u8, u8, u8) = (3, 11, 2);
 
 /// What a connected device can do, derived from its reported app version.
 ///
@@ -552,6 +735,11 @@ pub struct DeviceCaps {
     /// Whether `PCZT_IRONWOOD_ACTION` / `PCZT_SIGN_IRONWOOD` are available,
     /// i.e. whether a V6 transaction can be signed at all.
     pub(crate) ironwood: bool,
+    /// Whether the app reads the destination-account output extension (tag
+    /// `0x01`).
+    pub(crate) account_extension: bool,
+    /// Whether the app reads the user address output extension (tag `0x02`).
+    pub(crate) user_address_extension: bool,
 }
 
 impl DeviceCaps {
@@ -562,6 +750,8 @@ impl DeviceCaps {
             version: v,
             pczt: v >= MIN_VERSION_PCZT,
             ironwood: v >= MIN_VERSION_IRONWOOD,
+            account_extension: v >= MIN_VERSION_SPLIT_CHANGE,
+            user_address_extension: v >= MIN_VERSION_USER_ADDRESS,
         }
     }
 
@@ -579,6 +769,22 @@ impl DeviceCaps {
     /// V6 transaction can be signed at all.
     pub const fn ironwood(&self) -> bool {
         self.ironwood
+    }
+
+    /// Whether the app reads the destination-account output extension (tag
+    /// `0x01`), from v3.10.0. An app that predates it refuses the longer output
+    /// packet with `IncorrectData`.
+    pub const fn account_extension(&self) -> bool {
+        self.account_extension
+    }
+
+    /// Whether the app reads the user address output extension (tag `0x02`),
+    /// from v3.11.0, and so can show a payment's whole unified address. An
+    /// app from v3.11.0 shown a displayed shielded output without it warns
+    /// that the address cannot be checked; an older app refuses the longer
+    /// output packet with `IncorrectData`.
+    pub const fn user_address_extension(&self) -> bool {
+        self.user_address_extension
     }
 
     /// The record bounds this app version enforces, or `None` for a version
@@ -863,6 +1069,44 @@ pub enum LimitViolation {
         /// How many of those are shielded, or `None` when the plan was built
         /// without viewing keys and shielded change could not be counted.
         shielded: Option<usize>,
+    },
+    /// A transparent change output beside a shielded change note, which an
+    /// app from v3.10.0 refuses at the shielded one with `"Transparent and
+    /// shielded change outputs detected"` (`push_deciphered_orchard_output` and
+    /// its Ironwood twin), mid-stream.
+    ///
+    /// Counted only with the account's viewing keys, which are what make a
+    /// shielded output change.
+    TransparentAndShieldedChange {
+        /// The shielded change notes beside the transparent change output.
+        shielded: usize,
+    },
+    /// More displayed outputs and shielded change notes together than the
+    /// connected app's [`DeviceBounds::retained_shielded_outputs`] budget, which
+    /// it refuses with `NotEnoughMemorySpace` (`claim_retained_shielded_output`).
+    ///
+    /// The change half is counted only with the account's viewing keys; without
+    /// them `got` is the displayed count alone.
+    TooManyRetainedShieldedOutputs {
+        /// Displayed outputs plus counted change notes.
+        got: usize,
+        /// The connected app's budget.
+        max: usize,
+    },
+    /// A transaction with no external output — every output the wallet's own
+    /// change — whose change notes do not fit the displayed budget.
+    ///
+    /// The app shows such a transaction's change notes on the review in place
+    /// of a recipient (`reveal_self_outputs` in the trailer handler), and
+    /// refuses the review when there are more than
+    /// [`DeviceBounds::displayed_shielded_outputs`] of them: shielding or
+    /// rebalancing into more notes than the review can show. Known only with
+    /// the account's viewing keys.
+    TooManyRevealedChangeOutputs {
+        /// Shielded change notes.
+        got: usize,
+        /// The displayed budget.
+        max: usize,
     },
     /// A transparent output with no `bip32_derivation` pays the same P2PKH
     /// hash as one that carries one: the wallet's own change address, paid
@@ -1153,6 +1397,24 @@ impl core::fmt::Display for LimitViolation {
                      transaction with at most {max} change output(s)."
                 )
             }
+            LimitViolation::TransparentAndShieldedChange { shielded } => write!(
+                f,
+                "this transaction has a transparent change output beside {shielded} shielded \
+                 change note(s), and the connected app refuses the two kinds together. Build \
+                 the transaction with its change in one pool"
+            ),
+            LimitViolation::TooManyRetainedShieldedOutputs { got, max } => write!(
+                f,
+                "this transaction has {got} shielded outputs to hold for the review, displayed \
+                 outputs and change notes together, and the connected app holds at most {max}. \
+                 Split change into fewer notes or pay fewer shielded recipients"
+            ),
+            LimitViolation::TooManyRevealedChangeOutputs { got, max } => write!(
+                f,
+                "this transaction pays only the wallet itself, so the device shows its {got} \
+                 change notes on the review, and it can show at most {max}. Shield or \
+                 rebalance into fewer notes"
+            ),
             LimitViolation::NegativeFee => write!(
                 f,
                 "the transaction's transparent inputs plus its shielded value balances are less \
