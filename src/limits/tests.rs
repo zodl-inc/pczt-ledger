@@ -24,6 +24,35 @@ fn device_caps_thresholds() {
     let full = DeviceCaps::from_version(3, 9, 2);
     assert!(full.pczt());
     assert!(full.ironwood());
+    assert!(!full.account_extension());
+    assert!(!full.user_address_extension());
+
+    let account_only = DeviceCaps::from_version(3, 10, 0);
+    assert!(account_only.account_extension());
+    assert!(!account_only.user_address_extension());
+
+    let both = DeviceCaps::from_version(3, 11, 0);
+    assert!(both.account_extension());
+    assert!(both.user_address_extension());
+}
+
+/// Every released version from v3.9.3 gets its own set by exact match, the
+/// v3.6.0–v3.9.2 line shares the oldest, and any other version from v3.9.3 up
+/// — unreleased in between, or above the pin — gets none.
+#[test]
+fn every_released_version_maps_to_its_set() {
+    let set = |v: (u8, u8, u8)| DeviceCaps::from_version(v.0, v.1, v.2).bounds();
+    assert_eq!(set((3, 6, 0)), Some(DeviceBounds::V3_9_2));
+    assert_eq!(set((3, 9, 2)), Some(DeviceBounds::V3_9_2));
+    assert_eq!(set((3, 9, 3)), Some(DeviceBounds::V3_9_3));
+    assert_eq!(set((3, 9, 4)), Some(DeviceBounds::V3_9_4));
+    assert_eq!(set((3, 10, 0)), Some(DeviceBounds::V3_10_0));
+    assert_eq!(set((3, 11, 0)), Some(DeviceBounds::V3_10_0));
+    assert_eq!(set((3, 11, 1)), Some(DeviceBounds::V3_11_1));
+    assert_eq!(set(FIRMWARE_PIN), Some(DeviceBounds::V3_11_1));
+    for unknown in [(3, 9, 5), (3, 10, 1), (3, 11, 3), (3, 12, 0), (4, 0, 0)] {
+        assert_eq!(set(unknown), None, "{unknown:?}");
+    }
 }
 
 #[test]
@@ -165,6 +194,7 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
         derivation: transparent_derivation(),
     };
     let output = || TransparentOutputRecord {
+        user_address: None,
         value: 40_000,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -179,6 +209,8 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
         ("3.9.2", DeviceBounds::V3_9_2),
         ("3.9.3", DeviceBounds::V3_9_3),
         ("3.9.4", DeviceBounds::V3_9_4),
+        ("3.10.0", DeviceBounds::V3_10_0),
+        ("3.11.1", DeviceBounds::V3_11_1),
         ("most restrictive", DeviceBounds::MOST_RESTRICTIVE),
         ("most permissive", DeviceBounds::MOST_PERMISSIVE),
     ] {
@@ -253,18 +285,21 @@ fn the_fallback_bounds_bracket_every_real_set() {
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
         DeviceBounds::V3_9_4,
+        DeviceBounds::V3_10_0,
+        DeviceBounds::V3_11_1,
     ];
     let most = DeviceBounds::MOST_PERMISSIVE;
     let strictest = DeviceBounds::MOST_RESTRICTIVE;
 
     /// A count's name and how to read it off a bounds set.
     type Count = (&'static str, fn(&DeviceBounds) -> usize);
-    let counts: [Count; 5] = [
+    let counts: [Count; 6] = [
         ("transparent inputs", |b| b.transparent_inputs()),
         ("transparent outputs", |b| b.transparent_outputs()),
         ("Orchard actions", |b| b.orchard_actions()),
         ("Ironwood actions", |b| b.ironwood_actions()),
         ("change outputs", |b| b.change_outputs()),
+        ("declared accounts", |b| b.declared_accounts()),
     ];
     for (what, count) in counts {
         let over_real = real.iter().map(count);
@@ -281,13 +316,34 @@ fn the_fallback_bounds_bracket_every_real_set() {
         strictest.hashed_memo_review(),
         real.iter().all(DeviceBounds::hashed_memo_review)
     );
-    // Likewise a branch: NU7 is known to no real app, so to neither set.
-    assert_eq!(most.nu7_branch(), real.iter().any(DeviceBounds::nu7_branch));
+    // Likewise a branch, the change split, and the review of a zero-valued
+    // output (reviewing it is the stricter answer: it takes a displayed slot).
+    type Flag = (&'static str, fn(&DeviceBounds) -> bool);
+    let permissive_when_true: [Flag; 2] = [
+        ("NU7 branch", DeviceBounds::nu7_branch),
+        ("change split", DeviceBounds::split_change),
+    ];
+    for (what, flag) in permissive_when_true {
+        assert_eq!(flag(&most), real.iter().any(flag), "{what}");
+        assert_eq!(flag(&strictest), real.iter().all(flag), "{what}");
+    }
     assert_eq!(
-        strictest.nu7_branch(),
-        real.iter().all(DeviceBounds::nu7_branch)
+        most.zero_valued_outputs_reviewed(),
+        real.iter().all(DeviceBounds::zero_valued_outputs_reviewed)
     );
-    assert!(!most.nu7_branch());
+    assert_eq!(
+        strictest.zero_valued_outputs_reviewed(),
+        real.iter().any(DeviceBounds::zero_valued_outputs_reviewed)
+    );
+    // The retained budget: absent is unbounded, so the permissive set has none
+    // and the restrictive one the smallest any real app has.
+    assert_eq!(most.retained_shielded_outputs(), None);
+    assert_eq!(
+        strictest.retained_shielded_outputs(),
+        real.iter()
+            .filter_map(DeviceBounds::retained_shielded_outputs)
+            .min()
+    );
 
     for bounds in [most, strictest].iter().chain(real.iter()) {
         assert_eq!(
@@ -295,10 +351,22 @@ fn the_fallback_bounds_bracket_every_real_set() {
             MAX_DISPLAYED_SHIELDED_OUTPUTS
         );
         assert_eq!(bounds.retained_memo_bytes(), MAX_RETAINED_MEMO_BYTES);
-        // One change output on every known version (`is_change_found`).
-        assert_eq!(bounds.change_outputs(), MAX_CHANGE_OUTPUTS);
+        // One change output for a set that does not split change
+        // (`is_change_found`), the split bound for one that does.
+        let expected_change = if bounds.split_change() {
+            MAX_SPLIT_CHANGE_OUTPUTS
+        } else {
+            MAX_CHANGE_OUTPUTS
+        };
+        assert_eq!(bounds.change_outputs(), expected_change);
     }
     assert_eq!(MAX_CHANGE_OUTPUTS, 1);
+    // From v3.10.0 (`src/consts.rs`): six retained, five change notes beside
+    // one recipient, four declared accounts.
+    assert_eq!(MAX_RETAINED_SHIELDED_OUTPUTS, 6);
+    assert_eq!(MAX_SPLIT_CHANGE_OUTPUTS, 5);
+    assert_eq!(MAX_DECLARED_ACCOUNTS, 4);
+    assert_eq!(MAX_TRANSPARENT_CHANGE_OUTPUTS, 1);
     // The budgets are the firmware's, exactly (`src/consts.rs` and
     // `src/parser/pczt.rs` @ `22dc385`).
     assert_eq!(MAX_DISPLAYED_SHIELDED_OUTPUTS, 4);
@@ -332,6 +400,7 @@ fn an_oversized_script_is_rejected() {
 fn a_non_standard_output_script_is_rejected() {
     let mut plan = v5_plan();
     plan.transparent_outputs.push(TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: vec![0x6A, 0x04, 1, 2, 3, 4], // OP_RETURN
         derivation: None,
@@ -349,6 +418,7 @@ fn a_non_standard_output_script_is_rejected() {
 fn a_zero_valued_transparent_output_is_rejected() {
     let mut plan = v5_plan();
     plan.transparent_outputs.push(TransparentOutputRecord {
+        user_address: None,
         value: 0,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -402,6 +472,7 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     let mut derivation = transparent_derivation();
     derivation.pubkey[1] ^= 0xFF;
     plan.transparent_outputs.push(TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(derivation),
@@ -420,6 +491,7 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     p2sh.extend_from_slice(&[0x33; 20]);
     p2sh.push(0x87);
     plan.transparent_outputs[0] = TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2sh,
         derivation: Some(transparent_derivation()),
@@ -435,6 +507,7 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
 
     // Consistent, and without a derivation at all, both pass.
     plan.transparent_outputs[0] = TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
@@ -683,6 +756,7 @@ fn main_and_test_map_and_regtest_is_refused() {
 #[test]
 fn a_negative_fee_is_rejected() {
     let paying = |value: u64| TransparentOutputRecord {
+        user_address: None,
         value,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -729,4 +803,84 @@ fn a_negative_fee_is_rejected() {
     assert!(negative_fee(&errs), "{errs:?}");
     plan.transparent_inputs[0].value = 10_000_000;
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_3), Ok(()));
+}
+
+// ---------------------------------------------------------------------------
+// Output extensions
+// ---------------------------------------------------------------------------
+
+/// A destination account the extension may name.
+const SOME_DECLARED_ACCOUNT: u32 = 3;
+/// The value of the transparent output carrying a user address.
+const PAID_VALUE: u64 = 1;
+/// Filler for the Orchard receiver of the address the user entered.
+const ORCHARD_FILL: u8 = 0x55;
+
+/// A plan whose Orchard action declares a destination account and whose
+/// transparent output carries a user address.
+fn plan_with_both_extensions() -> StreamPlan {
+    let mut plan = v5_plan();
+    plan.orchard_actions[0].extension =
+        Some(OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT));
+    let receivers = UserAddressReceivers::new(
+        PaidOutputKind::Transparent,
+        vec![UserAddressReceiver::Orchard(
+            [ORCHARD_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed");
+    plan.transparent_outputs.push(
+        TransparentOutputRecord::new(PAID_VALUE, p2pkh_script(), None)
+            .with_user_address(receivers)
+            .expect("an external output"),
+    );
+    plan
+}
+
+fn extension_tags(plan: &StreamPlan) -> (Option<u8>, bool) {
+    (
+        plan.orchard_actions[0]
+            .extension()
+            .map(OutputExtension::tag),
+        plan.transparent_outputs[0].user_address().is_some(),
+    )
+}
+
+#[test]
+fn each_app_is_sent_only_the_extensions_it_reads() {
+    let cases = [
+        ((3, 9, 4), (None, false)),
+        ((3, 10, 0), (Some(OUTPUT_EXTENSION_ACCOUNT), false)),
+        ((3, 11, 0), (Some(OUTPUT_EXTENSION_ACCOUNT), true)),
+        ((3, 11, 2), (Some(OUTPUT_EXTENSION_ACCOUNT), true)),
+    ];
+    for (version, expected) in cases {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        let unfitted = plan_with_both_extensions();
+        assert_eq!(
+            validate_against_caps(&unfitted, &caps).is_ok(),
+            expected == (Some(OUTPUT_EXTENSION_ACCOUNT), true),
+            "v{version:?} refuses what it cannot read"
+        );
+        let mut plan = unfitted;
+        fit_extensions_to_device(&mut plan, &caps, &caps.bounds().expect("a known version"));
+        assert_eq!(extension_tags(&plan), expected, "v{version:?}");
+        validate_against_caps(&plan, &caps).expect("a fitted plan is accepted");
+    }
+}
+
+#[test]
+fn an_unread_extension_is_refused_by_name() {
+    let caps = DeviceCaps::from_version(3, 10, 0);
+    let violations =
+        validate_against_caps(&plan_with_both_extensions(), &caps).expect_err("refused");
+    assert_eq!(
+        violations,
+        vec![LimitViolation::OutputExtensionUnsupported {
+            section: Section::TransparentOutput,
+            index: 0,
+            tag: OUTPUT_EXTENSION_USER_ADDRESS,
+            version: (3, 10, 0),
+        }]
+    );
 }

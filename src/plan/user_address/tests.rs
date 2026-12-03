@@ -1,0 +1,195 @@
+use alloc::{string::String, vec, vec::Vec};
+
+use zcash_address::{
+    unified::{self, Encoding, MetadataItem, Receiver, Revision, Uitem},
+    ToAddress, ZcashAddress,
+};
+use zcash_protocol::consensus::NetworkType;
+use zcash_transparent::address::TransparentAddress;
+
+use super::{user_address_receivers, PaidReceiver, UserAddressRefusal};
+use crate::apdu::encode::{
+    PaidOutputKind, UserAddressReceiver, UA_SHIELDED_RECEIVER_LEN, UA_TRANSPARENT_RECEIVER_LEN,
+};
+
+/// The network the fixtures are encoded for.
+const NET: NetworkType = NetworkType::Test;
+/// Filler for the paid Orchard receiver.
+const PAID_ORCHARD: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x44; UA_SHIELDED_RECEIVER_LEN];
+/// Filler for an Orchard receiver the output does not pay.
+const OTHER_ORCHARD: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x55; UA_SHIELDED_RECEIVER_LEN];
+/// Filler for a Sapling receiver.
+const SAPLING: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x33; UA_SHIELDED_RECEIVER_LEN];
+/// Filler for a P2PKH hash.
+const P2PKH: [u8; UA_TRANSPARENT_RECEIVER_LEN] = [0x11; UA_TRANSPARENT_RECEIVER_LEN];
+/// A data typecode ZIP 316 reserves and no receiver here understands.
+const UNKNOWN_TYPECODE: u32 = 0x1f;
+/// An expiry height for a metadata item.
+const EXPIRY_HEIGHT: u32 = 1_000_000;
+
+fn unified(revision: Revision, items: Vec<Uitem<Receiver>>, net: NetworkType) -> String {
+    unified::Address::try_from_items(revision, items)
+        .expect("a valid unified address")
+        .encode(&net)
+}
+
+fn data(receivers: Vec<Receiver>) -> Vec<Uitem<Receiver>> {
+    receivers.into_iter().map(Uitem::Data).collect()
+}
+
+fn paid_orchard() -> PaidReceiver {
+    PaidReceiver::Orchard(PAID_ORCHARD)
+}
+
+fn paid_p2pkh() -> PaidReceiver {
+    PaidReceiver::Transparent(TransparentAddress::PublicKeyHash(P2PKH))
+}
+
+#[test]
+fn a_shielded_output_carries_the_other_receivers_in_typecode_order() {
+    let address = unified(
+        Revision::R0,
+        data(vec![
+            Receiver::Orchard(PAID_ORCHARD),
+            Receiver::Sapling(SAPLING),
+            Receiver::P2pkh(P2PKH),
+        ]),
+        NET,
+    );
+    let receivers = user_address_receivers(&address, &paid_orchard(), NET)
+        .expect("accepted")
+        .expect("rebuildable");
+    assert_eq!(receivers.kind(), PaidOutputKind::Shielded);
+    assert_eq!(
+        receivers.receivers(),
+        &[
+            UserAddressReceiver::P2pkh(P2PKH),
+            UserAddressReceiver::Sapling(SAPLING)
+        ]
+    );
+}
+
+#[test]
+fn an_orchard_only_address_carries_no_receiver() {
+    let address = unified(
+        Revision::R0,
+        data(vec![Receiver::Orchard(PAID_ORCHARD)]),
+        NET,
+    );
+    let receivers = user_address_receivers(&address, &paid_orchard(), NET)
+        .expect("accepted")
+        .expect("rebuildable");
+    assert!(receivers.receivers().is_empty());
+}
+
+#[test]
+fn a_transparent_output_carries_the_shielded_receivers() {
+    let address = unified(
+        Revision::R0,
+        data(vec![
+            Receiver::P2pkh(P2PKH),
+            Receiver::Orchard(OTHER_ORCHARD),
+            Receiver::Sapling(SAPLING),
+        ]),
+        NET,
+    );
+    let receivers = user_address_receivers(&address, &paid_p2pkh(), NET)
+        .expect("accepted")
+        .expect("rebuildable");
+    assert_eq!(receivers.kind(), PaidOutputKind::Transparent);
+    assert_eq!(
+        receivers.receivers(),
+        &[
+            UserAddressReceiver::Sapling(SAPLING),
+            UserAddressReceiver::Orchard(OTHER_ORCHARD)
+        ]
+    );
+}
+
+/// ZIP 374: the Signer confirms the address contains the paid receiver.
+#[test]
+fn an_address_without_the_paid_receiver_is_refused() {
+    let address = unified(
+        Revision::R0,
+        data(vec![
+            Receiver::Orchard(OTHER_ORCHARD),
+            Receiver::Sapling(SAPLING),
+        ]),
+        NET,
+    );
+    assert_eq!(
+        user_address_receivers(&address, &paid_orchard(), NET).err(),
+        Some(UserAddressRefusal::MissingPaidReceiver)
+    );
+    let plain = ZcashAddress::from_sapling(NET, SAPLING).encode();
+    assert_eq!(
+        user_address_receivers(&plain, &paid_orchard(), NET).err(),
+        Some(UserAddressRefusal::MissingPaidReceiver)
+    );
+}
+
+#[test]
+fn an_address_on_another_network_is_refused() {
+    let address = unified(
+        Revision::R0,
+        data(vec![Receiver::Orchard(PAID_ORCHARD)]),
+        NetworkType::Main,
+    );
+    assert_eq!(
+        user_address_receivers(&address, &paid_orchard(), NET).err(),
+        Some(UserAddressRefusal::WrongNetwork {
+            expected: NET,
+            actual: NetworkType::Main
+        })
+    );
+}
+
+#[test]
+fn a_string_that_is_no_address_is_refused() {
+    assert_eq!(
+        user_address_receivers("not an address", &paid_orchard(), NET).err(),
+        Some(UserAddressRefusal::NotAnAddress)
+    );
+}
+
+/// The app rebuilds a Revision 0 address from known receivers; anything else
+/// it would show as a different string, so no extension is sent.
+#[test]
+fn an_address_the_app_cannot_rebuild_gets_no_extension() {
+    let unknown = unified(
+        Revision::R0,
+        data(vec![
+            Receiver::Orchard(PAID_ORCHARD),
+            Receiver::Unknown {
+                typecode: UNKNOWN_TYPECODE,
+                data: vec![0; UA_SHIELDED_RECEIVER_LEN],
+            },
+        ]),
+        NET,
+    );
+    let revision_2 = unified(
+        Revision::R2,
+        data(vec![Receiver::Orchard(PAID_ORCHARD)]),
+        NET,
+    );
+    let mut with_metadata = data(vec![Receiver::Orchard(PAID_ORCHARD)]);
+    with_metadata.push(Uitem::Metadata(MetadataItem::ExpiryHeight(EXPIRY_HEIGHT)));
+    let with_metadata = unified(Revision::R2, with_metadata, NET);
+    for address in [unknown, revision_2, with_metadata] {
+        assert_eq!(
+            user_address_receivers(&address, &paid_orchard(), NET),
+            Ok(None),
+            "{address}"
+        );
+    }
+}
+
+/// ZIP 374 allows any encoding; a plain address that is the paid one is
+/// valid and carries nothing.
+#[test]
+fn the_paid_plain_transparent_address_is_accepted_without_an_extension() {
+    let plain = ZcashAddress::from_transparent_p2pkh(NET, P2PKH).encode();
+    assert_eq!(user_address_receivers(&plain, &paid_p2pkh(), NET), Ok(None));
+    let tex = ZcashAddress::from_tex(NET, P2PKH).encode();
+    assert_eq!(user_address_receivers(&tex, &paid_p2pkh(), NET), Ok(None));
+}

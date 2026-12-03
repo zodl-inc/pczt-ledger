@@ -1,6 +1,6 @@
 use crate::apdu::encode::*;
 use crate::limits::*;
-use crate::plan::validate_plan;
+use crate::plan::{validate_plan, MemoDisplay};
 use crate::test_support::{p2pkh_script, transparent_derivation, v5_plan};
 
 /// Two transparent change outputs are refused with no viewing key at all: the
@@ -9,6 +9,7 @@ use crate::test_support::{p2pkh_script, transparent_derivation, v5_plan};
 #[test]
 fn two_transparent_change_outputs_are_refused_without_viewing_keys() {
     let change = || TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
@@ -40,6 +41,7 @@ fn two_transparent_change_outputs_are_refused_without_viewing_keys() {
 #[test]
 fn the_change_output_limit_comes_from_the_bounds() {
     let change = || TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
@@ -98,6 +100,7 @@ fn a_review_with_no_outputs_is_refused_with_viewing_keys() {
         displayed_shielded_outputs: 0,
         shielded_change_outputs: Some(0),
         ..v5_plan_with_outputs(vec![TransparentOutputRecord {
+            user_address: None,
             value: 1,
             script_pubkey: p2pkh_script(),
             derivation: None,
@@ -128,6 +131,8 @@ fn v5_plan_with_outputs(outputs: Vec<TransparentOutputRecord>) -> crate::plan::P
         displayed_shielded_outputs: 1,
         shielded_change_outputs: None,
         displayed_memos: None,
+        zero_valued_displayed: Vec::new(),
+        declared_without_ovk: Vec::new(),
         missing_zip32: Vec::new(),
     }
 }
@@ -139,11 +144,13 @@ fn v5_plan_with_outputs(outputs: Vec<TransparentOutputRecord>) -> crate::plan::P
 #[test]
 fn an_unmarked_output_paying_the_change_address_is_refused() {
     let change = TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
     };
     let twin = TransparentOutputRecord {
+        user_address: None,
         value: 2,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -152,6 +159,7 @@ fn an_unmarked_output_paying_the_change_address_is_refused() {
     elsewhere.extend_from_slice(&[0x42; 20]);
     elsewhere.extend_from_slice(&[0x88, 0xAC]);
     let recipient = TransparentOutputRecord {
+        user_address: None,
         value: 3,
         script_pubkey: elsewhere,
         derivation: None,
@@ -237,5 +245,144 @@ fn memos_are_classified_the_way_the_device_renders_them() {
         memo_display(&memo),
         MemoDisplay::Hashed,
         "the empty tag followed by anything nonzero is not an empty memo"
+    );
+}
+
+/// A plan with one external transparent output, `displayed` displayed shielded
+/// outputs and `change` shielded change notes, as a plan built with viewing
+/// keys reports them.
+fn plan_with_shielded_counts(displayed: usize, change: usize) -> crate::plan::Plan {
+    let mut elsewhere = vec![0x76, 0xA9, 0x14];
+    elsewhere.extend_from_slice(&[0x42; 20]);
+    elsewhere.extend_from_slice(&[0x88, 0xAC]);
+    let recipient = TransparentOutputRecord {
+        user_address: None,
+        value: 3,
+        script_pubkey: elsewhere,
+        derivation: None,
+    };
+    crate::plan::Plan {
+        displayed_shielded_outputs: displayed,
+        shielded_change_outputs: Some(change),
+        displayed_memos: Some(Vec::new()),
+        ..v5_plan_with_outputs(vec![recipient])
+    }
+}
+
+/// From v3.10.0 shielded change may be split up to the bound beside one
+/// recipient; the old sets keep the single change output.
+#[test]
+fn shielded_change_splits_only_from_v3_10_0() {
+    let split = plan_with_shielded_counts(1, MAX_SPLIT_CHANGE_OUTPUTS);
+    assert_eq!(validate_plan(&split, &DeviceBounds::V3_10_0), Ok(()));
+    assert_eq!(validate_plan(&split, &DeviceBounds::V3_11_1), Ok(()));
+
+    let errs = validate_plan(&split, &DeviceBounds::V3_9_4).unwrap_err();
+    assert_eq!(
+        errs,
+        vec![LimitViolation::TooManyChangeOutputs {
+            got: MAX_SPLIT_CHANGE_OUTPUTS,
+            max: MAX_CHANGE_OUTPUTS,
+            shielded: Some(MAX_SPLIT_CHANGE_OUTPUTS),
+        }]
+    );
+}
+
+/// The retained budget bounds displayed outputs and change notes together:
+/// two recipients leave room for four change notes, not five.
+#[test]
+fn the_retained_budget_counts_displayed_outputs_and_change_together() {
+    let fits = plan_with_shielded_counts(2, MAX_RETAINED_SHIELDED_OUTPUTS - 2);
+    assert_eq!(validate_plan(&fits, &DeviceBounds::V3_11_1), Ok(()));
+
+    let over = plan_with_shielded_counts(2, MAX_RETAINED_SHIELDED_OUTPUTS - 1);
+    assert_eq!(
+        validate_plan(&over, &DeviceBounds::V3_11_1).unwrap_err(),
+        vec![LimitViolation::TooManyRetainedShieldedOutputs {
+            got: MAX_RETAINED_SHIELDED_OUTPUTS + 1,
+            max: MAX_RETAINED_SHIELDED_OUTPUTS,
+        }]
+    );
+}
+
+/// A transparent change output beside a shielded change note is refused by a
+/// splitting app, which no longer counts them as one limit.
+#[test]
+fn transparent_and_shielded_change_are_refused_together() {
+    let change = TransparentOutputRecord {
+        user_address: None,
+        value: 1,
+        script_pubkey: p2pkh_script(),
+        derivation: Some(transparent_derivation()),
+    };
+    let plan = crate::plan::Plan {
+        displayed_shielded_outputs: 1,
+        shielded_change_outputs: Some(1),
+        displayed_memos: Some(Vec::new()),
+        ..v5_plan_with_outputs(vec![change])
+    };
+    assert_eq!(
+        validate_plan(&plan, &DeviceBounds::V3_11_1).unwrap_err(),
+        vec![LimitViolation::TransparentAndShieldedChange { shielded: 1 }]
+    );
+}
+
+/// With no external output the device shows the change notes, so shielding
+/// into more notes than the displayed budget is refused; one recipient beside
+/// the same notes is not.
+#[test]
+fn a_self_transfer_reveals_its_change_within_the_displayed_budget() {
+    let self_transfer = |change| crate::plan::Plan {
+        displayed_shielded_outputs: 0,
+        shielded_change_outputs: Some(change),
+        displayed_memos: Some(Vec::new()),
+        ..v5_plan_with_outputs(Vec::new())
+    };
+    assert_eq!(
+        validate_plan(
+            &self_transfer(MAX_DISPLAYED_SHIELDED_OUTPUTS),
+            &DeviceBounds::V3_11_1
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_plan(
+            &self_transfer(MAX_DISPLAYED_SHIELDED_OUTPUTS + 1),
+            &DeviceBounds::V3_11_1
+        )
+        .unwrap_err(),
+        vec![LimitViolation::TooManyRevealedChangeOutputs {
+            got: MAX_DISPLAYED_SHIELDED_OUTPUTS + 1,
+            max: MAX_DISPLAYED_SHIELDED_OUTPUTS,
+        }]
+    );
+    assert_eq!(
+        validate_plan(
+            &plan_with_shielded_counts(0, MAX_DISPLAYED_SHIELDED_OUTPUTS + 1),
+            &DeviceBounds::V3_11_1
+        ),
+        Ok(())
+    );
+}
+
+/// A zero-valued output the OVK opens takes a displayed slot and its memo a
+/// share of the budget up to v3.11.0, and neither from v3.11.1, which never
+/// decrypts it.
+#[test]
+fn zero_valued_outputs_leave_the_review_from_v3_11_1() {
+    let five_shown = crate::plan::Plan {
+        zero_valued_displayed: vec![(Section::Orchard, 0)],
+        displayed_memos: Some(vec![(Section::Orchard, 0, MemoDisplay::Hashed)]),
+        ..plan_with_shielded_counts(MAX_DISPLAYED_SHIELDED_OUTPUTS + 1, 0)
+    };
+    assert_eq!(validate_plan(&five_shown, &DeviceBounds::V3_11_1), Ok(()));
+    let errs = validate_plan(&five_shown, &DeviceBounds::V3_10_0).unwrap_err();
+    assert!(
+        errs.contains(&LimitViolation::TooManyDisplayedShieldedOutputs {
+            got: MAX_DISPLAYED_SHIELDED_OUTPUTS + 1,
+            max: MAX_DISPLAYED_SHIELDED_OUTPUTS,
+            exact: true,
+        }),
+        "{errs:?}"
     );
 }

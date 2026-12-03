@@ -36,6 +36,16 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{chunk_command, p1, p2, Apdu, Finish, Ins};
 
+mod extension;
+
+pub use extension::{
+    OutputExtension, PaidOutputKind, UserAddressReceiver, UserAddressReceivers,
+    UserAddressReceiversError, MAX_DECLARED_ACCOUNT_INDEX, OUTPUT_EXTENSION_ACCOUNT,
+    OUTPUT_EXTENSION_ACCOUNT_LEN, OUTPUT_EXTENSION_USER_ADDRESS, UA_MAX_TRANSPORTED_RECEIVERS,
+    UA_SHIELDED_RECEIVER_LEN, UA_TRANSPARENT_RECEIVER_LEN, UA_TYPECODE_ORCHARD, UA_TYPECODE_P2PKH,
+    UA_TYPECODE_P2SH, UA_TYPECODE_SAPLING,
+};
+
 /// The `Debug` form of a field whose value must not appear in a log.
 const REDACTED: &str = "[redacted]";
 
@@ -545,6 +555,10 @@ pub struct TransparentOutputRecord {
     /// Optional `bip32_derivation`; `Some` marks the output as change, and the
     /// device then verifies the pubkey against its own derivation.
     pub(crate) derivation: Option<TransparentDerivation>,
+    /// The user address extension, after an empty `bip32_derivation`. Never
+    /// beside a `derivation`: the app reads the extension block only after a
+    /// count of zero.
+    pub(crate) user_address: Option<UserAddressReceivers>,
 }
 
 impl core::fmt::Debug for TransparentOutputRecord {
@@ -553,9 +567,40 @@ impl core::fmt::Debug for TransparentOutputRecord {
             .field("value", &self.value)
             .field("script_pubkey", &Redacted(self.script_pubkey.len()))
             .field("derivation", &self.derivation)
+            .field(
+                "user_address",
+                &self.user_address.as_ref().map(|r| r.receivers().len()),
+            )
             .finish()
     }
 }
+
+/// Why a user address cannot be attached to a transparent output record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransparentUserAddressError {
+    /// The output is change: the app reads no extension after a derivation.
+    ChangeOutput,
+    /// The receivers were checked for a shielded output, so they may hold a
+    /// transparent receiver the app refuses beside a transparent output.
+    NotForTransparentOutput,
+}
+
+impl core::fmt::Display for TransparentUserAddressError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            TransparentUserAddressError::ChangeOutput => {
+                write!(f, "a change output carries no user address")
+            }
+            TransparentUserAddressError::NotForTransparentOutput => write!(
+                f,
+                "the user address receivers were checked for a shielded output"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for TransparentUserAddressError {}
 
 impl TransparentOutputRecord {
     /// An output record from its raw fields, in wire order.
@@ -568,7 +613,37 @@ impl TransparentOutputRecord {
             value,
             script_pubkey,
             derivation,
+            user_address: None,
         }
+    }
+
+    /// The record with the receivers of the address the user entered attached
+    /// as its user address extension.
+    ///
+    /// # Errors
+    ///
+    /// [`TransparentUserAddressError::ChangeOutput`] for a change output, and
+    /// [`TransparentUserAddressError::NotForTransparentOutput`] for receivers
+    /// built for [`PaidOutputKind::Shielded`].
+    pub fn with_user_address(
+        self,
+        receivers: UserAddressReceivers,
+    ) -> Result<Self, TransparentUserAddressError> {
+        if self.derivation.is_some() {
+            return Err(TransparentUserAddressError::ChangeOutput);
+        }
+        if receivers.kind() != PaidOutputKind::Transparent {
+            return Err(TransparentUserAddressError::NotForTransparentOutput);
+        }
+        Ok(TransparentOutputRecord {
+            user_address: Some(receivers),
+            ..self
+        })
+    }
+
+    /// The user address extension, if one is attached.
+    pub fn user_address(&self) -> Option<&UserAddressReceivers> {
+        self.user_address.as_ref()
     }
 
     /// The value in zatoshis.
@@ -678,9 +753,16 @@ pub fn transparent_output_groups(
         groups.push(script_group(&output.script_pubkey));
 
         // bip32_derivation packet: CompactSize count 0 or 1, then the entry.
+        // After a count of zero, `parse_transparent_output_bip32_derivation`
+        // reads the rest of the packet as the output extension block.
         let mut deriv = Vec::new();
         match &output.derivation {
-            None => write_compact_size(&mut deriv, 0),
+            None => {
+                write_compact_size(&mut deriv, 0);
+                if let Some(receivers) = &output.user_address {
+                    OutputExtension::UserAddress(receivers.clone()).write(&mut deriv);
+                }
+            }
             Some(d) => {
                 write_compact_size(&mut deriv, 1);
                 d.write_entry(&mut deriv)?;
@@ -834,6 +916,11 @@ pub struct ShieldedActionRecord {
     /// Must be `None` for an Orchard action: `parse_orchard_output_metadata`
     /// accepts only the 115-byte packet.
     pub(crate) note_plaintext_version: Option<u8>,
+    /// The output extension that ends the output metadata packet, after `rcv`
+    /// and, on Ironwood, the `notePlaintextVersion` byte, which must then be
+    /// present. `None` on change and dummy outputs, which the app refuses
+    /// either tag on.
+    pub(crate) extension: Option<OutputExtension>,
 }
 
 impl core::fmt::Debug for ShieldedActionRecord {
@@ -863,6 +950,7 @@ impl core::fmt::Debug for ShieldedActionRecord {
             .field("rseed", &REDACTED)
             .field("rcv", &REDACTED)
             .field("note_plaintext_version", &self.note_plaintext_version)
+            .field("extension", &self.extension)
             .finish()
     }
 }
@@ -922,6 +1010,11 @@ impl ShieldedActionRecord {
     /// The Ironwood note-plaintext lead byte, `None` on an Orchard action.
     pub fn note_plaintext_version(&self) -> Option<u8> {
         self.note_plaintext_version
+    }
+
+    /// The output extension the metadata packet ends with, if any.
+    pub fn extension(&self) -> Option<&OutputExtension> {
+        self.extension.as_ref()
     }
 }
 
@@ -1098,6 +1191,11 @@ pub fn shielded_action_groups(
         meta.extend_from_slice(&a.rcv);
         if let Some(v) = a.note_plaintext_version {
             meta.push(v);
+        }
+        // `parse_output_extensions` reads what follows `rcv` (Orchard) or the
+        // version byte (Ironwood) as the extension block.
+        if let Some(extension) = &a.extension {
+            extension.write(&mut meta);
         }
         groups.push(meta);
     }

@@ -142,8 +142,9 @@ not a refactor; it is a redesign, and needs maintainer sign-off first.
 7. **Version-gate device bounds through `DeviceCaps` / `DeviceBounds`**, never
    as compiled-in constants. The only version refusal is an app older than
    v3.6.0, which has no PCZT instructions. Versions from v3.6.0 up to the
-   oldest supported commit share its constants and get its bounds; v3.9.3
-   and v3.9.4 each get their own. A version above the pin is one the crate has not been checked against, and it gets no
+   oldest supported commit share its constants and get its bounds; every
+   released version from v3.9.3 up to the pin maps to a named set by exact
+   match. A version above the pin is one the crate has not been checked against, and it gets no
    set: `DeviceBounds::for_caps` answers `None` rather than choosing one,
    since a newer app is never assumed to be at least as permissive and the
    crate has not read its constants either. The choice is the caller's and is

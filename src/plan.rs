@@ -25,7 +25,12 @@
 //!   wire type exposes no getter for `recipient`, `value`, `rho`, `rseed`,
 //!   `alpha` or `zip32_derivation`.
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec::Vec,
+};
 
 use ff::PrimeField;
 use orchard::{
@@ -37,19 +42,27 @@ use pczt::{
     Pczt,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, OrchardProtocolRevision},
+    consensus::{BlockHeight, BranchId, NetworkType, OrchardProtocolRevision},
     value::Zatoshis,
 };
+use zcash_transparent::address::TransparentAddress;
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, DerivationPath, ShieldedActionRecord, StreamPlan, TransparentDerivation,
-    TransparentInputRecord, TransparentOutputRecord, TxFormat, Zip32Derivation,
-    NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
+    BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord, StreamPlan,
+    TransparentDerivation, TransparentInputRecord, TransparentOutputRecord, TxFormat,
+    Zip32Derivation, NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
-    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Section,
-    MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
+    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Network, Section,
+    MAX_TRANSPARENT_CHANGE_OUTPUTS, MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID,
+    V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
+
+use self::user_address::{output_user_address, PaidReceiver};
+
+mod user_address;
+
+pub use self::user_address::UserAddressRefusal;
 
 /// The `common::Global` fields the `PCZT_HEADER` record needs.
 ///
@@ -422,6 +435,28 @@ pub enum PlanError {
         /// Index of the action.
         index: usize,
     },
+    /// An output opens under the keys of an account supplied as another
+    /// account of the seed, but that account is the one being spent, which
+    /// the device refuses to be declared (`own_account_path`).
+    DeclaredAccountIsSpent {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+        /// The account.
+        account: u32,
+    },
+    /// An output's ZIP 374 `user_address`, which a Signer must confirm
+    /// contains the receiver the output pays, is refused.
+    UserAddressRefused {
+        /// The output's section: [`Section::TransparentOutput`],
+        /// [`Section::Orchard`] or [`Section::Ironwood`].
+        section: Section,
+        /// Index of the output or action.
+        index: usize,
+        /// Why.
+        reason: UserAddressRefusal,
+    },
     /// A note value above `MAX_MONEY`, which the device refuses at the
     /// action's value packet (`read_orchard_value` goes through
     /// `Zatoshis::from_nonnegative_i64_le_bytes`) and `orchard::value::NoteValue`
@@ -629,6 +664,23 @@ impl core::fmt::Display for PlanError {
                  review of such a bundle and refuses before the first APDU",
                 bundle_version.value_pool(),
                 bundle_version.protocol_version()
+            ),
+            PlanError::DeclaredAccountIsSpent {
+                section,
+                index,
+                account,
+            } => write!(
+                f,
+                "{section} {index} pays account {account}, which was supplied as another account of \
+                 the seed but is the account being spent"
+            ),
+            PlanError::UserAddressRefused {
+                section,
+                index,
+                reason,
+            } => write!(
+                f,
+                "{section} {index} records the address the user entered, and {reason}"
             ),
             PlanError::UndecryptableOutput { section, index } => write!(
                 f,
@@ -873,6 +925,23 @@ pub struct Plan {
     /// device is the first to count them against its retention budget
     /// ([`crate::limits::DeviceBounds::retained_memo_bytes`]).
     pub(crate) displayed_memos: Option<Vec<(Section, usize, MemoDisplay)>>,
+    /// The zero-valued outputs among [`Self::displayed_shielded_outputs`]:
+    /// those the account's external OVK opens, as `(section, index)`.
+    ///
+    /// An app up to v3.11.0 displays them; from v3.11.1 a zero-valued output
+    /// is a dummy, never decrypted and never shown
+    /// ([`crate::limits::DeviceBounds::zero_valued_outputs_reviewed`]), so
+    /// [`validate_plan`] takes them out of the displayed count and the memo
+    /// budget for such an app. Empty for a plan built without viewing keys,
+    /// which cannot open them.
+    pub(crate) zero_valued_displayed: Vec<(Section, usize)>,
+    /// Shielded outputs declared as paying another account of the seed that
+    /// the account's external OVK does not open, as `(section, index)`.
+    ///
+    /// An app from v3.10.0 opens them under the declared account's keys. An
+    /// older app is sent them without the declaration and refuses them as
+    /// outputs it cannot decrypt.
+    pub(crate) declared_without_ovk: Vec<(Section, usize)>,
     /// Actions whose `zip32_derivation` was absent and was replaced by a
     /// placeholder so the plan could still be built for validation.
     ///
@@ -925,6 +994,13 @@ impl Plan {
     /// the plan was built without the viewing keys that reveal them.
     pub fn displayed_memos(&self) -> Option<&[(Section, usize, MemoDisplay)]> {
         self.displayed_memos.as_deref()
+    }
+
+    /// The zero-valued outputs counted in [`Self::displayed_shielded_outputs`],
+    /// as `(section, index)`: displayed by an app up to v3.11.0 and never by a
+    /// later one.
+    pub fn zero_valued_displayed_outputs(&self) -> &[(Section, usize)] {
+        &self.zero_valued_displayed
     }
 
     /// The transaction format the plan streams.
@@ -1000,10 +1076,51 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         Err(violations) => violations,
     };
 
+    // An app from v3.11.1 never decrypts a zero-valued output, so the ones the
+    // OVK opens are not on its review; see `Plan::zero_valued_displayed`.
+    let unreviewed: &[(Section, usize)] = if bounds.zero_valued_outputs_reviewed {
+        &[]
+    } else {
+        &plan.zero_valued_displayed
+    };
+    let displayed = plan.displayed_shielded_outputs - unreviewed.len();
+
+    // Destination-account declarations: the app derives keys for a bounded
+    // number of other accounts, and a declared output only those keys open
+    // cannot be reviewed by an app that is not sent the declaration.
+    let declared_account = |action: &ShieldedActionRecord| match action.extension {
+        Some(OutputExtension::DestinationAccount(account)) if bounds.declared_accounts > 0 => {
+            Some(account)
+        }
+        _ => None,
+    };
+    for &(section, index) in &plan.declared_without_ovk {
+        let actions = match section {
+            Section::Ironwood => plan.stream.ironwood_actions.as_deref().unwrap_or(&[]),
+            _ => &plan.stream.orchard_actions[..],
+        };
+        if actions.get(index).and_then(declared_account).is_none() {
+            out.push(LimitViolation::DeclaredOutputUnreadable { section, index });
+        }
+    }
+    let declared: BTreeSet<u32> = plan
+        .stream
+        .orchard_actions
+        .iter()
+        .chain(plan.stream.ironwood_actions.iter().flatten())
+        .filter_map(declared_account)
+        .collect();
+    if declared.len() > bounds.declared_accounts {
+        out.push(LimitViolation::TooManyDeclaredAccounts {
+            got: declared.len(),
+            max: bounds.declared_accounts,
+        });
+    }
+
     let max = bounds.displayed_shielded_outputs;
-    if plan.displayed_shielded_outputs > max {
+    if displayed > max {
         out.push(LimitViolation::TooManyDisplayedShieldedOutputs {
-            got: plan.displayed_shielded_outputs,
+            got: displayed,
             max,
             exact: plan.displayed_count_is_exact(),
         });
@@ -1017,6 +1134,9 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         let max = bounds.retained_memo_bytes;
         let mut retained = 0usize;
         for &(section, index, memo) in memos {
+            if unreviewed.contains(&(section, index)) {
+                continue;
+            }
             let budget = max.saturating_sub(retained);
             match memo {
                 MemoDisplay::Empty => {}
@@ -1049,7 +1169,7 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     // check runs only with them. See `LimitViolation::NoReviewableOutputs`.
     if plan.stream.transparent_outputs.is_empty()
         && plan.shielded_change_outputs == Some(0)
-        && plan.displayed_shielded_outputs == 0
+        && displayed == 0
     {
         out.push(LimitViolation::NoReviewableOutputs);
     }
@@ -1073,10 +1193,67 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         .filter(|o| o.derivation.is_some())
         .count();
     let shielded = plan.shielded_change_outputs;
-    let got = shielded.unwrap_or(0) + transparent;
     let max = bounds.change_outputs;
-    if got > max {
-        out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
+    if bounds.split_change {
+        // From v3.10.0 the shielded parsers no longer share the change flag
+        // with the transparent one: transparent change is one output, never
+        // beside a shielded change note, and shielded change may be split up
+        // to the bound.
+        if transparent > MAX_TRANSPARENT_CHANGE_OUTPUTS {
+            out.push(LimitViolation::TooManyChangeOutputs {
+                got: transparent,
+                max: MAX_TRANSPARENT_CHANGE_OUTPUTS,
+                shielded,
+            });
+        }
+        if let Some(shielded_count) = shielded {
+            if transparent > 0 && shielded_count > 0 {
+                out.push(LimitViolation::TransparentAndShieldedChange {
+                    shielded: shielded_count,
+                });
+            }
+            if shielded_count > max {
+                out.push(LimitViolation::TooManyChangeOutputs {
+                    got: shielded_count,
+                    max,
+                    shielded,
+                });
+            }
+        }
+    } else {
+        let got = shielded.unwrap_or(0) + transparent;
+        if got > max {
+            out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
+        }
+    }
+
+    // The retained-output budget, displayed outputs and change notes together
+    // (`claim_retained_shielded_output`); with the keys the change is counted.
+    if let Some(max) = bounds.retained_shielded_outputs {
+        let got = displayed + shielded.unwrap_or(0);
+        if got > max {
+            out.push(LimitViolation::TooManyRetainedShieldedOutputs { got, max });
+        }
+    }
+
+    // A transaction with no external output shows its change notes instead
+    // (`reveal_self_outputs` at the trailer), so they must fit the displayed
+    // budget; whether every output is change takes the keys to know.
+    let external_transparent = plan
+        .stream
+        .transparent_outputs
+        .iter()
+        .any(|o| o.derivation.is_none());
+    if let Some(shielded_count) = shielded {
+        if !external_transparent
+            && displayed == 0
+            && shielded_count > bounds.displayed_shielded_outputs
+        {
+            out.push(LimitViolation::TooManyRevealedChangeOutputs {
+                got: shielded_count,
+                max: bounds.displayed_shielded_outputs,
+            });
+        }
     }
 
     // A branch this crate knows and the connected app does not; see
@@ -1299,6 +1476,11 @@ pub fn build_plan_with_keys(
         }
     }
 
+    // `validate_records` refuses any other coin type, so an output's
+    // `user_address` is checked against no network only on a plan that is
+    // refused anyway.
+    let network = Network::from_coin_type(global.coin_type).map(Network::network_type);
+
     let header = crate::apdu::encode::HeaderRecord {
         pczt_version: format.pczt_version(),
         tx_version: global.tx_version,
@@ -1395,10 +1577,44 @@ pub fn build_plan_with_keys(
                     }
                 };
 
+                let refused = |reason| {
+                    TransparentError::Custom(PlanError::UserAddressRefused {
+                        section: Section::TransparentOutput,
+                        index,
+                        reason,
+                    })
+                };
+                // A non-standard script pays no address, so no address can
+                // contain its receiver; `validate_records` refuses the script.
+                let user_address = match (
+                    output.user_address(),
+                    TransparentAddress::from_script_pubkey(output.script_pubkey()),
+                    network,
+                ) {
+                    (None, _, _) => None,
+                    (Some(address), Some(paid), Some(network)) => output_user_address(
+                        Some(address),
+                        &PaidReceiver::Transparent(paid),
+                        network,
+                    )
+                    .map_err(refused)?,
+                    (Some(_), None, _) => {
+                        return Err(refused(UserAddressRefusal::MissingPaidReceiver))
+                    }
+                    (Some(_), Some(_), None) => {
+                        return Err(refused(UserAddressRefusal::UnknownNetwork))
+                    }
+                };
+                // Change is marked by its derivation, after which the app
+                // reads no extension.
+                let user_address =
+                    user_address.filter(|_| derivation.is_none() && *wire.value() != 0);
+
                 transparent_outputs.push(TransparentOutputRecord {
                     value: *wire.value(),
                     script_pubkey: wire.script_pubkey().clone(),
                     derivation,
+                    user_address,
                 });
             }
 
@@ -1411,7 +1627,7 @@ pub fn build_plan_with_keys(
 
     let verifier = verifier
         .with_orchard::<PlanError, _>(|bundle| {
-            orchard = convert_bundle(Section::Orchard, bundle, wire_orchard_anchor, keys)
+            orchard = convert_bundle(Section::Orchard, bundle, wire_orchard_anchor, keys, network)
                 .map_err(OrchardError::Custom)?;
             Ok(())
         })
@@ -1425,8 +1641,14 @@ pub fn build_plan_with_keys(
     if format == TxFormat::V6 {
         verifier
             .with_ironwood::<PlanError, _>(|bundle| {
-                ironwood = convert_bundle(Section::Ironwood, bundle, wire_ironwood_anchor, keys)
-                    .map_err(OrchardError::Custom)?;
+                ironwood = convert_bundle(
+                    Section::Ironwood,
+                    bundle,
+                    wire_ironwood_anchor,
+                    keys,
+                    network,
+                )
+                .map_err(OrchardError::Custom)?;
                 Ok(())
             })
             .map_err(|e| match e {
@@ -1464,6 +1686,16 @@ pub fn build_plan_with_keys(
             memos.extend(ironwood.displayed_memos);
             memos
         }),
+        declared_without_ovk: {
+            let mut outputs = orchard.declared_without_ovk;
+            outputs.extend(ironwood.declared_without_ovk);
+            outputs
+        },
+        zero_valued_displayed: {
+            let mut outputs = orchard.zero_valued_displayed;
+            outputs.extend(ironwood.zero_valued_displayed);
+            outputs
+        },
         missing_zip32,
     })
 }
@@ -1484,7 +1716,31 @@ struct BundleRecords {
     /// The displayed outputs' memos, classified, in action order. Empty when
     /// no viewing keys were supplied.
     displayed_memos: Vec<(Section, usize, MemoDisplay)>,
+    /// The displayed outputs of this bundle that carry no value. Empty when no
+    /// viewing keys were supplied.
+    zero_valued_displayed: Vec<(Section, usize)>,
+    /// The outputs of this bundle declared as paying another account that the
+    /// account's external OVK does not open.
+    declared_without_ovk: Vec<(Section, usize)>,
     missing_zip32: Vec<(Section, usize)>,
+}
+
+/// The position of the account in a ZIP 32 path `m/32'/coin'/account'`.
+const ZIP32_ACCOUNT_COMPONENT: usize = 2;
+
+/// The first of the seed's other accounts whose keys open the action's
+/// output, with the output's memo.
+fn declared_account(
+    keys: &crate::viewing::AccountViewingKeys,
+    action: &orchard::pczt::Action,
+    bundle_version: BundleVersion,
+) -> Result<Option<(zip32::AccountId, [u8; crate::viewing::MEMO_SIZE])>, UnsupportedBundleVersion> {
+    for other in keys.other_accounts() {
+        if let Some(memo) = other.opens(action, bundle_version)? {
+            return Ok(Some((other.account(), memo)));
+        }
+    }
+    Ok(None)
 }
 
 /// Extracts the single `bip32_derivation` entry of a transparent input or
@@ -1521,6 +1777,7 @@ fn convert_bundle(
     bundle: &orchard::pczt::Bundle,
     wire_anchor: Option<[u8; 32]>,
     keys: Option<&crate::viewing::AccountViewingKeys>,
+    network: Option<NetworkType>,
 ) -> Result<BundleRecords, PlanError> {
     let mut out = BundleRecords::default();
 
@@ -1803,9 +2060,73 @@ fn convert_bundle(
             .transpose()
             .map_err(no_domain)?
             .unwrap_or(false);
+        // Every `user_address` is checked; the extension goes only on an
+        // output the device will show: not change, not a zero-valued output
+        // (a dummy from v3.11.1), and not one the keys could not open.
+        let user_address = match (output.user_address(), network) {
+            (None, _) => None,
+            (Some(address), Some(network)) => {
+                output_user_address(Some(address), &PaidReceiver::Orchard(recipient), network)
+                    .map_err(|reason| PlanError::UserAddressRefused {
+                        section,
+                        index,
+                        reason,
+                    })?
+            }
+            (Some(_), None) => {
+                return Err(PlanError::UserAddressRefused {
+                    section,
+                    index,
+                    reason: UserAddressRefusal::UnknownNetwork,
+                })
+            }
+        };
+        // A nonzero output that is not change and opens under another account
+        // of the seed is declared to the device as paying that account
+        // (`validate_current_orchard_output`): the device then opens it under
+        // that account's keys alone, and shows it as the account.
+        let declared = match keys {
+            Some(keys) if !is_change && value != 0 => {
+                declared_account(keys, action, bundle_version).map_err(no_domain)?
+            }
+            _ => None,
+        };
+        let mut shown = false;
+        let mut extension = None;
         if is_change {
             // Change gets no screen, and the device runs no further trial.
             out.change_outputs += 1;
+        } else if let Some((account, memo)) = declared {
+            let index_of = u32::from(account);
+            // `own_account_path` refuses the account being spent.
+            if zip32_derivation
+                .path
+                .components()
+                .get(ZIP32_ACCOUNT_COMPONENT)
+                == Some(&zip32::ChildIndex::hardened(index_of).index())
+            {
+                return Err(PlanError::DeclaredAccountIsSpent {
+                    section,
+                    index,
+                    account: index_of,
+                });
+            }
+            // An app that predates the extension is sent the plain record and
+            // reviews the output by the external OVK, as any other.
+            let recovered = keys
+                .map(|k| k.recover_output(action, bundle_version))
+                .transpose()
+                .map_err(no_domain)?
+                .flatten();
+            if recovered.is_none() {
+                out.declared_without_ovk.push((section, index));
+            }
+            // `push_own_account_output` claims a displayed and a retained slot
+            // and keeps the memo, like any displayed output.
+            out.displayed_outputs += 1;
+            out.displayed_memos
+                .push((section, index, memo_display(&memo)));
+            extension = Some(OutputExtension::DestinationAccount(index_of));
         } else {
             // `transpose` rather than a flatten: the two comparisons below
             // read `None` (no keys were supplied) apart from `Some(None)`
@@ -1821,7 +2142,11 @@ fn convert_bundle(
                 return Err(PlanError::UndecryptableOutput { section, index });
             }
             if value != 0 || matches!(recovered, Some(Some(_))) {
+                shown = value != 0;
                 out.displayed_outputs += 1;
+                if value == 0 {
+                    out.zero_valued_displayed.push((section, index));
+                }
                 // With keys every displayed output was just opened, so its
                 // memo is in hand for the retention budget.
                 if let Some(Some(memo)) = &recovered {
@@ -1850,6 +2175,11 @@ fn convert_bundle(
             rseed,
             rcv,
             note_plaintext_version,
+            extension: extension.or_else(|| {
+                user_address
+                    .filter(|_| shown)
+                    .map(OutputExtension::UserAddress)
+            }),
         });
     }
 
