@@ -863,7 +863,7 @@ fn each_app_is_sent_only_the_extensions_it_reads() {
             "v{version:?} refuses what it cannot read"
         );
         let mut plan = unfitted;
-        fit_extensions_to_caps(&mut plan, &caps);
+        fit_extensions_to_device(&mut plan, &caps, &caps.bounds().expect("a known version"));
         assert_eq!(extension_tags(&plan), expected, "v{version:?}");
         validate_against_caps(&plan, &caps).expect("a fitted plan is accepted");
     }

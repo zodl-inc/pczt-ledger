@@ -8914,3 +8914,317 @@ mod transparent_user_address_extension {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Destination-account extension
+// ---------------------------------------------------------------------------
+
+mod destination_account_extension {
+    use super::*;
+
+    use pczt_ledger::{
+        apdu::encode::{OutputExtension, OUTPUT_EXTENSION_ACCOUNT_LEN},
+        viewing::OtherAccount,
+    };
+
+    /// One transparent input, less the ZIP 317 fee for it and two Orchard
+    /// actions (the payment and the padding dummy), paid to one recipient.
+    const ONE_RECIPIENT_VALUE: u64 = 1_145_000;
+    /// One transparent input, less the ZIP 317 fee for it and five Orchard
+    /// actions, split five ways.
+    const FIVE_RECIPIENTS_VALUE: u64 = 226_000;
+    /// The other account of the seed the fixtures pay.
+    const OTHER_ACCOUNT: u32 = 1;
+    /// The pinned app, which reads both output extensions.
+    const PINNED_APP: (u8, u8, u8) = (3, 11, 2);
+    /// The first app that reads the destination-account extension.
+    const ACCOUNT_APP: (u8, u8, u8) = (3, 10, 0);
+    /// An app that reads no output extension.
+    const NO_EXTENSION_APP: (u8, u8, u8) = (3, 9, 4);
+    /// A version above the pin, which no bounds set is chosen for.
+    const UNKNOWN_APP: (u8, u8, u8) = (3, 12, 0);
+    /// The value of the transparent coin the fixtures spend.
+    const INPUT_VALUE: u64 = 1_160_000;
+
+    /// The Orchard key of account `n` of a seed other than the fixture's own
+    /// account: any key the account's own does not open.
+    fn other_fvk(n: u32) -> FullViewingKey {
+        let byte = u8::try_from(n + 1).expect("a small account index");
+        FullViewingKey::from(&SpendingKey::from_bytes([byte; 32]).expect("valid spending key"))
+    }
+
+    fn other_account(n: u32) -> OtherAccount {
+        OtherAccount::new(
+            zip32::AccountId::try_from(n).expect("a valid account"),
+            other_fvk(n),
+        )
+        .expect("within the device's bound")
+    }
+
+    /// V5, transparent input → one Orchard output to each of `recipients`,
+    /// encrypted under `ovk`.
+    fn fixture_paying(
+        recipients: &[FullViewingKey],
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+        each: u64,
+    ) -> Fixture {
+        let params = v5_network();
+        let t = transparent_keys(&params);
+        let (sk, _) = orchard_keys();
+        let mut builder = Builder::new(
+            params,
+            TARGET_HEIGHT.into(),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: Some(orchard::Anchor::empty_tree()),
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        builder
+            .add_transparent_p2pkh_input(
+                t.pubkey,
+                OutPoint::new([1u8; 32], 1),
+                TxOut::new(
+                    Zatoshis::const_from_u64(INPUT_VALUE),
+                    t.address.script().into(),
+                ),
+            )
+            .expect("transparent input");
+        for fvk in recipients {
+            builder
+                .add_orchard_output::<zip317::FeeRule>(
+                    ovk.clone(),
+                    fvk.address_at(0u32, Scope::External),
+                    Zatoshis::from_u64(each).expect("a valid amount"),
+                    MemoBytes::empty(),
+                )
+                .expect("orchard output");
+        }
+        let parts = builder
+            .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+            .expect("build_for_pczt");
+        Fixture {
+            bytes: finish_fixture(parts, Some(t.pubkey.serialize())),
+            orchard_ask: SpendAuthorizingKey::from(&sk),
+            transparent_sk: Some(t.sk),
+            change_pubkey: t.change_pubkey.serialize(),
+            change_output_index: None,
+        }
+    }
+
+    fn source_ovk() -> Option<orchard::keys::OutgoingViewingKey> {
+        Some(orchard_keys().1.to_ovk(Scope::External))
+    }
+
+    fn keys_with(others: Vec<OtherAccount>) -> AccountViewingKeys {
+        canned_viewing_keys().with_other_accounts(others)
+    }
+
+    fn new_session(
+        fixture: &Fixture,
+        version: (u8, u8, u8),
+        keys: AccountViewingKeys,
+    ) -> Result<LedgerSignSession, SessionError> {
+        LedgerSignSession::new(
+            &fixture.bytes,
+            DeviceCaps::from_version(version.0, version.1, version.2),
+            fixture.params_with_keys(None, keys),
+        )
+    }
+
+    fn paying_action(fixture: &Fixture) -> usize {
+        fixture
+            .pczt()
+            .orchard()
+            .actions()
+            .iter()
+            .position(|a| a.output().value().is_some_and(|v| v != 0))
+            .expect("one action pays the recipient")
+    }
+
+    fn violations(err: &SessionError) -> Vec<LedgerViolation> {
+        match err {
+            SessionError::Validation(v) => v.clone(),
+            other => panic!("not a validation error: {other}"),
+        }
+    }
+
+    #[test]
+    fn an_output_to_another_account_is_declared_to_an_app_that_reads_it() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let index = paying_action(&fixture);
+        for version in [ACCOUNT_APP, PINNED_APP] {
+            let mut session = new_session(
+                &fixture,
+                version,
+                keys_with(vec![other_account(OTHER_ACCOUNT)]),
+            )
+            .expect("accepted");
+            assert_eq!(
+                session.plan().stream().orchard_actions()[index].extension(),
+                Some(&OutputExtension::DestinationAccount(OTHER_ACCOUNT))
+            );
+            let mut device = FakeDevice::new();
+            device.version = version;
+            drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+            let wire = device.wire();
+            assert_eq!(
+                wire.orchard_actions[index].extensions,
+                vec![WireExtension {
+                    tag: OUTPUT_EXTENSION_ACCOUNT,
+                    value: OTHER_ACCOUNT.to_le_bytes().to_vec(),
+                }]
+            );
+            assert_eq!(
+                wire.orchard_actions[index].extensions[0].value.len(),
+                usize::from(OUTPUT_EXTENSION_ACCOUNT_LEN)
+            );
+        }
+    }
+
+    /// Without the other account's keys the output is an ordinary payment,
+    /// reviewed through the external OVK.
+    #[test]
+    fn an_output_is_declared_only_for_an_account_supplied() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let session = new_session(&fixture, PINNED_APP, canned_viewing_keys()).expect("accepted");
+        assert!(session
+            .plan()
+            .stream()
+            .orchard_actions()
+            .iter()
+            .all(|a| a.extension().is_none()));
+    }
+
+    /// An app that predates the extension reviews the output through the
+    /// external OVK, as before.
+    #[test]
+    fn an_older_app_is_sent_the_plain_record() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let mut session = new_session(
+            &fixture,
+            NO_EXTENSION_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = FakeDevice::new();
+        device.version = NO_EXTENSION_APP;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        assert!(device
+            .wire()
+            .orchard_actions
+            .iter()
+            .all(|a| a.extensions.is_empty()));
+    }
+
+    /// An output the external OVK cannot recover is reviewable only through
+    /// the declaration: accepted for an app that reads it, refused before the
+    /// first APDU for one that does not.
+    #[test]
+    fn an_output_only_the_other_account_opens_needs_the_declaration() {
+        let fixture = fixture_paying(&[other_fvk(OTHER_ACCOUNT)], None, ONE_RECIPIENT_VALUE);
+        let index = paying_action(&fixture);
+        new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("the declared account's keys open it");
+
+        let err = new_session(
+            &fixture,
+            NO_EXTENSION_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect_err("refused");
+        assert!(
+            violations(&err).contains(&LedgerViolation::Limit(
+                LimitViolation::DeclaredOutputUnreadable {
+                    section: Section::Orchard,
+                    index,
+                }
+            )),
+            "{err}"
+        );
+
+        // Under bounds that declare no account, as an unknown version held to
+        // the strictest set is, likewise.
+        let caps = DeviceCaps::from_version(UNKNOWN_APP.0, UNKNOWN_APP.1, UNKNOWN_APP.2);
+        let err = LedgerSignSession::new(
+            &fixture.bytes,
+            caps,
+            fixture
+                .params_with_keys(None, keys_with(vec![other_account(OTHER_ACCOUNT)]))
+                .with_unknown_version_bounds(Some(DeviceBounds::MOST_RESTRICTIVE)),
+        )
+        .expect_err("refused");
+        assert!(
+            violations(&err).contains(&LedgerViolation::Limit(
+                LimitViolation::DeclaredOutputUnreadable {
+                    section: Section::Orchard,
+                    index,
+                }
+            )),
+            "{err}"
+        );
+
+        // And with no declaration possible at all, as before.
+        let err = new_session(&fixture, PINNED_APP, canned_viewing_keys()).expect_err("refused");
+        assert_eq!(
+            violations(&err),
+            vec![LedgerViolation::Plan(PlanError::UndecryptableOutput {
+                section: Section::Orchard,
+                index,
+            })]
+        );
+    }
+
+    #[test]
+    fn the_account_being_spent_cannot_be_declared() {
+        let fixture = fixture_paying(&[orchard_keys().1], source_ovk(), ONE_RECIPIENT_VALUE);
+        let index = paying_action(&fixture);
+        let spent = OtherAccount::new(account(), orchard_keys().1).expect("within the bound");
+        let err = new_session(&fixture, PINNED_APP, keys_with(vec![spent])).expect_err("refused");
+        assert_eq!(
+            violations(&err),
+            vec![LedgerViolation::Plan(PlanError::DeclaredAccountIsSpent {
+                section: Section::Orchard,
+                index,
+                account: u32::from(account()),
+            })]
+        );
+    }
+
+    #[test]
+    fn more_declared_accounts_than_the_app_derives_are_refused() {
+        let max = DeviceBounds::V3_11_1.declared_accounts();
+        let accounts: Vec<u32> = (1..=u32::try_from(max + 1).expect("small")).collect();
+        let fvks: Vec<FullViewingKey> = accounts.iter().map(|&n| other_fvk(n)).collect();
+        let fixture = fixture_paying(&fvks, source_ovk(), FIVE_RECIPIENTS_VALUE);
+        let others = accounts.iter().map(|&n| other_account(n)).collect();
+        let err = new_session(&fixture, PINNED_APP, keys_with(others)).expect_err("refused");
+        assert!(
+            violations(&err).contains(&LedgerViolation::Limit(
+                LimitViolation::TooManyDeclaredAccounts {
+                    got: accounts.len(),
+                    max,
+                }
+            )),
+            "{err}"
+        );
+    }
+}

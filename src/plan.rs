@@ -25,7 +25,12 @@
 //!   wire type exposes no getter for `recipient`, `value`, `rho`, `rseed`,
 //!   `alpha` or `zip32_derivation`.
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec::Vec,
+};
 
 use ff::PrimeField;
 use orchard::{
@@ -430,6 +435,17 @@ pub enum PlanError {
         /// Index of the action.
         index: usize,
     },
+    /// An output opens under the keys of an account supplied as another
+    /// account of the seed, but that account is the one being spent, which
+    /// the device refuses to be declared (`own_account_path`).
+    DeclaredAccountIsSpent {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+        /// The account.
+        account: u32,
+    },
     /// An output's ZIP 374 `user_address`, which a Signer must confirm
     /// contains the receiver the output pays, is refused.
     UserAddressRefused {
@@ -648,6 +664,15 @@ impl core::fmt::Display for PlanError {
                  review of such a bundle and refuses before the first APDU",
                 bundle_version.value_pool(),
                 bundle_version.protocol_version()
+            ),
+            PlanError::DeclaredAccountIsSpent {
+                section,
+                index,
+                account,
+            } => write!(
+                f,
+                "{section} {index} pays account {account}, which was supplied as another account of \
+                 the seed but is the account being spent"
             ),
             PlanError::UserAddressRefused {
                 section,
@@ -910,6 +935,13 @@ pub struct Plan {
     /// budget for such an app. Empty for a plan built without viewing keys,
     /// which cannot open them.
     pub(crate) zero_valued_displayed: Vec<(Section, usize)>,
+    /// Shielded outputs declared as paying another account of the seed that
+    /// the account's external OVK does not open, as `(section, index)`.
+    ///
+    /// An app from v3.10.0 opens them under the declared account's keys. An
+    /// older app is sent them without the declaration and refuses them as
+    /// outputs it cannot decrypt.
+    pub(crate) declared_without_ovk: Vec<(Section, usize)>,
     /// Actions whose `zip32_derivation` was absent and was replaced by a
     /// placeholder so the plan could still be built for validation.
     ///
@@ -1052,6 +1084,38 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         &plan.zero_valued_displayed
     };
     let displayed = plan.displayed_shielded_outputs - unreviewed.len();
+
+    // Destination-account declarations: the app derives keys for a bounded
+    // number of other accounts, and a declared output only those keys open
+    // cannot be reviewed by an app that is not sent the declaration.
+    let declared_account = |action: &ShieldedActionRecord| match action.extension {
+        Some(OutputExtension::DestinationAccount(account)) if bounds.declared_accounts > 0 => {
+            Some(account)
+        }
+        _ => None,
+    };
+    for &(section, index) in &plan.declared_without_ovk {
+        let actions = match section {
+            Section::Ironwood => plan.stream.ironwood_actions.as_deref().unwrap_or(&[]),
+            _ => &plan.stream.orchard_actions[..],
+        };
+        if actions.get(index).and_then(declared_account).is_none() {
+            out.push(LimitViolation::DeclaredOutputUnreadable { section, index });
+        }
+    }
+    let declared: BTreeSet<u32> = plan
+        .stream
+        .orchard_actions
+        .iter()
+        .chain(plan.stream.ironwood_actions.iter().flatten())
+        .filter_map(declared_account)
+        .collect();
+    if declared.len() > bounds.declared_accounts {
+        out.push(LimitViolation::TooManyDeclaredAccounts {
+            got: declared.len(),
+            max: bounds.declared_accounts,
+        });
+    }
 
     let max = bounds.displayed_shielded_outputs;
     if displayed > max {
@@ -1622,6 +1686,11 @@ pub fn build_plan_with_keys(
             memos.extend(ironwood.displayed_memos);
             memos
         }),
+        declared_without_ovk: {
+            let mut outputs = orchard.declared_without_ovk;
+            outputs.extend(ironwood.declared_without_ovk);
+            outputs
+        },
         zero_valued_displayed: {
             let mut outputs = orchard.zero_valued_displayed;
             outputs.extend(ironwood.zero_valued_displayed);
@@ -1650,7 +1719,28 @@ struct BundleRecords {
     /// The displayed outputs of this bundle that carry no value. Empty when no
     /// viewing keys were supplied.
     zero_valued_displayed: Vec<(Section, usize)>,
+    /// The outputs of this bundle declared as paying another account that the
+    /// account's external OVK does not open.
+    declared_without_ovk: Vec<(Section, usize)>,
     missing_zip32: Vec<(Section, usize)>,
+}
+
+/// The position of the account in a ZIP 32 path `m/32'/coin'/account'`.
+const ZIP32_ACCOUNT_COMPONENT: usize = 2;
+
+/// The first of the seed's other accounts whose keys open the action's
+/// output, with the output's memo.
+fn declared_account(
+    keys: &crate::viewing::AccountViewingKeys,
+    action: &orchard::pczt::Action,
+    bundle_version: BundleVersion,
+) -> Result<Option<(zip32::AccountId, [u8; crate::viewing::MEMO_SIZE])>, UnsupportedBundleVersion> {
+    for other in keys.other_accounts() {
+        if let Some(memo) = other.opens(action, bundle_version)? {
+            return Ok(Some((other.account(), memo)));
+        }
+    }
+    Ok(None)
 }
 
 /// Extracts the single `bip32_derivation` entry of a transparent input or
@@ -1991,10 +2081,52 @@ fn convert_bundle(
                 })
             }
         };
+        // A nonzero output that is not change and opens under another account
+        // of the seed is declared to the device as paying that account
+        // (`validate_current_orchard_output`): the device then opens it under
+        // that account's keys alone, and shows it as the account.
+        let declared = match keys {
+            Some(keys) if !is_change && value != 0 => {
+                declared_account(keys, action, bundle_version).map_err(no_domain)?
+            }
+            _ => None,
+        };
         let mut shown = false;
+        let mut extension = None;
         if is_change {
             // Change gets no screen, and the device runs no further trial.
             out.change_outputs += 1;
+        } else if let Some((account, memo)) = declared {
+            let index_of = u32::from(account);
+            // `own_account_path` refuses the account being spent.
+            if zip32_derivation
+                .path
+                .components()
+                .get(ZIP32_ACCOUNT_COMPONENT)
+                == Some(&zip32::ChildIndex::hardened(index_of).index())
+            {
+                return Err(PlanError::DeclaredAccountIsSpent {
+                    section,
+                    index,
+                    account: index_of,
+                });
+            }
+            // An app that predates the extension is sent the plain record and
+            // reviews the output by the external OVK, as any other.
+            let recovered = keys
+                .map(|k| k.recover_output(action, bundle_version))
+                .transpose()
+                .map_err(no_domain)?
+                .flatten();
+            if recovered.is_none() {
+                out.declared_without_ovk.push((section, index));
+            }
+            // `push_own_account_output` claims a displayed and a retained slot
+            // and keeps the memo, like any displayed output.
+            out.displayed_outputs += 1;
+            out.displayed_memos
+                .push((section, index, memo_display(&memo)));
+            extension = Some(OutputExtension::DestinationAccount(index_of));
         } else {
             // `transpose` rather than a flatten: the two comparisons below
             // read `None` (no keys were supplied) apart from `Some(None)`
@@ -2043,9 +2175,11 @@ fn convert_bundle(
             rseed,
             rcv,
             note_plaintext_version,
-            extension: user_address
-                .filter(|_| shown)
-                .map(OutputExtension::UserAddress),
+            extension: extension.or_else(|| {
+                user_address
+                    .filter(|_| shown)
+                    .map(OutputExtension::UserAddress)
+            }),
         });
     }
 

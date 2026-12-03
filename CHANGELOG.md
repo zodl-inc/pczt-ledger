@@ -27,11 +27,15 @@ and this library adheres to Rust's notion of
   UA_MAX_TRANSPORTED_RECEIVERS}`
 - `pczt_ledger::apdu::encode::ShieldedActionRecord::extension`
 - `pczt_ledger::apdu::encode::TransparentOutputRecord::{with_user_address, user_address}`
-- `pczt_ledger::limits::fit_extensions_to_caps`
+- `pczt_ledger::limits::fit_extensions_to_device`
 - `pczt_ledger::limits::Network::from_coin_type`
 - `pczt_ledger::limits::LimitViolation::OutputExtensionUnsupported`
 - `pczt_ledger::plan::PlanError::UserAddressRefused`
 - `pczt_ledger::plan::UserAddressRefusal`
+- `pczt_ledger::viewing::{OtherAccount, OtherAccountError}`
+- `pczt_ledger::viewing::AccountViewingKeys::{with_other_accounts, other_accounts}`
+- `pczt_ledger::limits::LimitViolation::{TooManyDeclaredAccounts, DeclaredOutputUnreadable}`
+- `pczt_ledger::plan::PlanError::DeclaredAccountIsSpent`
 
 ### Changed
 - The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.11.2. `DeviceBounds::for_caps`
@@ -51,6 +55,11 @@ and this library adheres to Rust's notion of
   displayed, nonzero output is sent as the user address output extension; a session removes it
   for an app older than v3.11.0. `validate_against_caps` refuses an extension the app does not
   read.
+- With `AccountViewingKeys::with_other_accounts`, a nonzero shielded output that is not change and
+  opens under one of the listed accounts is sent with the destination-account output extension to
+  an app from v3.10.0, which shows it as that account; `validate_plan` refuses more distinct
+  accounts than `DeviceBounds::declared_accounts`, and a declared output the external OVK does not
+  open when the app would not receive its declaration.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

@@ -1118,6 +1118,24 @@ pub enum LimitViolation {
         /// The displayed budget.
         max: usize,
     },
+    /// More distinct accounts declared by destination-account extensions than
+    /// the app derives keys for (`MAX_PCZT_OWN_ACCOUNTS`), which it refuses
+    /// mid-stream with `NotEnoughMemorySpace`.
+    TooManyDeclaredAccounts {
+        /// Distinct accounts declared.
+        got: usize,
+        /// [`DeviceBounds::declared_accounts`].
+        max: usize,
+    },
+    /// An output that pays another account of the seed, which the account's
+    /// external OVK does not open, sent to an app without its declaration: the
+    /// app has no key to open it with and refuses it as undecryptable.
+    DeclaredOutputUnreadable {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
     /// A transparent output with no `bip32_derivation` pays the same P2PKH
     /// hash as one that carries one: the wallet's own change address, paid
     /// twice, with only one of the two marked.
@@ -1178,7 +1196,7 @@ pub enum LimitViolation {
         required: (u8, u8, u8),
     },
     /// An output extension the connected app does not read, which it refuses
-    /// with `IncorrectData` (`0x6A80`). [`fit_extensions_to_caps`] removes
+    /// with `IncorrectData` (`0x6A80`). [`fit_extensions_to_device`] removes
     /// them.
     OutputExtensionUnsupported {
         /// The output's section.
@@ -1431,6 +1449,16 @@ impl core::fmt::Display for LimitViolation {
                 "this transaction has {got} shielded outputs to hold for the review, displayed \
                  outputs and change notes together, and the connected app holds at most {max}. \
                  Split change into fewer notes or pay fewer shielded recipients"
+            ),
+            LimitViolation::TooManyDeclaredAccounts { got, max } => write!(
+                f,
+                "{got} other accounts of the seed are declared as destinations, and the app \
+                 derives keys for at most {max}"
+            ),
+            LimitViolation::DeclaredOutputUnreadable { section, index } => write!(
+                f,
+                "{section} {index} pays another account of the seed, opens under none of the \
+                 keys this app is given, and would be refused as undecryptable"
             ),
             LimitViolation::TooManyRevealedChangeOutputs { got, max } => write!(
                 f,
@@ -1918,12 +1946,16 @@ fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize,
         ))
 }
 
-/// Removes every output extension the connected app does not read.
+/// Removes every output extension the connected app does not read, and the
+/// destination-account extension under bounds that declare no account.
 ///
 /// An extension changes only what the device shows, never what it signs, so
 /// an older app is sent the plain record and reviews the output as it always
-/// did: by its paid receiver alone, or as an unrecognised recipient.
-pub fn fit_extensions_to_caps(plan: &mut StreamPlan, caps: &DeviceCaps) {
+/// did: by its paid receiver alone, or as an unrecognised recipient. A
+/// declared output that only the declared account's keys open is then one
+/// such an app cannot review; [`crate::plan::validate_plan`] refuses it
+/// ([`LimitViolation::DeclaredOutputUnreadable`]).
+pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds: &DeviceBounds) {
     if !caps.user_address_extension {
         for output in &mut plan.transparent_outputs {
             output.user_address = None;
@@ -1932,7 +1964,10 @@ pub fn fit_extensions_to_caps(plan: &mut StreamPlan, caps: &DeviceCaps) {
     let fit = |actions: &mut [ShieldedActionRecord]| {
         for action in actions {
             if let Some(extension) = &action.extension {
-                if !extension_supported(extension.tag(), caps) {
+                let kept = extension_supported(extension.tag(), caps)
+                    && (extension.tag() != OUTPUT_EXTENSION_ACCOUNT
+                        || bounds.declared_accounts > 0);
+                if !kept {
                     action.extension = None;
                 }
             }

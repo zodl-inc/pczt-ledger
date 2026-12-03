@@ -41,6 +41,8 @@
 //! This is a *viewing* key: it identifies and decrypts the account's own notes
 //! and authorizes nothing.
 
+use alloc::vec::Vec;
+
 use orchard::{
     bundle::BundleVersion,
     keys::{FullViewingKey, PreparedIncomingViewingKey, Scope},
@@ -49,7 +51,7 @@ use orchard::{
 use subtle::ConstantTimeEq;
 use zcash_transparent::keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 
-use crate::apdu::encode::COMPRESSED_PUBKEY_SIZE;
+use crate::apdu::encode::{COMPRESSED_PUBKEY_SIZE, MAX_DECLARED_ACCOUNT_INDEX};
 
 /// Size of a shielded note's memo field, in bytes (ZIP 302).
 pub const MEMO_SIZE: usize = 512;
@@ -145,6 +147,127 @@ pub struct AccountViewingKeys {
     /// precomputation is the expensive half of a trial, and a plan runs one
     /// trial per action of both shielded bundles.
     internal_ivk: PreparedIncomingViewingKey,
+    /// The seed's other accounts an output may pay, declared to the device by
+    /// the destination-account extension.
+    other_accounts: Vec<OtherAccount>,
+}
+
+/// Another ZIP 32 account of the seed being spent, which an output may pay.
+///
+/// An output that opens under its keys is declared to the device as paying
+/// that account; the device derives the same keys, proves the output opens
+/// under them, and shows it as the account rather than as an address.
+///
+/// `Debug` shows the account index only.
+#[derive(Clone)]
+pub struct OtherAccount {
+    account: zip32::AccountId,
+    fvk: FullViewingKey,
+    /// The internal and external incoming viewing keys, in the order the
+    /// device tries them (`recognize_own_account_output`).
+    ivks: [PreparedIncomingViewingKey; 2],
+}
+
+impl core::fmt::Debug for OtherAccount {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OtherAccount")
+            .field("account", &u32::from(self.account))
+            .field("keys", &"[redacted]")
+            .finish()
+    }
+}
+
+impl PartialEq for OtherAccount {
+    fn eq(&self, other: &Self) -> bool {
+        self.account == other.account && self.fvk == other.fvk
+    }
+}
+
+impl Eq for OtherAccount {}
+
+/// Why an account cannot be declared to the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OtherAccountError {
+    /// The index is above [`MAX_DECLARED_ACCOUNT_INDEX`], which the app refuses
+    /// in a destination-account extension.
+    IndexAboveMaximum {
+        /// The refused index.
+        account: u32,
+    },
+}
+
+impl core::fmt::Display for OtherAccountError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            OtherAccountError::IndexAboveMaximum { account } => write!(
+                f,
+                "account {account} is above {MAX_DECLARED_ACCOUNT_INDEX}, the highest account \
+                 the device accepts as an output's destination"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for OtherAccountError {}
+
+impl OtherAccount {
+    /// The account `account` of the seed, by its Orchard full viewing key.
+    ///
+    /// # Errors
+    ///
+    /// [`OtherAccountError::IndexAboveMaximum`] for an index above
+    /// [`MAX_DECLARED_ACCOUNT_INDEX`].
+    pub fn new(account: zip32::AccountId, fvk: FullViewingKey) -> Result<Self, OtherAccountError> {
+        let index = u32::from(account);
+        if index > MAX_DECLARED_ACCOUNT_INDEX {
+            return Err(OtherAccountError::IndexAboveMaximum { account: index });
+        }
+        let ivks = [Scope::Internal, Scope::External]
+            .map(|scope| PreparedIncomingViewingKey::new(&fvk.to_ivk(scope)));
+        Ok(OtherAccount { account, fvk, ivks })
+    }
+
+    /// The ZIP 32 account index.
+    pub fn account(&self) -> zip32::AccountId {
+        self.account
+    }
+
+    /// Opens an action's output under this account's internal, then external,
+    /// incoming viewing key, as the device does for a declared output, and
+    /// returns its memo; `Ok(None)` when neither opens it, or when the note
+    /// opened is not the action's declared recipient and value, which the
+    /// device then refuses (`validate_deciphered_orchard_output`).
+    ///
+    /// `bundle_version` is the version of the bundle `action` belongs to; see
+    /// [`AccountViewingKeys::opens_as_change`].
+    ///
+    /// # Errors
+    ///
+    /// [`UnsupportedBundleVersion`] when `orchard` defines no note encryption
+    /// domain for `bundle_version`.
+    pub fn opens(
+        &self,
+        action: &orchard::pczt::Action,
+        bundle_version: BundleVersion,
+    ) -> Result<Option<[u8; MEMO_SIZE]>, UnsupportedBundleVersion> {
+        let output = action.output();
+        let (Some(declared_recipient), Some(declared_value)) = (output.recipient(), output.value())
+        else {
+            return Ok(None);
+        };
+        for ivk in &self.ivks {
+            if let Some((note, recipient, memo)) =
+                action.decrypt_output_with_ivk(ivk, bundle_version)?
+            {
+                let same_value = note.value().inner().ct_eq(&declared_value.inner());
+                let same_recipient = recipient.to_raw_address_bytes()[..]
+                    .ct_eq(&declared_recipient.to_raw_address_bytes()[..]);
+                return Ok(bool::from(same_value & same_recipient).then_some(memo));
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl core::fmt::Debug for AccountViewingKeys {
@@ -157,7 +280,7 @@ impl core::fmt::Debug for AccountViewingKeys {
 /// the prepared incoming viewing key is derived from it.
 impl PartialEq for AccountViewingKeys {
     fn eq(&self, other: &Self) -> bool {
-        self.fvk == other.fvk
+        self.fvk == other.fvk && self.other_accounts == other.other_accounts
     }
 }
 
@@ -169,7 +292,29 @@ impl AccountViewingKeys {
     /// The same key covers the Ironwood pool; see the module docs.
     pub fn from_orchard_fvk(fvk: FullViewingKey) -> Self {
         let internal_ivk = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::Internal));
-        Self { fvk, internal_ivk }
+        Self {
+            fvk,
+            internal_ivk,
+            other_accounts: Vec::new(),
+        }
+    }
+
+    /// These keys with the seed's other accounts an output may pay.
+    ///
+    /// A nonzero output that is not change and opens under one of them is sent
+    /// to an app from v3.10.0 with the destination-account extension: the
+    /// device then shows it as that account. An account listed twice is
+    /// declared under its first entry.
+    pub fn with_other_accounts(self, other_accounts: Vec<OtherAccount>) -> Self {
+        Self {
+            other_accounts,
+            ..self
+        }
+    }
+
+    /// The seed's other accounts an output may pay.
+    pub fn other_accounts(&self) -> &[OtherAccount] {
+        &self.other_accounts
     }
 
     /// The Orchard full viewing key, for a caller that needs it directly.

@@ -132,6 +132,7 @@ fn v5_plan_with_outputs(outputs: Vec<TransparentOutputRecord>) -> crate::plan::P
         shielded_change_outputs: None,
         displayed_memos: None,
         zero_valued_displayed: Vec::new(),
+        declared_without_ovk: Vec::new(),
         missing_zip32: Vec::new(),
     }
 }
