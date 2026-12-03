@@ -427,6 +427,7 @@ fn transparent_input_with_explicit_sequence_is_four_bytes_longer() {
 #[test]
 fn transparent_output_without_derivation_ends_in_a_zero_count() {
     let output = TransparentOutputRecord {
+        user_address: None,
         value: 42,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -443,6 +444,7 @@ fn transparent_output_without_derivation_ends_in_a_zero_count() {
 #[test]
 fn transparent_output_with_change_derivation() {
     let output = TransparentOutputRecord {
+        user_address: None,
         value: 42,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),

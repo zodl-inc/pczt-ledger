@@ -9,6 +9,7 @@ use crate::test_support::{p2pkh_script, transparent_derivation, v5_plan};
 #[test]
 fn two_transparent_change_outputs_are_refused_without_viewing_keys() {
     let change = || TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
@@ -40,6 +41,7 @@ fn two_transparent_change_outputs_are_refused_without_viewing_keys() {
 #[test]
 fn the_change_output_limit_comes_from_the_bounds() {
     let change = || TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
@@ -98,6 +100,7 @@ fn a_review_with_no_outputs_is_refused_with_viewing_keys() {
         displayed_shielded_outputs: 0,
         shielded_change_outputs: Some(0),
         ..v5_plan_with_outputs(vec![TransparentOutputRecord {
+            user_address: None,
             value: 1,
             script_pubkey: p2pkh_script(),
             derivation: None,
@@ -140,11 +143,13 @@ fn v5_plan_with_outputs(outputs: Vec<TransparentOutputRecord>) -> crate::plan::P
 #[test]
 fn an_unmarked_output_paying_the_change_address_is_refused() {
     let change = TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
     };
     let twin = TransparentOutputRecord {
+        user_address: None,
         value: 2,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -153,6 +158,7 @@ fn an_unmarked_output_paying_the_change_address_is_refused() {
     elsewhere.extend_from_slice(&[0x42; 20]);
     elsewhere.extend_from_slice(&[0x88, 0xAC]);
     let recipient = TransparentOutputRecord {
+        user_address: None,
         value: 3,
         script_pubkey: elsewhere,
         derivation: None,
@@ -249,6 +255,7 @@ fn plan_with_shielded_counts(displayed: usize, change: usize) -> crate::plan::Pl
     elsewhere.extend_from_slice(&[0x42; 20]);
     elsewhere.extend_from_slice(&[0x88, 0xAC]);
     let recipient = TransparentOutputRecord {
+        user_address: None,
         value: 3,
         script_pubkey: elsewhere,
         derivation: None,
@@ -302,6 +309,7 @@ fn the_retained_budget_counts_displayed_outputs_and_change_together() {
 #[test]
 fn transparent_and_shielded_change_are_refused_together() {
     let change = TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),

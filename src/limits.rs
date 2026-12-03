@@ -43,8 +43,9 @@ use alloc::vec::Vec;
 
 use crate::apdu::encode::{
     BundleTrailerRecord, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
-    TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD, PCZT_VERSION_V5,
-    PCZT_VERSION_V6, SIGHASH_ALL,
+    TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD,
+    OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6,
+    SIGHASH_ALL,
 };
 use zcash_protocol::consensus::NetworkType;
 
@@ -629,6 +630,15 @@ impl Network {
         }
     }
 
+    /// The network whose SLIP 44 coin type this is, if any.
+    pub const fn from_coin_type(coin_type: u32) -> Option<Network> {
+        match coin_type {
+            COIN_TYPE_MAINNET => Some(Network::Main),
+            COIN_TYPE_TESTNET => Some(Network::Test),
+            _ => None,
+        }
+    }
+
     /// The network as the address encodings name it.
     pub const fn network_type(self) -> NetworkType {
         match self {
@@ -1167,6 +1177,19 @@ pub enum LimitViolation {
         /// The version that first supports it.
         required: (u8, u8, u8),
     },
+    /// An output extension the connected app does not read, which it refuses
+    /// with `IncorrectData` (`0x6A80`). [`fit_extensions_to_caps`] removes
+    /// them.
+    OutputExtensionUnsupported {
+        /// The output's section.
+        section: Section,
+        /// Index of the output or action.
+        index: usize,
+        /// The extension's tag.
+        tag: u8,
+        /// The version reported by the device.
+        version: (u8, u8, u8),
+    },
 }
 
 /// Which part of a plan a violation refers to.
@@ -1433,6 +1456,17 @@ impl core::fmt::Display for LimitViolation {
                 "the connected app is v{}.{}.{}, and the Ironwood pool first appears in \
                  v{}.{}.{}",
                 version.0, version.1, version.2, required.0, required.1, required.2,
+            ),
+            LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag,
+                version,
+            } => write!(
+                f,
+                "{section} {index} carries output extension {tag:#04x}, which the connected app \
+                 v{}.{}.{} does not read",
+                version.0, version.1, version.2,
             ),
         }
     }
@@ -1831,10 +1865,82 @@ pub fn validate_against_caps(
             required: MIN_VERSION_IRONWOOD,
         });
     }
+    for (section, index, tag) in output_extensions(plan) {
+        if !extension_supported(tag, caps) {
+            out.push(LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag,
+                version: caps.version,
+            });
+        }
+    }
     if out.is_empty() {
         Ok(())
     } else {
         Err(out)
+    }
+}
+
+/// Whether the connected app reads the output extension with this tag.
+fn extension_supported(tag: u8, caps: &DeviceCaps) -> bool {
+    match tag {
+        OUTPUT_EXTENSION_ACCOUNT => caps.account_extension,
+        OUTPUT_EXTENSION_USER_ADDRESS => caps.user_address_extension,
+        _ => false,
+    }
+}
+
+/// Every output extension of a shielded bundle, as `(section, index, tag)`.
+fn shielded_extensions(
+    section: Section,
+    actions: &[ShieldedActionRecord],
+) -> impl Iterator<Item = (Section, usize, u8)> + '_ {
+    actions
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, a)| a.extension.as_ref().map(|e| (section, i, e.tag())))
+}
+
+/// Every output extension in the plan, as `(section, index, tag)`.
+fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize, u8)> + '_ {
+    let transparent = plan
+        .transparent_outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.user_address.is_some())
+        .map(|(i, _)| (Section::TransparentOutput, i, OUTPUT_EXTENSION_USER_ADDRESS));
+    transparent
+        .chain(shielded_extensions(Section::Orchard, &plan.orchard_actions))
+        .chain(shielded_extensions(
+            Section::Ironwood,
+            plan.ironwood_actions.as_deref().unwrap_or(&[]),
+        ))
+}
+
+/// Removes every output extension the connected app does not read.
+///
+/// An extension changes only what the device shows, never what it signs, so
+/// an older app is sent the plain record and reviews the output as it always
+/// did: by its paid receiver alone, or as an unrecognised recipient.
+pub fn fit_extensions_to_caps(plan: &mut StreamPlan, caps: &DeviceCaps) {
+    if !caps.user_address_extension {
+        for output in &mut plan.transparent_outputs {
+            output.user_address = None;
+        }
+    }
+    let fit = |actions: &mut [ShieldedActionRecord]| {
+        for action in actions {
+            if let Some(extension) = &action.extension {
+                if !extension_supported(extension.tag(), caps) {
+                    action.extension = None;
+                }
+            }
+        }
+    };
+    fit(&mut plan.orchard_actions);
+    if let Some(actions) = plan.ironwood_actions.as_mut() {
+        fit(actions);
     }
 }
 

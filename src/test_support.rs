@@ -75,6 +75,7 @@ pub(crate) fn header_vector() -> HeaderRecord {
 ///   (32) = 115 bytes, the only length `parse_orchard_output_metadata` accepts.
 pub(crate) fn orchard_action_vector() -> ShieldedActionRecord {
     ShieldedActionRecord {
+        extension: None,
         cv_net: [0x01; 32],
         nullifier: [0x02; 32],
         rk: [0x03; 32],

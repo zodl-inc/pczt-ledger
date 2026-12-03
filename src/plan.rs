@@ -37,20 +37,27 @@ use pczt::{
     Pczt,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, OrchardProtocolRevision},
+    consensus::{BlockHeight, BranchId, NetworkType, OrchardProtocolRevision},
     value::Zatoshis,
 };
+use zcash_transparent::address::TransparentAddress;
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, DerivationPath, ShieldedActionRecord, StreamPlan, TransparentDerivation,
-    TransparentInputRecord, TransparentOutputRecord, TxFormat, Zip32Derivation,
-    NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
+    BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord, StreamPlan,
+    TransparentDerivation, TransparentInputRecord, TransparentOutputRecord, TxFormat,
+    Zip32Derivation, NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
-    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Section,
+    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Network, Section,
     MAX_TRANSPARENT_CHANGE_OUTPUTS, MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID,
     V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
+
+use self::user_address::{output_user_address, PaidReceiver};
+
+mod user_address;
+
+pub use self::user_address::UserAddressRefusal;
 
 /// The `common::Global` fields the `PCZT_HEADER` record needs.
 ///
@@ -423,6 +430,17 @@ pub enum PlanError {
         /// Index of the action.
         index: usize,
     },
+    /// An output's ZIP 374 `user_address`, which a Signer must confirm
+    /// contains the receiver the output pays, is refused.
+    UserAddressRefused {
+        /// The output's section: [`Section::TransparentOutput`],
+        /// [`Section::Orchard`] or [`Section::Ironwood`].
+        section: Section,
+        /// Index of the output or action.
+        index: usize,
+        /// Why.
+        reason: UserAddressRefusal,
+    },
     /// A note value above `MAX_MONEY`, which the device refuses at the
     /// action's value packet (`read_orchard_value` goes through
     /// `Zatoshis::from_nonnegative_i64_le_bytes`) and `orchard::value::NoteValue`
@@ -630,6 +648,14 @@ impl core::fmt::Display for PlanError {
                  review of such a bundle and refuses before the first APDU",
                 bundle_version.value_pool(),
                 bundle_version.protocol_version()
+            ),
+            PlanError::UserAddressRefused {
+                section,
+                index,
+                reason,
+            } => write!(
+                f,
+                "{section} {index} records the address the user entered, and {reason}"
             ),
             PlanError::UndecryptableOutput { section, index } => write!(
                 f,
@@ -1386,6 +1412,11 @@ pub fn build_plan_with_keys(
         }
     }
 
+    // `validate_records` refuses any other coin type, so an output's
+    // `user_address` is checked against no network only on a plan that is
+    // refused anyway.
+    let network = Network::from_coin_type(global.coin_type).map(Network::network_type);
+
     let header = crate::apdu::encode::HeaderRecord {
         pczt_version: format.pczt_version(),
         tx_version: global.tx_version,
@@ -1482,10 +1513,44 @@ pub fn build_plan_with_keys(
                     }
                 };
 
+                let refused = |reason| {
+                    TransparentError::Custom(PlanError::UserAddressRefused {
+                        section: Section::TransparentOutput,
+                        index,
+                        reason,
+                    })
+                };
+                // A non-standard script pays no address, so no address can
+                // contain its receiver; `validate_records` refuses the script.
+                let user_address = match (
+                    output.user_address(),
+                    TransparentAddress::from_script_pubkey(output.script_pubkey()),
+                    network,
+                ) {
+                    (None, _, _) => None,
+                    (Some(address), Some(paid), Some(network)) => output_user_address(
+                        Some(address),
+                        &PaidReceiver::Transparent(paid),
+                        network,
+                    )
+                    .map_err(refused)?,
+                    (Some(_), None, _) => {
+                        return Err(refused(UserAddressRefusal::MissingPaidReceiver))
+                    }
+                    (Some(_), Some(_), None) => {
+                        return Err(refused(UserAddressRefusal::UnknownNetwork))
+                    }
+                };
+                // Change is marked by its derivation, after which the app
+                // reads no extension.
+                let user_address =
+                    user_address.filter(|_| derivation.is_none() && *wire.value() != 0);
+
                 transparent_outputs.push(TransparentOutputRecord {
                     value: *wire.value(),
                     script_pubkey: wire.script_pubkey().clone(),
                     derivation,
+                    user_address,
                 });
             }
 
@@ -1498,7 +1563,7 @@ pub fn build_plan_with_keys(
 
     let verifier = verifier
         .with_orchard::<PlanError, _>(|bundle| {
-            orchard = convert_bundle(Section::Orchard, bundle, wire_orchard_anchor, keys)
+            orchard = convert_bundle(Section::Orchard, bundle, wire_orchard_anchor, keys, network)
                 .map_err(OrchardError::Custom)?;
             Ok(())
         })
@@ -1512,8 +1577,14 @@ pub fn build_plan_with_keys(
     if format == TxFormat::V6 {
         verifier
             .with_ironwood::<PlanError, _>(|bundle| {
-                ironwood = convert_bundle(Section::Ironwood, bundle, wire_ironwood_anchor, keys)
-                    .map_err(OrchardError::Custom)?;
+                ironwood = convert_bundle(
+                    Section::Ironwood,
+                    bundle,
+                    wire_ironwood_anchor,
+                    keys,
+                    network,
+                )
+                .map_err(OrchardError::Custom)?;
                 Ok(())
             })
             .map_err(|e| match e {
@@ -1616,6 +1687,7 @@ fn convert_bundle(
     bundle: &orchard::pczt::Bundle,
     wire_anchor: Option<[u8; 32]>,
     keys: Option<&crate::viewing::AccountViewingKeys>,
+    network: Option<NetworkType>,
 ) -> Result<BundleRecords, PlanError> {
     let mut out = BundleRecords::default();
 
@@ -1898,6 +1970,28 @@ fn convert_bundle(
             .transpose()
             .map_err(no_domain)?
             .unwrap_or(false);
+        // Every `user_address` is checked; the extension goes only on an
+        // output the device will show: not change, not a zero-valued output
+        // (a dummy from v3.11.1), and not one the keys could not open.
+        let user_address = match (output.user_address(), network) {
+            (None, _) => None,
+            (Some(address), Some(network)) => {
+                output_user_address(Some(address), &PaidReceiver::Orchard(recipient), network)
+                    .map_err(|reason| PlanError::UserAddressRefused {
+                        section,
+                        index,
+                        reason,
+                    })?
+            }
+            (Some(_), None) => {
+                return Err(PlanError::UserAddressRefused {
+                    section,
+                    index,
+                    reason: UserAddressRefusal::UnknownNetwork,
+                })
+            }
+        };
+        let mut shown = false;
         if is_change {
             // Change gets no screen, and the device runs no further trial.
             out.change_outputs += 1;
@@ -1916,6 +2010,7 @@ fn convert_bundle(
                 return Err(PlanError::UndecryptableOutput { section, index });
             }
             if value != 0 || matches!(recovered, Some(Some(_))) {
+                shown = value != 0;
                 out.displayed_outputs += 1;
                 if value == 0 {
                     out.zero_valued_displayed.push((section, index));
@@ -1948,6 +2043,9 @@ fn convert_bundle(
             rseed,
             rcv,
             note_plaintext_version,
+            extension: user_address
+                .filter(|_| shown)
+                .map(OutputExtension::UserAddress),
         });
     }
 

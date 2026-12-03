@@ -194,6 +194,7 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
         derivation: transparent_derivation(),
     };
     let output = || TransparentOutputRecord {
+        user_address: None,
         value: 40_000,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -399,6 +400,7 @@ fn an_oversized_script_is_rejected() {
 fn a_non_standard_output_script_is_rejected() {
     let mut plan = v5_plan();
     plan.transparent_outputs.push(TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: vec![0x6A, 0x04, 1, 2, 3, 4], // OP_RETURN
         derivation: None,
@@ -416,6 +418,7 @@ fn a_non_standard_output_script_is_rejected() {
 fn a_zero_valued_transparent_output_is_rejected() {
     let mut plan = v5_plan();
     plan.transparent_outputs.push(TransparentOutputRecord {
+        user_address: None,
         value: 0,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -469,6 +472,7 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     let mut derivation = transparent_derivation();
     derivation.pubkey[1] ^= 0xFF;
     plan.transparent_outputs.push(TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(derivation),
@@ -487,6 +491,7 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     p2sh.extend_from_slice(&[0x33; 20]);
     p2sh.push(0x87);
     plan.transparent_outputs[0] = TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2sh,
         derivation: Some(transparent_derivation()),
@@ -502,6 +507,7 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
 
     // Consistent, and without a derivation at all, both pass.
     plan.transparent_outputs[0] = TransparentOutputRecord {
+        user_address: None,
         value: 1,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
@@ -750,6 +756,7 @@ fn main_and_test_map_and_regtest_is_refused() {
 #[test]
 fn a_negative_fee_is_rejected() {
     let paying = |value: u64| TransparentOutputRecord {
+        user_address: None,
         value,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -796,4 +803,84 @@ fn a_negative_fee_is_rejected() {
     assert!(negative_fee(&errs), "{errs:?}");
     plan.transparent_inputs[0].value = 10_000_000;
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_3), Ok(()));
+}
+
+// ---------------------------------------------------------------------------
+// Output extensions
+// ---------------------------------------------------------------------------
+
+/// A destination account the extension may name.
+const SOME_DECLARED_ACCOUNT: u32 = 3;
+/// The value of the transparent output carrying a user address.
+const PAID_VALUE: u64 = 1;
+/// Filler for the Orchard receiver of the address the user entered.
+const ORCHARD_FILL: u8 = 0x55;
+
+/// A plan whose Orchard action declares a destination account and whose
+/// transparent output carries a user address.
+fn plan_with_both_extensions() -> StreamPlan {
+    let mut plan = v5_plan();
+    plan.orchard_actions[0].extension =
+        Some(OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT));
+    let receivers = UserAddressReceivers::new(
+        PaidOutputKind::Transparent,
+        vec![UserAddressReceiver::Orchard(
+            [ORCHARD_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed");
+    plan.transparent_outputs.push(
+        TransparentOutputRecord::new(PAID_VALUE, p2pkh_script(), None)
+            .with_user_address(receivers)
+            .expect("an external output"),
+    );
+    plan
+}
+
+fn extension_tags(plan: &StreamPlan) -> (Option<u8>, bool) {
+    (
+        plan.orchard_actions[0]
+            .extension()
+            .map(OutputExtension::tag),
+        plan.transparent_outputs[0].user_address().is_some(),
+    )
+}
+
+#[test]
+fn each_app_is_sent_only_the_extensions_it_reads() {
+    let cases = [
+        ((3, 9, 4), (None, false)),
+        ((3, 10, 0), (Some(OUTPUT_EXTENSION_ACCOUNT), false)),
+        ((3, 11, 0), (Some(OUTPUT_EXTENSION_ACCOUNT), true)),
+        ((3, 11, 2), (Some(OUTPUT_EXTENSION_ACCOUNT), true)),
+    ];
+    for (version, expected) in cases {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        let unfitted = plan_with_both_extensions();
+        assert_eq!(
+            validate_against_caps(&unfitted, &caps).is_ok(),
+            expected == (Some(OUTPUT_EXTENSION_ACCOUNT), true),
+            "v{version:?} refuses what it cannot read"
+        );
+        let mut plan = unfitted;
+        fit_extensions_to_caps(&mut plan, &caps);
+        assert_eq!(extension_tags(&plan), expected, "v{version:?}");
+        validate_against_caps(&plan, &caps).expect("a fitted plan is accepted");
+    }
+}
+
+#[test]
+fn an_unread_extension_is_refused_by_name() {
+    let caps = DeviceCaps::from_version(3, 10, 0);
+    let violations =
+        validate_against_caps(&plan_with_both_extensions(), &caps).expect_err("refused");
+    assert_eq!(
+        violations,
+        vec![LimitViolation::OutputExtensionUnsupported {
+            section: Section::TransparentOutput,
+            index: 0,
+            tag: OUTPUT_EXTENSION_USER_ADDRESS,
+            version: (3, 10, 0),
+        }]
+    );
 }

@@ -19,6 +19,19 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::limits::LimitViolation::{TransparentAndShieldedChange,
   TooManyRetainedShieldedOutputs, TooManyRevealedChangeOutputs}`
 - `pczt_ledger::plan::Plan::zero_valued_displayed_outputs`
+- `pczt_ledger::apdu::encode::{OutputExtension, UserAddressReceiver, UserAddressReceivers,
+  UserAddressReceiversError, PaidOutputKind, TransparentUserAddressError}`
+- `pczt_ledger::apdu::encode::{OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_ACCOUNT_LEN,
+  OUTPUT_EXTENSION_USER_ADDRESS, MAX_DECLARED_ACCOUNT_INDEX, UA_TYPECODE_P2PKH, UA_TYPECODE_P2SH,
+  UA_TYPECODE_SAPLING, UA_TYPECODE_ORCHARD, UA_TRANSPARENT_RECEIVER_LEN, UA_SHIELDED_RECEIVER_LEN,
+  UA_MAX_TRANSPORTED_RECEIVERS}`
+- `pczt_ledger::apdu::encode::ShieldedActionRecord::extension`
+- `pczt_ledger::apdu::encode::TransparentOutputRecord::{with_user_address, user_address}`
+- `pczt_ledger::limits::fit_extensions_to_caps`
+- `pczt_ledger::limits::Network::from_coin_type`
+- `pczt_ledger::limits::LimitViolation::OutputExtensionUnsupported`
+- `pczt_ledger::plan::PlanError::UserAddressRefused`
+- `pczt_ledger::plan::UserAddressRefusal`
 
 ### Changed
 - The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.11.2. `DeviceBounds::for_caps`
@@ -32,6 +45,12 @@ and this library adheres to Rust's notion of
   shielded change to `retained_shielded_outputs`; a transaction with no external output must have
   its change fit the displayed budget. Under `zero_valued_outputs_reviewed == false`, zero-valued
   outputs no longer count against the displayed budget or the memo budget.
+- An output's ZIP 374 `user_address` is now checked: an address that is not a Zcash address, is
+  for another network, or does not contain the receiver the output pays is refused
+  (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
+  displayed, nonzero output is sent as the user address output extension; a session removes it
+  for an app older than v3.11.0. `validate_against_caps` refuses an extension the app does not
+  read.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

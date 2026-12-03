@@ -69,7 +69,10 @@ use crate::apdu::encode::{
 };
 use crate::apdu::{Apdu, StatusClass, StatusWord};
 use crate::apply::{apply_device_signatures_to_bytes, ApplyError, DeviceSignatures};
-use crate::limits::{validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation, Section};
+use crate::limits::{
+    fit_extensions_to_caps, validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation,
+    Section,
+};
 use crate::pairing::{device_identity_path, DeviceIdentity};
 use crate::plan::{build_plan_with_keys, validate_plan, Plan, PlanError};
 use crate::shape::{derivation_account, ChangeInfo, ShapeError, ShapeParams, HARDENED};
@@ -1066,8 +1069,9 @@ fn prepare(
     )
     .map_err(SessionError::Shape)?;
 
-    let plan = build_plan_with_keys(shaped.pczt(), params.viewing_keys.as_ref())
+    let mut plan = build_plan_with_keys(shaped.pczt(), params.viewing_keys.as_ref())
         .map_err(|e| SessionError::Validation(vec![LedgerViolation::Plan(e)]))?;
+    fit_extensions_to_caps(&mut plan.stream, caps);
 
     // Shaping is supposed to have removed every gap; if one survived, the
     // device would answer `IncorrectData` mid-stream.

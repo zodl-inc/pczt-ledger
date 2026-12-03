@@ -90,7 +90,7 @@ use pczt_ledger::{
         },
         encode::{
             BundleTrailerRecord, StreamPlan, TransparentInputRecord, TransparentOutputRecord,
-            TxFormat, SIGHASH_ALL,
+            TxFormat, OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS, SIGHASH_ALL,
         },
         Ins, StatusWord,
     },
@@ -1806,6 +1806,15 @@ struct WireTransparentOutput {
     value: u64,
     script_pubkey: Vec<u8>,
     derivation: Option<WireDerivation>,
+    /// The output extension block after an empty derivation.
+    extensions: Vec<WireExtension>,
+}
+
+/// One `tag u8 · len u8 · value[len]` output extension entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WireExtension {
+    tag: u8,
+    value: Vec<u8>,
 }
 
 /// One shielded action as the device reads it, across its six packet groups.
@@ -1831,6 +1840,8 @@ struct WireAction {
     rcv: Vec<u8>,
     /// The Ironwood lead byte, absent on an Orchard action.
     note_plaintext_version: Option<u8>,
+    /// The output extension block that ends the metadata packet.
+    extensions: Vec<WireExtension>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1925,6 +1936,33 @@ impl<'a> Reader<'a> {
             1 => Some(self.u32le()),
             t => panic!("bad Option<u32> tag {t}"),
         }
+    }
+
+    /// `parse_output_extensions`: entries to the end of the packet, each a
+    /// known tag at most once, never both tags on one output.
+    fn extensions(&mut self) -> Vec<WireExtension> {
+        let mut out: Vec<WireExtension> = Vec::new();
+        while self.rem() > 0 {
+            let tag = self.u8();
+            let len = usize::from(self.u8());
+            assert!(
+                tag == OUTPUT_EXTENSION_ACCOUNT || tag == OUTPUT_EXTENSION_USER_ADDRESS,
+                "Unknown PCZT output extension {tag:#04x}"
+            );
+            assert!(
+                out.iter().all(|e| e.tag != tag),
+                "Repeated PCZT output extension"
+            );
+            out.push(WireExtension {
+                tag,
+                value: self.take(len).to_vec(),
+            });
+        }
+        assert!(
+            out.len() <= 1,
+            "an account declaration and a user address together"
+        );
+        out
     }
 
     /// The device requires the packet to end exactly here.
@@ -2264,6 +2302,15 @@ impl Grammar {
                     if count == 1 {
                         assert!(r.rem() > 0, "derivation bytes missing");
                         self.t_out.derivation = Some(r.derivation());
+                    } else {
+                        self.t_out.extensions = r.extensions();
+                        assert!(
+                            self.t_out
+                                .extensions
+                                .iter()
+                                .all(|e| e.tag == OUTPUT_EXTENSION_USER_ADDRESS),
+                            "a transparent output accepts only the user address tag"
+                        );
                     }
                     r.end("the end of the output bip32_derivation packet");
                     self.wire
@@ -2399,6 +2446,7 @@ impl Grammar {
                         assert_eq!(version, 0x03, "NOTE_VERSION_IRONWOOD");
                         self.action.note_plaintext_version = Some(version);
                     }
+                    self.action.extensions = r.extensions();
                     r.end("the end of the output metadata group");
                     let action = std::mem::take(&mut self.action);
                     if iron {
@@ -8541,4 +8589,328 @@ fn garbage_bytes_are_a_parse_error() {
         matches!(err, SessionError::Parse(_)),
         "unexpected error: {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// User address extension
+// ---------------------------------------------------------------------------
+
+mod user_address_extension {
+    use super::*;
+
+    use pczt_ledger::{
+        apdu::encode::{
+            OutputExtension, UserAddressReceiver, UA_SHIELDED_RECEIVER_LEN,
+            UA_TRANSPARENT_RECEIVER_LEN, UA_TYPECODE_P2PKH, UA_TYPECODE_SAPLING,
+        },
+        plan::UserAddressRefusal,
+    };
+    use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
+
+    /// One transparent input, less the ZIP 317 fee for it and two Orchard
+    /// actions (the payment and the padding dummy), paid to one recipient.
+    const ONE_RECIPIENT_VALUE: u64 = 1_145_000;
+    /// Filler for the Sapling receiver of the address the user entered.
+    const SAPLING: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x33; UA_SHIELDED_RECEIVER_LEN];
+    /// Filler for the P2PKH receiver of the address the user entered.
+    const P2PKH: [u8; UA_TRANSPARENT_RECEIVER_LEN] = [0x11; UA_TRANSPARENT_RECEIVER_LEN];
+    /// Filler for an Orchard receiver the output does not pay.
+    const NOT_PAID_ORCHARD: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x55; UA_SHIELDED_RECEIVER_LEN];
+    /// The pinned app, which reads the user address extension.
+    const USER_ADDRESS_APP: (u8, u8, u8) = (3, 11, 2);
+    /// An app that reads the destination-account extension only.
+    const ACCOUNT_ONLY_APP: (u8, u8, u8) = (3, 10, 0);
+    /// An app that reads no output extension.
+    const NO_EXTENSION_APP: (u8, u8, u8) = (3, 9, 4);
+
+    /// The index of the action that pays the recipient, not the dummy.
+    fn paying_action(pczt: &Pczt) -> usize {
+        pczt.orchard()
+            .actions()
+            .iter()
+            .position(|a| a.output().value().is_some_and(|v| v != 0))
+            .expect("one action pays the recipient")
+    }
+
+    fn paid_receiver(pczt: &Pczt, index: usize) -> [u8; UA_SHIELDED_RECEIVER_LEN] {
+        pczt.orchard().actions()[index]
+            .output()
+            .recipient()
+            .expect("the builder records the recipient")
+    }
+
+    fn encoded_ua(receivers: Vec<Receiver>, network: NetworkType) -> String {
+        UnifiedAddress::try_from_items(
+            Revision::R0,
+            receivers.into_iter().map(Uitem::Data).collect(),
+        )
+        .expect("a valid unified address")
+        .encode(&network)
+    }
+
+    /// The one-recipient fixture with a `user_address` stamped on the paying
+    /// action, built from the receiver that action pays.
+    fn stamped(
+        user_address: impl FnOnce([u8; UA_SHIELDED_RECEIVER_LEN]) -> String,
+    ) -> (Fixture, Vec<u8>) {
+        let fixture = orchard_output_fixture(1, None, ONE_RECIPIENT_VALUE);
+        let pczt = fixture.pczt();
+        let index = paying_action(&pczt);
+        let address = user_address(paid_receiver(&pczt, index));
+        let pczt = Updater::new(pczt)
+            .update_orchard_with(|mut updater| {
+                updater.update_action_with(index, |mut action| {
+                    action.set_output_user_address(address);
+                    Ok(())
+                })
+            })
+            .expect("updater")
+            .finish();
+        (fixture, pczt.serialize().expect("serializes"))
+    }
+
+    fn new_session(
+        bytes: &[u8],
+        fixture: &Fixture,
+        version: (u8, u8, u8),
+    ) -> Result<LedgerSignSession, SessionError> {
+        LedgerSignSession::new(
+            bytes,
+            DeviceCaps::from_version(version.0, version.1, version.2),
+            fixture.params_with_keys(None, canned_viewing_keys()),
+        )
+    }
+
+    /// Streams the transaction to a device of `version` up to the first
+    /// signing command, through the firmware's grammar.
+    fn streamed(mut session: LedgerSignSession, version: (u8, u8, u8)) -> FakeDevice {
+        let mut device = FakeDevice::new();
+        device.version = version;
+        // The fixtures spend a transparent coin, which is signed first.
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        device
+    }
+
+    fn refusal(err: &SessionError) -> Option<(usize, UserAddressRefusal)> {
+        match err {
+            SessionError::Validation(v) => v.iter().find_map(|x| match x {
+                LedgerViolation::Plan(PlanError::UserAddressRefused {
+                    section: Section::Orchard,
+                    index,
+                    reason,
+                }) => Some((*index, reason.clone())),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_address_the_user_entered_reaches_an_app_that_shows_it() {
+        let (fixture, bytes) = stamped(|paid| {
+            encoded_ua(
+                vec![
+                    Receiver::Orchard(paid),
+                    Receiver::Sapling(SAPLING),
+                    Receiver::P2pkh(P2PKH),
+                ],
+                NetworkType::Test,
+            )
+        });
+        let session = new_session(&bytes, &fixture, USER_ADDRESS_APP).expect("accepted");
+        let index = paying_action(&Pczt::parse(&bytes).expect("parses"));
+
+        for (i, action) in session.plan().stream().orchard_actions().iter().enumerate() {
+            match action.extension() {
+                Some(OutputExtension::UserAddress(receivers)) => {
+                    assert_eq!(i, index, "only the paying action carries it");
+                    assert_eq!(
+                        receivers.receivers(),
+                        &[
+                            UserAddressReceiver::P2pkh(P2PKH),
+                            UserAddressReceiver::Sapling(SAPLING)
+                        ]
+                    );
+                }
+                None => assert_ne!(i, index, "the paying action carries it"),
+                Some(other) => panic!("unexpected extension {other:?}"),
+            }
+        }
+
+        let device = streamed(session, USER_ADDRESS_APP);
+        let wire = device.wire();
+        let value = [
+            &[UA_TYPECODE_P2PKH][..],
+            &P2PKH[..],
+            &[UA_TYPECODE_SAPLING][..],
+            &SAPLING[..],
+        ]
+        .concat();
+        assert_eq!(
+            wire.orchard_actions[index].extensions,
+            vec![WireExtension {
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                value
+            }]
+        );
+        let carried: usize = wire
+            .orchard_actions
+            .iter()
+            .map(|a| a.extensions.len())
+            .sum();
+        assert_eq!(carried, 1, "the dummy carries none");
+    }
+
+    #[test]
+    fn an_app_that_predates_the_extension_is_sent_the_plain_record() {
+        let (fixture, bytes) = stamped(|paid| {
+            encoded_ua(
+                vec![Receiver::Orchard(paid), Receiver::Sapling(SAPLING)],
+                NetworkType::Test,
+            )
+        });
+        for version in [ACCOUNT_ONLY_APP, NO_EXTENSION_APP] {
+            let session = new_session(&bytes, &fixture, version).expect("accepted");
+            assert!(session
+                .plan()
+                .stream()
+                .orchard_actions()
+                .iter()
+                .all(|a| a.extension().is_none()));
+            let device = streamed(session, version);
+            assert!(device
+                .wire()
+                .orchard_actions
+                .iter()
+                .all(|a| a.extensions.is_empty()));
+        }
+    }
+
+    #[test]
+    fn an_orchard_only_address_is_sent_as_an_empty_value() {
+        let (fixture, bytes) =
+            stamped(|paid| encoded_ua(vec![Receiver::Orchard(paid)], NetworkType::Test));
+        let index = paying_action(&Pczt::parse(&bytes).expect("parses"));
+        let session = new_session(&bytes, &fixture, USER_ADDRESS_APP).expect("accepted");
+        let device = streamed(session, USER_ADDRESS_APP);
+        assert_eq!(
+            device.wire().orchard_actions[index].extensions,
+            vec![WireExtension {
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                value: Vec::new()
+            }]
+        );
+    }
+
+    /// ZIP 374: a Signer confirms the address contains the paid receiver,
+    /// whatever the connected app reads.
+    #[test]
+    fn an_address_that_does_not_contain_the_paid_receiver_is_refused() {
+        let (fixture, bytes) = stamped(|_| {
+            encoded_ua(
+                vec![
+                    Receiver::Orchard(NOT_PAID_ORCHARD),
+                    Receiver::Sapling(SAPLING),
+                ],
+                NetworkType::Test,
+            )
+        });
+        let index = paying_action(&Pczt::parse(&bytes).expect("parses"));
+        for version in [USER_ADDRESS_APP, NO_EXTENSION_APP] {
+            let err = new_session(&bytes, &fixture, version).expect_err("refused");
+            assert_eq!(
+                refusal(&err),
+                Some((index, UserAddressRefusal::MissingPaidReceiver)),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_on_another_network_is_refused() {
+        let (fixture, bytes) =
+            stamped(|paid| encoded_ua(vec![Receiver::Orchard(paid)], NetworkType::Main));
+        let index = paying_action(&Pczt::parse(&bytes).expect("parses"));
+        let err = new_session(&bytes, &fixture, USER_ADDRESS_APP).expect_err("refused");
+        assert_eq!(
+            refusal(&err),
+            Some((
+                index,
+                UserAddressRefusal::WrongNetwork {
+                    expected: NetworkType::Test,
+                    actual: NetworkType::Main
+                }
+            )),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+mod transparent_user_address_extension {
+    use super::*;
+
+    use pczt_ledger::apdu::encode::{
+        UA_SHIELDED_RECEIVER_LEN, UA_TRANSPARENT_RECEIVER_LEN, UA_TYPECODE_ORCHARD,
+    };
+    use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
+
+    /// Filler for the Orchard receiver of the address the user entered.
+    const ORCHARD: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x55; UA_SHIELDED_RECEIVER_LEN];
+    /// The pinned app, which reads the user address extension.
+    const USER_ADDRESS_APP: (u8, u8, u8) = (3, 11, 2);
+    /// The transparent output the fixture pays.
+    const PAID_OUTPUT: usize = 0;
+
+    /// A transparent payment, paying the P2PKH receiver of a unified address
+    /// whose other receiver is `ORCHARD`, reaches the app as that receiver,
+    /// after the empty derivation.
+    #[test]
+    fn a_transparent_payment_carries_the_shielded_receivers() {
+        let fixture = fixture_v5_orchard_spend_to_transparent();
+        let params = v5_network();
+        let hash: [u8; UA_TRANSPARENT_RECEIVER_LEN] = match transparent_keys(&params).address {
+            TransparentAddress::PublicKeyHash(hash) => hash,
+            TransparentAddress::ScriptHash(_) => panic!("the fixture pays a P2PKH address"),
+        };
+        let address = UnifiedAddress::try_from_items(
+            Revision::R0,
+            vec![
+                Uitem::Data(Receiver::P2pkh(hash)),
+                Uitem::Data(Receiver::Orchard(ORCHARD)),
+            ],
+        )
+        .expect("a valid unified address")
+        .encode(&NetworkType::Test);
+        let bytes = Updater::new(fixture.pczt())
+            .update_transparent_with(|mut updater| {
+                updater.update_output_with(PAID_OUTPUT, |mut output| {
+                    output.set_user_address(address);
+                    Ok(())
+                })
+            })
+            .expect("transparent updater")
+            .finish()
+            .serialize()
+            .expect("serializes");
+
+        let mut session = LedgerSignSession::new(
+            &bytes,
+            DeviceCaps::from_version(USER_ADDRESS_APP.0, USER_ADDRESS_APP.1, USER_ADDRESS_APP.2),
+            fixture.params_with_keys(None, canned_viewing_keys()),
+        )
+        .expect("accepted");
+        let mut device = FakeDevice::new();
+        device.version = USER_ADDRESS_APP;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignOrchard.code());
+
+        let output = &device.wire().transparent_outputs[PAID_OUTPUT];
+        assert!(output.derivation.is_none());
+        assert_eq!(
+            output.extensions,
+            vec![WireExtension {
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                value: [&[UA_TYPECODE_ORCHARD][..], &ORCHARD[..]].concat(),
+            }]
+        );
+    }
 }
