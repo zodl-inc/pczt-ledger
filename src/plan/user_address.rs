@@ -10,10 +10,10 @@
 use alloc::{string::String, vec::Vec};
 
 use zcash_address::{
-    unified::{self, Container, Receiver},
+    unified::{self, Container, Receiver, Revision},
     ConversionError, TryFromAddress, ZcashAddress,
 };
-use zcash_protocol::{address::Revision, consensus::NetworkType};
+use zcash_protocol::consensus::NetworkType;
 use zcash_transparent::address::TransparentAddress;
 
 use crate::apdu::encode::{

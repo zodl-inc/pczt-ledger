@@ -1,10 +1,10 @@
 use alloc::{string::String, vec, vec::Vec};
 
 use zcash_address::{
-    unified::{self, Encoding, MetadataItem, Receiver, Uitem},
+    unified::{self, Encoding, MetadataItem, Receiver, Revision, Uitem},
     ToAddress, ZcashAddress,
 };
-use zcash_protocol::{address::Revision, consensus::NetworkType};
+use zcash_protocol::consensus::NetworkType;
 use zcash_transparent::address::TransparentAddress;
 
 use super::{user_address_receivers, PaidReceiver, UserAddressRefusal};
