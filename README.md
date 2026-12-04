@@ -96,7 +96,7 @@ engineering rules.
 
 ## Minimum Supported Rust Version
 
-Rust **1.88** or newer.
+Rust **1.91** or newer.
 
 ## License
 

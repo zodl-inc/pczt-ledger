@@ -54,7 +54,7 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
 use pczt::Pczt;
-use zcash_transparent::keys::NonHardenedChildIndex;
+use zcash_keys::keys::transparent::NonHardenedChildIndex;
 use zeroize::Zeroizing;
 use zip32::AccountId;
 

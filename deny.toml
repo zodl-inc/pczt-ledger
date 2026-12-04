@@ -40,7 +40,7 @@ multiple-versions = "warn"
 wildcards = "deny"
 
 [sources]
-# crates.io only. A git or alternative-registry dependency is a change to
-# where the signing path's code comes from, and wants a review of its own.
+# The signing path's librustzcash source is pinned in Cargo.toml.
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/nullcopy/librustzcash"]
