@@ -25,6 +25,11 @@ use alloc::{
     vec::Vec,
 };
 
+use zcash_address::unified::{self, Encoding, Revision};
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
+use zcash_protocol::consensus::NetworkType;
+use zip32::AccountId;
+
 use crate::apdu::decode::{
     parse_firmware_version, parse_string_response, parse_wallet_public_key, split_status_word,
     DecodeError, FirmwareVersion, VkKind, VkReassembler, VkResponse, WalletPublicKey,
@@ -38,10 +43,6 @@ use crate::apdu::encode::{
 use crate::apdu::{p2, Deadline, StatusClass, StatusWord, MAX_CMD_NOT_ACCEPTED_RETRIES};
 use crate::limits::{DeviceCaps, Network};
 use crate::shape::HARDENED;
-use zcash_address::unified::{self, Encoding, Revision};
-use zcash_protocol::consensus::NetworkType;
-use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
-use zip32::AccountId;
 
 pub use crate::limits::{MAX_BIP44_ACCOUNT, MAX_BIP44_ADDRESS_INDEX};
 

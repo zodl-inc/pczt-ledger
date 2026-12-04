@@ -1129,6 +1129,7 @@ const fn device_knows_branch(branch: BranchId, bounds: &DeviceBounds) -> bool {
         | BranchId::Nu6_2
         | BranchId::Nu6_3 => true,
         BranchId::Nu7 => bounds.nu7_branch,
+        BranchId::Nu8 => false,
     }
 }
 

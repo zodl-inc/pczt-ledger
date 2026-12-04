@@ -1,8 +1,9 @@
+use zcash_keys::keys::transparent::{
+    AccountPrivKey, IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope,
+};
+
 use crate::shape::{
     hash160, ChangeDeriveError, ChangeInfo, ShapeParams, TRANSPARENT_INTERNAL_SCOPE,
-};
-use zcash_transparent::keys::{
-    AccountPrivKey, IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope,
 };
 
 /// The shaping parameters print everything but the seed fingerprint, a
@@ -29,7 +30,7 @@ fn shape_params_redact_the_seed_fingerprint_in_debug() {
 // Change derivation
 // ---------------------------------------------------------------------------
 
-fn fvk() -> zcash_transparent::keys::AccountPubKey {
+fn fvk() -> zcash_keys::keys::transparent::AccountPubKey {
     AccountPrivKey::from_seed(
         &zcash_protocol::consensus::TEST_NETWORK,
         &[1u8; 32],
