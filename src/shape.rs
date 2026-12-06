@@ -36,7 +36,7 @@ use alloc::{
 };
 
 use pczt::{roles::updater::Updater, Pczt};
-use zcash_transparent::keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 use zip32::AccountId;
 
 use crate::apdu::encode::TxFormat;
@@ -202,7 +202,7 @@ impl ChangeInfo {
     /// A P2PKH `script_pubkey` commits only to `HASH160(pubkey)`, which is not
     /// invertible, so the device needs the pubkey itself and the host has to
     /// derive it. The derivation goes through
-    /// [`AccountPubKey::derive_address_pubkey`] — `zcash_transparent`'s own
+    /// [`AccountPubKey::derive_address_pubkey`] — `zcash_keys`'s own
     /// BIP 32 derivation, never a hand-rolled one — and the result must hash
     /// to exactly the script the device will see: the device re-derives the
     /// pubkey from the stamped path and a mismatch against the *supplied*

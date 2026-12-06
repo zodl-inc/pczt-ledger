@@ -47,7 +47,7 @@ use orchard::{
     pczt::UnsupportedBundleVersion,
 };
 use subtle::ConstantTimeEq;
-use zcash_transparent::keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 
 use crate::apdu::encode::COMPRESSED_PUBKEY_SIZE;
 
@@ -110,7 +110,7 @@ impl TransparentAccountKey {
     /// `None` when `scope` carries the hardening bit — a value BIP 44 does not
     /// use at that depth and the derivation does not accept.
     ///
-    /// The derivation is `zcash_transparent`'s own
+    /// The derivation is `zcash_keys`'s own
     /// (`AccountPubKey::derive_address_pubkey`), never a hand-rolled one.
     pub fn address_pubkey(
         &self,
@@ -128,9 +128,8 @@ impl TransparentAccountKey {
 /// The account's shielded viewing keys, in the form the display count needs.
 ///
 /// Built by the caller from the Orchard item of the account's UFVK
-/// (`zcash_keys::keys::UnifiedFullViewingKey::decode(…).orchard()`); this crate
-/// deliberately does not depend on `zcash_keys`, so the decode happens above
-/// it.
+/// ([`zcash_keys::keys::UnifiedFullViewingKey`]); decoding the UFVK is the caller's
+/// responsibility.
 ///
 /// This wrapper's `Debug` shows nothing of the key: it identifies and decrypts
 /// every note the account has ever received. The `orchard::keys::FullViewingKey`

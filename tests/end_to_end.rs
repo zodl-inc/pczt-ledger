@@ -64,6 +64,10 @@ use pczt::{
     Pczt,
 };
 use zcash_address::unified::Encoding;
+use zcash_keys::keys::{
+    transparent::{AccountPrivKey, IncomingViewingKey, NonHardenedChildIndex},
+    UnifiedSpendingKey,
+};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding, PcztResult},
     fees::zip317,
@@ -77,7 +81,6 @@ use zcash_protocol::{
 use zcash_transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut},
-    keys::{AccountPrivKey, IncomingViewingKey, NonHardenedChildIndex},
 };
 #[cfg(feature = "std")]
 use zeroize::Zeroizing;
@@ -133,6 +136,7 @@ fn v5_network() -> LocalNetwork {
         nu6_2: Some(BlockHeight::from_u32(9)),
         nu6_3: None,
         nu7: None,
+        nu8: None,
     }
 }
 
@@ -301,7 +305,7 @@ fn change_info_at(index: u32, output_index: usize) -> ChangeInfo {
     let index = NonHardenedChildIndex::from_index(index).expect("a non-hardened index");
     let pubkey = account_pubkey()
         .derive_address_pubkey(
-            zcash_transparent::keys::TransparentKeyScope::INTERNAL,
+            zcash_keys::keys::transparent::TransparentKeyScope::INTERNAL,
             index,
         )
         .expect("the address pubkey derives")
@@ -328,7 +332,7 @@ fn orchard_keys() -> (SpendingKey, FullViewingKey) {
 /// The fixture account's BIP 44 account-level public key, from which every
 /// transparent pubkey the fixtures stamp derives. Both fixture networks share
 /// the testnet coin type, so one key serves them all.
-fn account_pubkey() -> zcash_transparent::keys::AccountPubKey {
+fn account_pubkey() -> zcash_keys::keys::transparent::AccountPubKey {
     AccountPrivKey::from_seed(&v5_network(), &SEED, zip32::AccountId::ZERO)
         .expect("account key derives")
         .to_account_pubkey()
@@ -337,6 +341,34 @@ fn account_pubkey() -> zcash_transparent::keys::AccountPubKey {
 /// [`account_pubkey`] as the session takes it.
 fn transparent_account_key() -> TransparentAccountKey {
     TransparentAccountKey::from_account_pubkey(account_pubkey())
+}
+
+#[test]
+fn wallet_transparent_viewing_key_needs_no_conversion() {
+    let usk = UnifiedSpendingKey::from_seed(&v5_network(), &SEED, zip32::AccountId::ZERO)
+        .expect("wallet account derives");
+    let ufvk = usk.to_unified_full_viewing_key();
+    let account = ufvk.p2pkh().expect("transparent account key");
+    let viewing = TransparentAccountKey::from_account_pubkey(account.clone());
+    let change = change_info_at(0, 0);
+    let script: zcash_transparent::address::Script =
+        TransparentAddress::PublicKeyHash(hash160(change.pubkey()))
+            .script()
+            .into();
+
+    let derived = ChangeInfo::derive(
+        viewing.account_pubkey(),
+        TRANSPARENT_INTERNAL_SCOPE,
+        change.address_index(),
+        change.output_index(),
+        &script.0 .0,
+    )
+    .expect("wallet viewing key derives the same change output");
+    assert_eq!(derived.pubkey(), change.pubkey());
+    assert_eq!(
+        viewing.address_pubkey(TRANSPARENT_INTERNAL_SCOPE, change.address_index()),
+        Some(*change.pubkey()),
+    );
 }
 
 /// Transparent key material for the fixture account: the external spending key
@@ -3308,6 +3340,37 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
             section: Section::Orchard
         },
     );
+}
+
+#[test]
+fn nu8_is_refused_before_the_first_apdu() {
+    let fixture = fixture_v6_ironwood();
+    let branch = u32::from(BranchId::Nu8);
+    let retagged = patch_branch_id(fixture.bytes.clone(), branch);
+    let pczt = Pczt::parse(&retagged).expect("the PCZT parses");
+    let plan = build_plan(&pczt).expect("the extractor accepts the NU8 branch");
+    for bounds in [
+        DeviceBounds::V3_9_2,
+        DeviceBounds::V3_9_3,
+        DeviceBounds::V3_9_4,
+        DeviceBounds::MOST_PERMISSIVE,
+    ] {
+        let violations = validate_plan(&plan, &bounds).expect_err("no supported app knows NU8");
+        assert!(
+            violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: branch }),
+            "{violations:?}"
+        );
+    }
+    let err = LedgerSignSession::new(&retagged, caps(), fixture.params(None))
+        .expect_err("no APDU may be queued for an unsupported branch");
+    assert!(matches!(
+        err,
+        SessionError::Validation(ref violations) if violations.iter().any(|violation| matches!(
+            violation,
+            LedgerViolation::Limit(LimitViolation::BranchIdUnsupportedByDevice { got })
+                if *got == branch
+        ))
+    ));
 }
 
 /// The app has no PCZT Sapling command at all, so a Sapling bundle would be
@@ -8172,7 +8235,7 @@ mod pairing_flow {
         pairing::transparent_address_path(
             Network::Test,
             account,
-            zcash_transparent::keys::TransparentKeyScope::EXTERNAL,
+            zcash_keys::keys::transparent::TransparentKeyScope::EXTERNAL,
             index(max),
         )
         .expect("the bound is inclusive");
@@ -8183,7 +8246,7 @@ mod pairing_flow {
             let err = pairing::transparent_address_path(
                 Network::Test,
                 account,
-                zcash_transparent::keys::TransparentKeyScope::EXTERNAL,
+                zcash_keys::keys::transparent::TransparentKeyScope::EXTERNAL,
                 index(over),
             )
             .expect_err("past the device's bound");
