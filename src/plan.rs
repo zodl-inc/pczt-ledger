@@ -1102,6 +1102,21 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     let shielded = plan
         .shielded_change_outputs
         .map(|change| change - unreviewed_change);
+    // Whether the review holds anything, and anything external, is asked of
+    // the outputs an app that reviews zero-valued outputs sees, or of those one
+    // that does not sees; see `DeviceBounds::zero_valued_outputs_fill_review`.
+    let (review_displayed, review_change) = if bounds.zero_valued_outputs_fill_review {
+        (
+            plan.displayed_shielded_outputs,
+            plan.shielded_change_outputs,
+        )
+    } else {
+        (
+            plan.displayed_shielded_outputs - plan.zero_valued_displayed.len(),
+            plan.shielded_change_outputs
+                .map(|change| change - plan.zero_valued_change.len()),
+        )
+    };
 
     // Destination-account declarations: the app derives keys for a bounded
     // number of other accounts, and a declared output only those keys open
@@ -1185,7 +1200,10 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     // included; with the keys the plan's counts are the device's own, and
     // without them a zero-valued output the OVK opens is invisible, so the
     // check runs only with them. See `LimitViolation::NoReviewableOutputs`.
-    if plan.stream.transparent_outputs.is_empty() && shielded == Some(0) && displayed == 0 {
+    if plan.stream.transparent_outputs.is_empty()
+        && review_change == Some(0)
+        && review_displayed == 0
+    {
         out.push(LimitViolation::NoReviewableOutputs);
     }
 
@@ -1260,7 +1278,7 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         .any(|o| o.derivation.is_none());
     if let Some(shielded_count) = shielded {
         if !external_transparent
-            && displayed == 0
+            && review_displayed == 0
             && shielded_count > bounds.displayed_shielded_outputs
         {
             out.push(LimitViolation::TooManyRevealedChangeOutputs {

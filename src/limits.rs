@@ -235,7 +235,23 @@ pub struct DeviceBounds {
     /// decrypted, so it takes neither a displayed slot nor any memo budget,
     /// and a zero-valued note to the account's internal scope is not change
     /// (`recognize_undeclared_orchard_output`).
+    ///
+    /// This is the answer the budgets read: whether zero-valued outputs count
+    /// against the displayed, memo, change and retained budgets.
+    /// [`DeviceBounds::zero_valued_outputs_fill_review`] is the answer the
+    /// checks for an empty review read.
     pub(crate) zero_valued_outputs_reviewed: bool,
+    /// Whether the zero-valued outputs the account's keys open count as
+    /// outputs on the review, for the checks that ask whether the review holds
+    /// anything ([`LimitViolation::NoReviewableOutputs`]) or anything external
+    /// ([`LimitViolation::TooManyRevealedChangeOutputs`]).
+    ///
+    /// The same as [`DeviceBounds::zero_valued_outputs_reviewed`] on the set of
+    /// every app version. The two differ only on the sets that stand for every
+    /// known app at once, where each check takes the answer that is strict, or
+    /// lax, for it: counting zero-valued outputs refuses more against a budget
+    /// and less as something on the review.
+    pub(crate) zero_valued_outputs_fill_review: bool,
     /// Whether the app lets shielded change be split across several notes.
     ///
     /// Before v3.10.0 one change output is accepted for the whole
@@ -318,6 +334,16 @@ impl DeviceBounds {
         self.zero_valued_outputs_reviewed
     }
 
+    /// Whether a zero-valued shielded output the account's keys open counts
+    /// as an output on the review, for [`LimitViolation::NoReviewableOutputs`]
+    /// and [`LimitViolation::TooManyRevealedChangeOutputs`]. The same as
+    /// [`DeviceBounds::zero_valued_outputs_reviewed`] on the set of every app
+    /// version; `false` on [`DeviceBounds::MOST_RESTRICTIVE`] and `true` on
+    /// [`DeviceBounds::MOST_PERMISSIVE`].
+    pub const fn zero_valued_outputs_fill_review(&self) -> bool {
+        self.zero_valued_outputs_fill_review
+    }
+
     /// Whether the app lets shielded change be split across several notes,
     /// from v3.10.0; see [`LimitViolation::TransparentAndShieldedChange`].
     pub const fn split_change(&self) -> bool {
@@ -349,6 +375,7 @@ impl DeviceBounds {
         retained_shielded_outputs: None,
         declared_accounts: 0,
         zero_valued_outputs_reviewed: true,
+        zero_valued_outputs_fill_review: true,
         split_change: false,
     };
 
@@ -376,6 +403,7 @@ impl DeviceBounds {
         retained_shielded_outputs: None,
         declared_accounts: 0,
         zero_valued_outputs_reviewed: true,
+        zero_valued_outputs_fill_review: true,
         split_change: false,
     };
 
@@ -399,6 +427,7 @@ impl DeviceBounds {
         retained_shielded_outputs: None,
         declared_accounts: 0,
         zero_valued_outputs_reviewed: true,
+        zero_valued_outputs_fill_review: true,
         split_change: false,
     };
 
@@ -424,6 +453,7 @@ impl DeviceBounds {
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: MAX_DECLARED_ACCOUNTS,
         zero_valued_outputs_reviewed: true,
+        zero_valued_outputs_fill_review: true,
         split_change: true,
     };
 
@@ -445,6 +475,7 @@ impl DeviceBounds {
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: MAX_DECLARED_ACCOUNTS,
         zero_valued_outputs_reviewed: false,
+        zero_valued_outputs_fill_review: false,
         split_change: true,
     };
 
@@ -459,7 +490,8 @@ impl DeviceBounds {
     /// refuses, mid-stream, a plan this set passes. At the current pins its
     /// counts are [`DeviceBounds::V3_9_2`]'s, number for number, with the
     /// retained-output budget of the newer sets added and zero-valued outputs
-    /// reviewed, which counts them against the displayed budget.
+    /// reviewed, which counts them against the displayed budget but not as
+    /// outputs on the review ([`DeviceBounds::zero_valued_outputs_fill_review`]).
     ///
     /// This is one of the two sets a caller chooses between for an app version
     /// this crate has not been checked against, which
@@ -478,6 +510,7 @@ impl DeviceBounds {
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: 0,
         zero_valued_outputs_reviewed: true,
+        zero_valued_outputs_fill_review: false,
         split_change: false,
     };
 
@@ -489,7 +522,9 @@ impl DeviceBounds {
     /// version-gated check runs afterwards, in
     /// [`crate::session::LedgerSignSession::new`]. The two budgets are the
     /// same on every set, so they are here as well: no app version is sent
-    /// more than they allow.
+    /// more than they allow. Zero-valued outputs count against no budget, and
+    /// as outputs on the review
+    /// ([`DeviceBounds::zero_valued_outputs_fill_review`]).
     ///
     /// It is also the other of the two sets a caller chooses between for an
     /// app version this crate has not been checked against — see
@@ -508,6 +543,7 @@ impl DeviceBounds {
         retained_shielded_outputs: None,
         declared_accounts: MAX_DECLARED_ACCOUNTS,
         zero_valued_outputs_reviewed: false,
+        zero_valued_outputs_fill_review: true,
         split_change: true,
     };
 
@@ -1113,7 +1149,9 @@ pub enum LimitViolation {
     /// refuses the review when there are more than
     /// [`DeviceBounds::displayed_shielded_outputs`] of them: shielding or
     /// rebalancing into more notes than the review can show. Known only with
-    /// the account's viewing keys.
+    /// the account's viewing keys. A zero-valued output is external to an app
+    /// up to v3.11.0 that displays it, and nothing to one from v3.11.1; see
+    /// [`DeviceBounds::zero_valued_outputs_fill_review`].
     TooManyRevealedChangeOutputs {
         /// Shielded change notes.
         got: usize,
@@ -1181,7 +1219,9 @@ pub enum LimitViolation {
     /// `rseed` has been streamed. The device's list holds every transparent
     /// output it accepts and every shielded output it could open, change
     /// included, so it is empty exactly when this plan counts no transparent
-    /// output, no displayed shielded output and no shielded change.
+    /// output, no displayed shielded output and no shielded change. An app
+    /// from v3.11.1 opens no zero-valued output, so it lists none either; see
+    /// [`DeviceBounds::zero_valued_outputs_fill_review`].
     ///
     /// Raised only for a plan built with the account's viewing keys, whose
     /// shielded counts are the device's own. Without them the host cannot

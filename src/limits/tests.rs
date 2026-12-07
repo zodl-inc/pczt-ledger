@@ -335,6 +335,24 @@ fn the_fallback_bounds_bracket_every_real_set() {
         strictest.zero_valued_outputs_reviewed(),
         real.iter().any(DeviceBounds::zero_valued_outputs_reviewed)
     );
+    // As outputs on the review, the other way round: an output on the review
+    // is what keeps it from being empty, so the restrictive set counts a
+    // zero-valued one there only when every real app does. Each real set
+    // answers both questions alike.
+    for bounds in &real {
+        assert_eq!(
+            bounds.zero_valued_outputs_fill_review(),
+            bounds.zero_valued_outputs_reviewed
+        );
+    }
+    assert_eq!(
+        most.zero_valued_outputs_fill_review(),
+        real.iter().any(DeviceBounds::zero_valued_outputs_reviewed)
+    );
+    assert_eq!(
+        strictest.zero_valued_outputs_fill_review(),
+        real.iter().all(DeviceBounds::zero_valued_outputs_reviewed)
+    );
     // The retained budget: absent is unbounded, so the permissive set has none
     // and the restrictive one the smallest any real app has.
     assert_eq!(most.retained_shielded_outputs(), None);

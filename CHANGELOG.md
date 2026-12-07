@@ -14,7 +14,7 @@ and this library adheres to Rust's notion of
   MAX_TRANSPARENT_CHANGE_OUTPUTS, MAX_DECLARED_ACCOUNTS}`
 - `pczt_ledger::limits::DeviceBounds::{V3_10_0, V3_11_1}`
 - `pczt_ledger::limits::DeviceBounds::{retained_shielded_outputs, declared_accounts,
-  zero_valued_outputs_reviewed, split_change}`
+  zero_valued_outputs_reviewed, zero_valued_outputs_fill_review, split_change}`
 - `pczt_ledger::limits::DeviceCaps::{account_extension, user_address_extension}`
 - `pczt_ledger::limits::LimitViolation::{TransparentAndShieldedChange,
   TooManyRetainedShieldedOutputs, TooManyRevealedChangeOutputs}`
@@ -44,8 +44,10 @@ and this library adheres to Rust's notion of
   now returns `V3_10_0` for v3.10.0 and v3.11.0 and `V3_11_1` for v3.11.1 and v3.11.2, where it
   returned `None` before; v3.9.5, v3.10.1 and anything above v3.11.2 still return `None`.
 - `DeviceBounds::MOST_PERMISSIVE` now splits change (`change_outputs` 5), accepts NU7, declares up
-  to four accounts and does not review zero-valued outputs. `DeviceBounds::MOST_RESTRICTIVE` gains
-  the retained-output budget.
+  to four accounts and does not count zero-valued outputs against its budgets, but does count them
+  as outputs on the review. `DeviceBounds::MOST_RESTRICTIVE` gains the retained-output budget, and
+  `validate_plan` under it no longer counts a zero-valued output as an output on the review when it
+  refuses an empty review (`NoReviewableOutputs`) or reveals change (`TooManyRevealedChangeOutputs`).
 - `validate_plan`: for a set with `split_change`, transparent change is limited to one output and
   refused beside shielded change, shielded change to `change_outputs`, and displayed outputs plus
   shielded change to `retained_shielded_outputs`; a transaction with no external output must have

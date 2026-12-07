@@ -253,20 +253,11 @@ fn memos_are_classified_the_way_the_device_renders_them() {
 /// outputs and `change` shielded change notes, as a plan built with viewing
 /// keys reports them.
 fn plan_with_shielded_counts(displayed: usize, change: usize) -> crate::plan::Plan {
-    let mut elsewhere = vec![0x76, 0xA9, 0x14];
-    elsewhere.extend_from_slice(&[0x42; 20]);
-    elsewhere.extend_from_slice(&[0x88, 0xAC]);
-    let recipient = TransparentOutputRecord {
-        user_address: None,
-        value: 3,
-        script_pubkey: elsewhere,
-        derivation: None,
-    };
     crate::plan::Plan {
         displayed_shielded_outputs: displayed,
         shielded_change_outputs: Some(change),
         displayed_memos: Some(Vec::new()),
-        ..v5_plan_with_outputs(vec![recipient])
+        ..v5_plan_with_outputs(vec![external_recipient()])
     }
 }
 
@@ -440,4 +431,156 @@ fn zero_valued_change_leaves_the_change_count_from_v3_11_1() {
         validate_plan(&past_the_split, &DeviceBounds::V3_11_1),
         Ok(())
     );
+}
+
+/// A zero-valued output the OVK opens is on the review of an app up to
+/// v3.11.0 and not on that of an app from v3.11.1. Alone, it leaves the later
+/// app an empty review; beside change notes and no other output, it leaves the
+/// later app revealing the notes. The restrictive set asks both questions as
+/// the later app does and the permissive set as the earlier one.
+#[test]
+fn a_zero_valued_output_fills_the_review_only_up_to_v3_11_0() {
+    let lone = |change| crate::plan::Plan {
+        displayed_shielded_outputs: 1,
+        shielded_change_outputs: Some(change),
+        displayed_memos: Some(vec![(Section::Orchard, 0, MemoDisplay::Empty)]),
+        zero_valued_displayed: vec![(Section::Orchard, 0)],
+        ..v5_plan_with_outputs(Vec::new())
+    };
+
+    let alone = lone(0);
+    assert_eq!(validate_plan(&alone, &DeviceBounds::V3_10_0), Ok(()));
+    assert_eq!(
+        validate_plan(&alone, &DeviceBounds::MOST_PERMISSIVE),
+        Ok(())
+    );
+    for bounds in [DeviceBounds::V3_11_1, DeviceBounds::MOST_RESTRICTIVE] {
+        assert_eq!(
+            validate_plan(&alone, &bounds).unwrap_err(),
+            vec![LimitViolation::NoReviewableOutputs]
+        );
+    }
+
+    let revealed = LimitViolation::TooManyRevealedChangeOutputs {
+        got: MAX_SPLIT_CHANGE_OUTPUTS,
+        max: MAX_DISPLAYED_SHIELDED_OUTPUTS,
+    };
+    let beside_change = lone(MAX_SPLIT_CHANGE_OUTPUTS);
+    assert_eq!(
+        validate_plan(&beside_change, &DeviceBounds::V3_10_0),
+        Ok(())
+    );
+    assert_eq!(
+        validate_plan(&beside_change, &DeviceBounds::MOST_PERMISSIVE),
+        Ok(())
+    );
+    assert_eq!(
+        validate_plan(&beside_change, &DeviceBounds::V3_11_1).unwrap_err(),
+        vec![revealed.clone()]
+    );
+    let errs = validate_plan(&beside_change, &DeviceBounds::MOST_RESTRICTIVE).unwrap_err();
+    assert!(errs.contains(&revealed), "{errs:?}");
+}
+
+/// A transparent output paying a third party: no derivation, and a script no
+/// change output in these tests pays.
+fn external_recipient() -> TransparentOutputRecord {
+    let mut elsewhere = vec![0x76, 0xA9, 0x14];
+    elsewhere.extend_from_slice(&[0x42; 20]);
+    elsewhere.extend_from_slice(&[0x88, 0xAC]);
+    TransparentOutputRecord {
+        user_address: None,
+        value: 3,
+        script_pubkey: elsewhere,
+        derivation: None,
+    }
+}
+
+/// Verdict for verdict, `MOST_RESTRICTIVE` refuses whatever a real set
+/// refuses, and whatever `MOST_PERMISSIVE` refuses every real set refuses,
+/// over plans that vary everything the zero-valued model and the change and
+/// memo rules read.
+#[test]
+fn the_fallback_bounds_bracket_every_real_verdict() {
+    /// The most zero-valued outputs of each kind a plan here carries.
+    const MOST_ZERO_VALUED: usize = 2;
+    /// A text memo two of which fill the retention budget.
+    const HALF_THE_MEMO_BUDGET: usize = MAX_RETAINED_MEMO_BYTES / 2;
+
+    let real = [
+        DeviceBounds::V3_9_2,
+        DeviceBounds::V3_9_3,
+        DeviceBounds::V3_9_4,
+        DeviceBounds::V3_10_0,
+        DeviceBounds::V3_11_1,
+    ];
+    let change = || TransparentOutputRecord {
+        user_address: None,
+        value: 1,
+        script_pubkey: p2pkh_script(),
+        derivation: Some(transparent_derivation()),
+    };
+    let transparent_shapes = [
+        Vec::new(),
+        vec![external_recipient()],
+        vec![change()],
+        vec![external_recipient(), change()],
+    ];
+
+    let mut plans = Vec::new();
+    for outputs in &transparent_shapes {
+        // Without keys: nothing shielded is classified.
+        for displayed in 0..=MAX_DISPLAYED_SHIELDED_OUTPUTS + 1 {
+            plans.push(crate::plan::Plan {
+                displayed_shielded_outputs: displayed,
+                ..v5_plan_with_outputs(outputs.clone())
+            });
+        }
+        for memo in [MemoDisplay::Empty, MemoDisplay::Text(HALF_THE_MEMO_BUDGET)] {
+            for displayed in 0..=MAX_DISPLAYED_SHIELDED_OUTPUTS + 1 {
+                for zero_displayed in 0..=displayed.min(MOST_ZERO_VALUED) {
+                    for change in 0..=MAX_RETAINED_SHIELDED_OUTPUTS {
+                        for zero_change in 0..=change.min(MOST_ZERO_VALUED) {
+                            plans.push(crate::plan::Plan {
+                                displayed_shielded_outputs: displayed,
+                                shielded_change_outputs: Some(change),
+                                displayed_memos: Some(
+                                    (0..displayed)
+                                        .map(|index| (Section::Orchard, index, memo))
+                                        .collect(),
+                                ),
+                                zero_valued_displayed: (0..zero_displayed)
+                                    .map(|index| (Section::Orchard, index))
+                                    .collect(),
+                                zero_valued_change: (displayed..displayed + zero_change)
+                                    .map(|index| (Section::Orchard, index))
+                                    .collect(),
+                                ..v5_plan_with_outputs(outputs.clone())
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for plan in &plans {
+        let refused = |bounds: &DeviceBounds| validate_plan(plan, bounds).is_err();
+        let shape = || {
+            format!(
+                "{} transparent, {} displayed ({} zero-valued), change {:?} ({} zero-valued)",
+                plan.stream.transparent_outputs.len(),
+                plan.displayed_shielded_outputs,
+                plan.zero_valued_displayed.len(),
+                plan.shielded_change_outputs,
+                plan.zero_valued_change.len(),
+            )
+        };
+        if real.iter().any(refused) {
+            assert!(refused(&DeviceBounds::MOST_RESTRICTIVE), "{}", shape());
+        }
+        if refused(&DeviceBounds::MOST_PERMISSIVE) {
+            assert!(real.iter().all(refused), "{}", shape());
+        }
+    }
 }
