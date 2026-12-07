@@ -127,8 +127,9 @@ pub const STATUS_WORD_LEN: usize = 2;
 pub enum Deadline {
     /// The transport's configured per-call timeout.
     Normal,
-    /// The device is showing a review screen. Wait indefinitely: the only thing
-    /// that ends the wait is the user, or unplugging the device.
+    /// The device is showing a screen that waits for the user: a review, or a
+    /// confirmation it asks for before replying. Wait indefinitely: the only
+    /// thing that ends the wait is the user, or unplugging the device.
     UserReview,
 }
 
@@ -384,16 +385,28 @@ pub fn chunk_bytes(data: &[u8]) -> Vec<&[u8]> {
 /// this crate builds is empty: every group opens with a `CompactSize` or a
 /// fixed field.
 pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    pack_groups_marking_ends(groups).0
+}
+
+/// [`pack_groups`], with the index of the packet that ends each group, in
+/// group order.
+///
+/// The device parses a group once its last packet is in, so a prompt raised
+/// while parsing the group holds back that packet's reply.
+pub(crate) fn pack_groups_marking_ends(groups: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<usize>) {
     let mut packets = Vec::new();
+    let mut ends = Vec::with_capacity(groups.len());
     for group in groups {
         for chunk in chunk_bytes(group) {
             packets.push(chunk.to_vec());
         }
+        // `chunk_bytes` yields at least one chunk, so a packet was just pushed.
+        ends.push(packets.len() - 1);
     }
     if packets.is_empty() {
         packets.push(Vec::new());
     }
-    packets
+    (packets, ends)
 }
 
 /// Assigns the P1 sequence and the [`Finish`] P2 marker over packed groups.
@@ -409,10 +422,20 @@ pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// transparent commands ignore P2 and the crate's encoders pass
 /// [`Finish::Continue`] for them.
 pub fn chunk_command(ins: Ins, groups: &[Vec<u8>], finish: Finish) -> Vec<Apdu> {
-    let packets = pack_groups(groups);
+    chunk_command_marking_ends(ins, groups, finish).0
+}
+
+/// [`chunk_command`], with the index of the APDU that ends each group, as
+/// [`pack_groups_marking_ends`] gives it.
+pub(crate) fn chunk_command_marking_ends(
+    ins: Ins,
+    groups: &[Vec<u8>],
+    finish: Finish,
+) -> (Vec<Apdu>, Vec<usize>) {
+    let (packets, ends) = pack_groups_marking_ends(groups);
     let total = packets.len();
 
-    packets
+    let apdus = packets
         .into_iter()
         .enumerate()
         .map(|(i, data)| {
@@ -427,7 +450,8 @@ pub fn chunk_command(ins: Ins, groups: &[Vec<u8>], finish: Finish) -> Vec<Apdu> 
             };
             Apdu::new(ins, p1, finish.p2_for(i, total), data)
         })
-        .collect()
+        .collect();
+    (apdus, ends)
 }
 
 /// How many consecutive `0x6901` replies to one command a pump tolerates.

@@ -34,7 +34,7 @@ use alloc::{vec, vec::Vec};
 use zcash_encoding::CompactSize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::{chunk_command, p1, p2, Apdu, Finish, Ins};
+use super::{chunk_command, chunk_command_marking_ends, p1, p2, Apdu, Finish, Ins};
 
 mod extension;
 
@@ -1139,7 +1139,21 @@ pub fn shielded_action_groups(
     actions: &[ShieldedActionRecord],
     trailer: Option<&BundleTrailerRecord>,
 ) -> Result<Zeroizing<Vec<Vec<u8>>>, EncodeError> {
+    shielded_action_groups_declaring(actions, trailer).map(|(groups, _)| groups)
+}
+
+/// Packet groups, and `(group index, account)` for each output metadata group
+/// that declares a destination account, in group order.
+type DeclaringGroups = (Zeroizing<Vec<Vec<u8>>>, Vec<(usize, u32)>);
+
+/// [`shielded_action_groups`], with the groups that declare a destination
+/// account.
+fn shielded_action_groups_declaring(
+    actions: &[ShieldedActionRecord],
+    trailer: Option<&BundleTrailerRecord>,
+) -> Result<DeclaringGroups, EncodeError> {
     let mut groups = Zeroizing::new(Vec::new());
+    let mut declarations = Vec::new();
 
     // 1. Count packet.
     let mut count = Vec::new();
@@ -1197,6 +1211,9 @@ pub fn shielded_action_groups(
         if let Some(extension) = &a.extension {
             extension.write(&mut meta);
         }
+        if let Some(OutputExtension::DestinationAccount(account)) = &a.extension {
+            declarations.push((groups.len(), *account));
+        }
         groups.push(meta);
     }
 
@@ -1206,7 +1223,7 @@ pub fn shielded_action_groups(
         }
     }
 
-    Ok(groups)
+    Ok((groups, declarations))
 }
 
 /// The APDUs for a shielded bundle command.
@@ -1226,6 +1243,43 @@ pub fn shielded_action_apdus(
 ) -> Result<Vec<Apdu>, EncodeError> {
     let groups = shielded_action_groups(actions, trailer)?;
     Ok(chunk_command(pool.bundle_ins(), &groups, finish))
+}
+
+/// A packet of the PCZT stream that declares an output's destination account
+/// (tag [`OUTPUT_EXTENSION_ACCOUNT`]).
+///
+/// The app parses the declaration when that packet is in, so the packet is
+/// the one whose reply a confirmation raised by the declaration holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AccountDeclaration {
+    /// The packet's index in the APDUs it was encoded with.
+    pub(crate) packet: usize,
+    /// The ZIP 32 account index the output declares.
+    pub(crate) account: u32,
+}
+
+/// [`shielded_action_apdus`], with the packets that declare a destination
+/// account, in stream order.
+///
+/// # Errors
+///
+/// As [`shielded_action_groups`].
+fn shielded_action_apdus_declaring(
+    pool: ShieldedPool,
+    actions: &[ShieldedActionRecord],
+    trailer: Option<&BundleTrailerRecord>,
+    finish: Finish,
+) -> Result<(Vec<Apdu>, Vec<AccountDeclaration>), EncodeError> {
+    let (groups, declaring_groups) = shielded_action_groups_declaring(actions, trailer)?;
+    let (apdus, ends) = chunk_command_marking_ends(pool.bundle_ins(), &groups, finish);
+    let declarations = declaring_groups
+        .into_iter()
+        .map(|(group, account)| AccountDeclaration {
+            packet: ends[group],
+            account,
+        })
+        .collect();
+    Ok((apdus, declarations))
 }
 
 // ---------------------------------------------------------------------------
@@ -1520,31 +1574,54 @@ impl StreamPlan {
     /// ciphertext of the wrong length, a value sum the trailer cannot carry. A
     /// plan that passed [`crate::limits::validate_records`] raises none.
     pub fn to_apdus(&self) -> Result<Vec<Apdu>, EncodeError> {
+        self.to_apdus_declaring().map(|(apdus, _)| apdus)
+    }
+
+    /// [`StreamPlan::to_apdus`], with every packet that declares a destination
+    /// account, in stream order.
+    ///
+    /// # Errors
+    ///
+    /// As [`StreamPlan::to_apdus`].
+    pub(crate) fn to_apdus_declaring(
+        &self,
+    ) -> Result<(Vec<Apdu>, Vec<AccountDeclaration>), EncodeError> {
         let mut apdus = vec![header_apdu(&self.header)];
         apdus.extend(transparent_input_apdus(&self.transparent_inputs)?);
         apdus.extend(transparent_output_apdus(&self.transparent_outputs)?);
+        let mut declarations = Vec::new();
 
         let orchard_finish = match self.format() {
             TxFormat::V6 => Finish::Continue,
             TxFormat::V5 => Finish::Finished,
         };
-        apdus.extend(shielded_action_apdus(
+        let mut bundles = vec![(
             ShieldedPool::Orchard,
-            &self.orchard_actions,
+            &self.orchard_actions[..],
             self.orchard_trailer.as_ref(),
             orchard_finish,
-        )?);
-
+        )];
         if let Some(ironwood) = &self.ironwood_actions {
-            apdus.extend(shielded_action_apdus(
+            bundles.push((
                 ShieldedPool::Ironwood,
-                ironwood,
+                &ironwood[..],
                 self.ironwood_trailer.as_ref(),
                 Finish::Finished,
-            )?);
+            ));
         }
 
-        Ok(apdus)
+        for (pool, actions, trailer, finish) in bundles {
+            let (bundle, declared) =
+                shielded_action_apdus_declaring(pool, actions, trailer, finish)?;
+            let offset = apdus.len();
+            declarations.extend(declared.into_iter().map(|d| AccountDeclaration {
+                packet: offset + d.packet,
+                ..d
+            }));
+            apdus.extend(bundle);
+        }
+
+        Ok((apdus, declarations))
     }
 }
 

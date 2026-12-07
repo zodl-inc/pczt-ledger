@@ -47,7 +47,7 @@
 //! content is covered instead by the tests over `StreamPlan` and
 //! `pczt_ledger::limits`, whose checks are written from the same firmware.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use orchard::{
     bundle::BundleVersion,
@@ -92,7 +92,7 @@ use pczt_ledger::{
             BundleTrailerRecord, StreamPlan, TransparentInputRecord, TransparentOutputRecord,
             TxFormat, OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS, SIGHASH_ALL,
         },
-        Ins, StatusWord,
+        p2, Ins, StatusWord,
     },
     apply::{apply_device_signatures, normalize_ledger_der, ApplyError, DeviceSignatures},
     limits::{DeviceBounds, DeviceCaps, LimitViolation, Section},
@@ -6417,7 +6417,7 @@ fn the_runner_refuses_a_session_with_a_reply_outstanding() {
     let mut transport = FakeTransport::new(device);
     transport.fail_at = Some(2);
 
-    let err = ceremony::run_session(&mut transport, &mut session, || {})
+    let err = ceremony::run_session(&mut transport, &mut session, |_| {})
         .expect_err("the third exchange never crosses the wire");
     assert!(
         matches!(
@@ -6433,7 +6433,7 @@ fn the_runner_refuses_a_session_with_a_reply_outstanding() {
 
     // The retry: nothing goes out, and the answer is not `Ok`.
     let before = transport.exchanges;
-    let err = ceremony::run_session(&mut transport, &mut session, || {})
+    let err = ceremony::run_session(&mut transport, &mut session, |_| {})
         .expect_err("a session with a reply outstanding cannot be resumed");
     assert!(
         matches!(
@@ -6469,7 +6469,7 @@ fn the_runner_reports_a_dead_session_rather_than_success() {
     let mut transport = FakeTransport::new(device);
 
     let mut reviews = 0;
-    let err = ceremony::run_session(&mut transport, &mut session, || reviews += 1)
+    let err = ceremony::run_session(&mut transport, &mut session, |_| reviews += 1)
         .expect_err("the user declined");
     assert!(
         matches!(
@@ -6487,7 +6487,7 @@ fn the_runner_reports_a_dead_session_rather_than_success() {
     assert_eq!(session.stage(), Stage::Failed);
 
     let before = transport.exchanges;
-    let err = ceremony::run_session(&mut transport, &mut session, || reviews += 1)
+    let err = ceremony::run_session(&mut transport, &mut session, |_| reviews += 1)
         .expect_err("a dead session stays dead");
     assert!(
         matches!(
@@ -6624,7 +6624,7 @@ fn the_runner_is_idempotent_once_the_session_is_complete() {
     canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
     let mut transport = FakeTransport::new(device);
 
-    ceremony::run_session(&mut transport, &mut session, || {}).expect("the ceremony completes");
+    ceremony::run_session(&mut transport, &mut session, |_| {}).expect("the ceremony completes");
     assert_eq!(session.stage(), Stage::Complete);
     // The runner passes the session's deadline through: every exchange up
     // to the review packet is bounded, and from it on the wait is the user's.
@@ -6637,7 +6637,7 @@ fn the_runner_is_idempotent_once_the_session_is_complete() {
         .iter()
         .all(|&d| d == Deadline::UserReview));
     let before = transport.exchanges;
-    ceremony::run_session(&mut transport, &mut session, || {}).expect("already complete");
+    ceremony::run_session(&mut transport, &mut session, |_| {}).expect("already complete");
     assert_eq!(transport.exchanges, before);
     session.finish().expect("finish");
 }
@@ -8933,8 +8933,13 @@ mod destination_account_extension {
     /// One transparent input, less the ZIP 317 fee for it and five Orchard
     /// actions, split five ways.
     const FIVE_RECIPIENTS_VALUE: u64 = 226_000;
+    /// One transparent input, less the ZIP 317 fee for it and three Orchard
+    /// actions, split three ways.
+    const THREE_RECIPIENTS_VALUE: u64 = 380_000;
     /// The other account of the seed the fixtures pay.
     const OTHER_ACCOUNT: u32 = 1;
+    /// A second other account of the seed.
+    const SECOND_OTHER_ACCOUNT: u32 = 2;
     /// The pinned app, which reads both output extensions.
     const PINNED_APP: (u8, u8, u8) = (3, 11, 2);
     /// The first app that reads the destination-account extension.
@@ -9225,6 +9230,310 @@ mod destination_account_extension {
                 }
             )),
             "{err}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The app's account check
+    // -----------------------------------------------------------------------
+
+    /// One exchange, as the session announced it and the device read it.
+    #[derive(Debug)]
+    struct Observed {
+        /// What the session said the exchange waits on, once handed out.
+        pending: Option<UserAction>,
+        /// The deadline the session asked the exchange to wait under.
+        deadline: Deadline,
+        /// What the reply to the exchange before it reported, `None` for the
+        /// first.
+        announced: Option<SessionStatus>,
+        /// The account whose declaration the device read in this exchange.
+        declared: Option<u32>,
+        /// Whether the exchange carried `P2_PCZT_FINISHED`.
+        finished: bool,
+    }
+
+    /// Every account declaration the device has read, in stream order.
+    fn declared_accounts(wire: &Wire) -> Vec<u32> {
+        wire.orchard_actions
+            .iter()
+            .chain(&wire.ironwood_actions)
+            .flat_map(|action| &action.extensions)
+            .filter(|extension| extension.tag == OUTPUT_EXTENSION_ACCOUNT)
+            .map(|extension| {
+                u32::from_le_bytes(extension.value[..].try_into().expect("a four-byte index"))
+            })
+            .collect()
+    }
+
+    /// Streams the session through the review packet, recording every
+    /// exchange; the first signing command is left outstanding.
+    fn observe_stream(session: &mut LedgerSignSession, device: &mut FakeDevice) -> Vec<Observed> {
+        let mut observed = Vec::new();
+        let mut announced = None;
+        while let PumpStep::Send(capdu) = session.next_step() {
+            if !matches!(session.stage(), Stage::IdentifyingDevice | Stage::Streaming) {
+                break;
+            }
+            let pending = session.pending_user_action();
+            let deadline = session.next_deadline();
+            let before = declared_accounts(device.wire()).len();
+            let rapdu = device.exchange(&capdu);
+            observed.push(Observed {
+                pending,
+                deadline,
+                announced,
+                declared: declared_accounts(device.wire()).get(before).copied(),
+                finished: capdu[3] == p2::PCZT_FINISHED,
+            });
+            announced = Some(
+                session
+                    .process_response(&rapdu)
+                    .expect("the device accepts the stream"),
+            );
+        }
+        observed
+    }
+
+    fn account_id(n: u32) -> zip32::AccountId {
+        zip32::AccountId::try_from(n).expect("a valid account")
+    }
+
+    fn pinned_device() -> FakeDevice {
+        let mut device = FakeDevice::new();
+        device.version = PINNED_APP;
+        device
+    }
+
+    /// The fixture paying [`OTHER_ACCOUNT`] once, and the exchange index of
+    /// the packet that declares it.
+    fn one_declaration() -> (Fixture, usize) {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let check = observe_stream(&mut session, &mut pinned_device())
+            .iter()
+            .position(|o| o.declared.is_some())
+            .expect("the declaration is streamed");
+        (fixture, check)
+    }
+
+    /// The app asks before it derives a declared account's keys, once per
+    /// account per transaction: the packet carrying an account's first
+    /// declaration is announced and goes out under the review deadline, and a
+    /// later declaration of the same account is an ordinary packet.
+    #[test]
+    fn the_first_declaration_of_each_account_waits_on_the_user() {
+        let fixture = fixture_paying(
+            &[
+                other_fvk(OTHER_ACCOUNT),
+                other_fvk(SECOND_OTHER_ACCOUNT),
+                other_fvk(OTHER_ACCOUNT),
+            ],
+            source_ovk(),
+            THREE_RECIPIENTS_VALUE,
+        );
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![
+                other_account(OTHER_ACCOUNT),
+                other_account(SECOND_OTHER_ACCOUNT),
+            ]),
+        )
+        .expect("accepted");
+        let observed = observe_stream(&mut session, &mut pinned_device());
+
+        let mut declared: Vec<u32> = observed.iter().filter_map(|o| o.declared).collect();
+        declared.sort_unstable();
+        assert_eq!(
+            declared,
+            vec![OTHER_ACCOUNT, OTHER_ACCOUNT, SECOND_OTHER_ACCOUNT]
+        );
+
+        let mut checked = BTreeSet::new();
+        for (index, o) in observed.iter().enumerate() {
+            let first_declaration = o.declared.filter(|&account| checked.insert(account));
+            let expected = match (first_declaration, o.finished) {
+                (Some(account), _) => Some(UserAction::CheckAccount {
+                    account: account_id(account),
+                }),
+                (None, true) => Some(UserAction::ReviewTransaction),
+                (None, false) => None,
+            };
+            assert_eq!(o.pending, expected, "exchange {index}");
+            let deadline = match expected {
+                Some(_) => Deadline::UserReview,
+                None => Deadline::Normal,
+            };
+            assert_eq!(o.deadline, deadline, "exchange {index}");
+            if index > 0 {
+                let status = match expected {
+                    Some(action) => SessionStatus::AwaitingUserAction { action },
+                    None => SessionStatus::MoreApdus,
+                };
+                assert_eq!(o.announced, Some(status), "exchange {index}");
+            }
+        }
+        assert_eq!(
+            checked,
+            BTreeSet::from([OTHER_ACCOUNT, SECOND_OTHER_ACCOUNT])
+        );
+        assert!(observed.last().expect("streamed").finished);
+    }
+
+    /// Rejecting the check answers `0x6985` to the declaring packet: the
+    /// session ends in `Stage::Streaming`, before the review, and nothing more
+    /// goes out. A fresh session may ask again.
+    #[test]
+    fn a_rejected_account_check_ends_the_session_while_streaming() {
+        let (fixture, check) = one_declaration();
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = pinned_device();
+        device.fail_at = Some((check, StatusWord::Deny.to_u16()));
+
+        let err = run_session(&mut session, &mut device).expect_err("the user declined the check");
+        assert_eq!(
+            err,
+            SessionError::UserRejected {
+                stage: Stage::Streaming
+            }
+        );
+        assert_eq!(session.stage(), Stage::Failed);
+        assert!(session.is_restartable());
+        assert!(!device.wire().finished, "the review never started");
+        assert_eq!(device.seen, check + 1, "nothing goes out after the refusal");
+    }
+
+    /// Without a declaration on the wire — no keys for the account, or an app
+    /// that is not sent the extension — the only prompt is the review.
+    #[test]
+    fn a_stream_without_a_declaration_waits_only_on_the_review() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        for (version, keys) in [
+            (PINNED_APP, canned_viewing_keys()),
+            (
+                NO_EXTENSION_APP,
+                keys_with(vec![other_account(OTHER_ACCOUNT)]),
+            ),
+        ] {
+            let mut session = new_session(&fixture, version, keys).expect("accepted");
+            let mut device = FakeDevice::new();
+            device.version = version;
+            let observed = observe_stream(&mut session, &mut device);
+
+            assert!(observed.iter().all(|o| o.declared.is_none()), "{version:?}");
+            let (review, before) = observed.split_last().expect("streamed");
+            assert!(review.finished, "{version:?}");
+            assert_eq!(
+                review.pending,
+                Some(UserAction::ReviewTransaction),
+                "{version:?}"
+            );
+            assert_eq!(review.deadline, Deadline::UserReview, "{version:?}");
+            for (index, o) in before.iter().enumerate() {
+                assert_eq!(o.pending, None, "{version:?} exchange {index}");
+                assert_eq!(o.deadline, Deadline::Normal, "{version:?} exchange {index}");
+            }
+        }
+    }
+
+    /// The runner announces the check, then the review, each before its
+    /// packet, and waits on each under the review deadline.
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_runner_announces_the_account_check_before_the_review() {
+        let (fixture, check) = one_declaration();
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = pinned_device();
+        canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
+        let mut transport = FakeTransport::new(device);
+
+        let mut announced = Vec::new();
+        ceremony::run_session(&mut transport, &mut session, |action| {
+            announced.push(action)
+        })
+        .expect("the ceremony completes");
+        assert_eq!(
+            announced,
+            vec![
+                UserAction::CheckAccount {
+                    account: account_id(OTHER_ACCOUNT)
+                },
+                UserAction::ReviewTransaction,
+            ]
+        );
+        let review = review_exchange_index(&session);
+        for (index, deadline) in transport.deadlines.iter().enumerate() {
+            let expected = if index == check || index >= review {
+                Deadline::UserReview
+            } else {
+                Deadline::Normal
+            };
+            assert_eq!(*deadline, expected, "exchange {index}");
+        }
+    }
+
+    /// A check rejected under the runner is the session's `UserRejected` in
+    /// `Stage::Streaming`, restartable, and the review is never announced.
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_runner_reports_a_rejected_account_check() {
+        let (fixture, check) = one_declaration();
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = pinned_device();
+        device.fail_at = Some((check, StatusWord::Deny.to_u16()));
+        let mut transport = FakeTransport::new(device);
+
+        let mut announced = Vec::new();
+        let err = ceremony::run_session(&mut transport, &mut session, |action| {
+            announced.push(action)
+        })
+        .expect_err("the user declined the check");
+        assert!(
+            matches!(
+                err,
+                CeremonyError::Session {
+                    source: SessionError::UserRejected {
+                        stage: Stage::Streaming
+                    },
+                    restartable: true,
+                }
+            ),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            announced,
+            vec![UserAction::CheckAccount {
+                account: account_id(OTHER_ACCOUNT)
+            }]
         );
     }
 }

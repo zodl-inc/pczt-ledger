@@ -51,7 +51,13 @@
 //! from progress; [`MAX_CMD_NOT_ACCEPTED_RETRIES`] consecutive refusals on one
 //! command end the session rather than spinning forever.
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec,
+    vec::Vec,
+};
 
 use pczt::Pczt;
 use zcash_transparent::keys::NonHardenedChildIndex;
@@ -460,12 +466,28 @@ impl core::fmt::Display for Stage {
 }
 
 /// A point at which the device waits for the user before replying.
+///
+/// The reply to the command it names arrives only once the user answers on
+/// the device, so a transport should lift its timeout and tell the user to
+/// look at the device. A rejection answers `0x6985`, which the session reports
+/// as [`SessionError::UserRejected`] for the stage the command belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAction {
+    /// The next APDU carries the first declaration in the stream that an
+    /// output pays `account`, another account of the seed (output extension
+    /// tag `0x01`).
+    ///
+    /// While parsing it, before deriving that account's keys, the app asks
+    /// `Check Account index <account + 1>?` (`prepare_own_account_keys`,
+    /// `ui_confirm_own_account_check` in `app-zcash`), and asks once per
+    /// account per transaction. The command belongs to [`Stage::Streaming`],
+    /// so a rejection here ends the session in that stage, before the review.
+    CheckAccount {
+        /// The ZIP 32 account the output declares.
+        account: AccountId,
+    },
     /// The next APDU carries `P2_PCZT_FINISHED`, which triggers the on-device
-    /// review. Its reply arrives only once the user approves or rejects, so a
-    /// transport should lift its timeout and tell the user to look at the
-    /// device.
+    /// review.
     ReviewTransaction,
 }
 
@@ -535,7 +557,23 @@ pub enum SessionError {
         /// The index that does not fit.
         index: usize,
     },
+    /// An output declares a destination account whose index is not a ZIP 32
+    /// account index, so the confirmation the app asks for it cannot be
+    /// announced as a [`UserAction::CheckAccount`].
+    ///
+    /// Not reachable through this crate — every declaration is made from an
+    /// [`AccountId`] — and refused before the first APDU rather than sent
+    /// unannounced.
+    DeclaredAccountOutOfRange {
+        /// The declared index.
+        account: u32,
+    },
     /// The user declined on the device (`0x6985`, `AppSW::Deny`).
+    ///
+    /// [`Stage::Streaming`] covers both a rejected
+    /// [`UserAction::CheckAccount`] confirmation, mid-stream and before any
+    /// review, and a rejected transaction review: each is the answer to a
+    /// stream packet.
     UserRejected {
         /// Which command was outstanding.
         stage: Stage,
@@ -722,6 +760,11 @@ impl core::fmt::Display for SessionError {
                 "internal error: {section} {index} does not fit the one-byte index a signing \
                  command carries, so the device would be asked to sign a different record"
             ),
+            SessionError::DeclaredAccountOutOfRange { account } => write!(
+                f,
+                "internal error: an output declares account {account}, which is not a ZIP 32 \
+                 account index, so the device's confirmation for it could not be announced"
+            ),
             SessionError::UnknownDeviceVersion { version } => write!(
                 f,
                 "app v{}.{}.{} is newer than any version this crate has been checked against, \
@@ -827,6 +870,9 @@ enum StepKind {
         /// Whether this packet carries `P2_PCZT_FINISHED`, i.e. whether its
         /// reply is the one that waits on the user's review.
         finished_marker: bool,
+        /// The account whose first declaration this packet carries, whose
+        /// confirmation the app asks for before it replies.
+        account_check: Option<AccountId>,
     },
     /// `PCZT_SIGN_ORCHARD` for this action index.
     SignOrchard(usize),
@@ -1293,7 +1339,8 @@ impl LedgerSignSession {
         if matches!(
             step.kind,
             StepKind::Stream {
-                finished_marker: true
+                finished_marker: true,
+                ..
             }
         ) {
             self.review_handed_out = true;
@@ -1305,15 +1352,25 @@ impl LedgerSignSession {
     /// [`LedgerSignSession::next_step`] hands out next, or the one already
     /// handed out and awaiting its reply.
     ///
-    /// The cursor moves only when a reply is processed, so this stays
-    /// `Some(ReviewTransaction)` from the moment the review packet is the
-    /// next command until its reply has been absorbed. A UI that polls it
+    /// [`UserAction::CheckAccount`] for each stream packet that carries the
+    /// first declaration of an account, during [`Stage::Streaming`] and
+    /// before the review; [`UserAction::ReviewTransaction`] for the packet
+    /// carrying `P2_PCZT_FINISHED`. The cursor moves only when a reply is
+    /// processed, so the answer stays `Some` from the moment such a packet is
+    /// the next command until its reply has been absorbed. A UI that polls it
     /// while that exchange is in flight keeps showing "check your device",
     /// which is what it should show.
     pub fn pending_user_action(&self) -> Option<UserAction> {
         match self.steps.get(self.cursor)?.kind {
+            // The app asks while it parses the packet, before any review the
+            // same packet could trigger.
+            StepKind::Stream {
+                account_check: Some(account),
+                ..
+            } => Some(UserAction::CheckAccount { account }),
             StepKind::Stream {
                 finished_marker: true,
+                ..
             } => Some(UserAction::ReviewTransaction),
             _ => None,
         }
@@ -1332,8 +1389,12 @@ impl LedgerSignSession {
     /// The deadline under which to wait for the current (or next) command's
     /// reply.
     ///
-    /// [`Deadline::UserReview`] from the moment the review packet is about to
-    /// go out, through the end of the session; [`Deadline::Normal`] before it.
+    /// [`Deadline::UserReview`] whenever
+    /// [`LedgerSignSession::pending_user_action`] is `Some` — for a packet
+    /// that declares an account, whose reply waits on the app's account check
+    /// during [`Stage::Streaming`], and for the review packet — and from the
+    /// review packet through the end of the session; [`Deadline::Normal`]
+    /// otherwise.
     pub fn next_deadline(&self) -> Deadline {
         if self.review_handed_out || self.pending_user_action().is_some() {
             Deadline::UserReview
@@ -1776,11 +1837,30 @@ fn build_steps(
     identity_probe: Apdu,
     plan: &Plan,
 ) -> Result<Vec<Step>, SessionError> {
-    let stream = plan.stream().to_apdus().map_err(SessionError::Encode)?;
+    let (stream, declarations) = plan
+        .stream()
+        .to_apdus_declaring()
+        .map_err(SessionError::Encode)?;
     let last = stream
         .len()
         .checked_sub(1)
         .ok_or(SessionError::EmptyStream)?;
+
+    // The app asks once per account per transaction: `prepare_own_account_keys`
+    // returns early for an account whose keys it already holds, and those keys
+    // last from `PCZT_HEADER` until the review, across both bundles.
+    let mut account_checks: BTreeMap<usize, AccountId> = BTreeMap::new();
+    let mut checked: BTreeSet<AccountId> = BTreeSet::new();
+    for declaration in declarations {
+        let account = AccountId::try_from(declaration.account).map_err(|_| {
+            SessionError::DeclaredAccountOutOfRange {
+                account: declaration.account,
+            }
+        })?;
+        if checked.insert(account) {
+            account_checks.insert(declaration.packet, account);
+        }
+    }
 
     let mut steps = vec![
         Step {
@@ -1796,6 +1876,7 @@ fn build_steps(
         apdu,
         kind: StepKind::Stream {
             finished_marker: i == last,
+            account_check: account_checks.get(&i).copied(),
         },
     }));
 

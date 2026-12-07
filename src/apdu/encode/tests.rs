@@ -278,6 +278,71 @@ fn golden_orchard_command_packet_sequence() {
     assert!(apdus.iter().all(|a| a.ins() == 0x56));
 }
 
+/// Every packet that declares a destination account is reported at its
+/// position in the whole stream, across both bundles, and only those: the
+/// session marks the account check on exactly that packet.
+#[test]
+fn the_stream_reports_each_packet_that_declares_an_account() {
+    /// The account the first Orchard action declares.
+    const ORCHARD_DECLARED_ACCOUNT: u32 = 3;
+    /// The account the Ironwood action declares.
+    const IRONWOOD_DECLARED_ACCOUNT: u32 = 7;
+
+    let mut declaring = orchard_action_vector();
+    declaring.extension = Some(OutputExtension::DestinationAccount(
+        ORCHARD_DECLARED_ACCOUNT,
+    ));
+    let mut ironwood = orchard_action_vector();
+    ironwood.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+    ironwood.extension = Some(OutputExtension::DestinationAccount(
+        IRONWOOD_DECLARED_ACCOUNT,
+    ));
+    let plan = StreamPlan::new(
+        header_vector(),
+        Vec::new(),
+        Vec::new(),
+        vec![declaring, orchard_action_vector()],
+        Some(orchard_trailer_vector()),
+        Some(vec![ironwood]),
+        Some(orchard_trailer_vector()),
+    );
+
+    let (apdus, declarations) = plan.to_apdus_declaring().unwrap();
+    assert_eq!(apdus, plan.to_apdus().unwrap());
+    assert_eq!(
+        declarations.iter().map(|d| d.account).collect::<Vec<_>>(),
+        vec![ORCHARD_DECLARED_ACCOUNT, IRONWOOD_DECLARED_ACCOUNT]
+    );
+    for declaration in &declarations {
+        let mut entry = vec![OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_ACCOUNT_LEN];
+        entry.extend_from_slice(&declaration.account.to_le_bytes());
+        assert!(
+            apdus[declaration.packet].data().ends_with(&entry),
+            "{declaration:?}"
+        );
+    }
+    assert_eq!(
+        apdus[declarations[0].packet].ins(),
+        Ins::PcztOrchardAction.code()
+    );
+    assert_eq!(
+        apdus[declarations[1].packet].ins(),
+        Ins::PcztIronwoodAction.code()
+    );
+
+    // A plan that declares nothing reports nothing.
+    let plain = StreamPlan::new(
+        header_vector(),
+        Vec::new(),
+        Vec::new(),
+        vec![orchard_action_vector()],
+        Some(orchard_trailer_vector()),
+        None,
+        None,
+    );
+    assert!(plain.to_apdus_declaring().unwrap().1.is_empty());
+}
+
 #[test]
 fn empty_orchard_bundle_is_a_single_count_packet() {
     // "This command is still sent when a transaction has no Orchard actions.

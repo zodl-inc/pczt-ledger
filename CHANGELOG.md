@@ -36,6 +36,8 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::viewing::AccountViewingKeys::{with_other_accounts, other_accounts}`
 - `pczt_ledger::limits::LimitViolation::{TooManyDeclaredAccounts, DeclaredOutputUnreadable}`
 - `pczt_ledger::plan::PlanError::DeclaredAccountIsSpent`
+- `pczt_ledger::session::UserAction::CheckAccount`
+- `pczt_ledger::session::SessionError::DeclaredAccountOutOfRange`
 
 ### Changed
 - The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.11.2. `DeviceBounds::for_caps`
@@ -60,6 +62,16 @@ and this library adheres to Rust's notion of
   an app from v3.10.0, which shows it as that account; `validate_plan` refuses more distinct
   accounts than `DeviceBounds::declared_accounts`, and a declared output the external OVK does not
   open when the app would not receive its declaration.
+- The stream packet carrying the first declaration of each destination account now waits on the
+  user: for it, `LedgerSignSession::pending_user_action` returns
+  `Some(UserAction::CheckAccount { account })` where it returned `None`,
+  `LedgerSignSession::next_deadline` returns `Deadline::UserReview` where it returned
+  `Deadline::Normal`, and the reply before it reports `SessionStatus::AwaitingUserAction` where it
+  reported `MoreApdus`. A rejection there is `SessionError::UserRejected` in `Stage::Streaming`.
+- `ceremony::run_session` and `ceremony::sign` take `on_user_action: FnMut(UserAction)`, called
+  before each packet that raises a prompt (each account check, then the review), where they took
+  `on_review: FnMut()`, called before the review packet only. Migrate `|| notify()` to
+  `|_| notify()`, or match on the action.
 
 ## [0.1.0-pre.0] - 2026-10-02
 
