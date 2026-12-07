@@ -920,7 +920,19 @@ pub struct ShieldedActionRecord {
     /// and, on Ironwood, the `notePlaintextVersion` byte, which must then be
     /// present. `None` on change and dummy outputs, which the app refuses
     /// either tag on.
+    ///
+    /// At most one: the app refuses a destination-account declaration and a
+    /// user address on one output (`parse_output_extensions`), and an output
+    /// declared to another account carries the declaration; its user address
+    /// is kept in [`ShieldedActionRecord::declared_user_address`].
     pub(crate) extension: Option<OutputExtension>,
+    /// The checked user address of an output whose [`ShieldedActionRecord::extension`]
+    /// declares it to another account, which the declaration takes the place
+    /// of. Never written to the wire: an app that is not sent the declaration
+    /// is sent this as the user address extension in its place, when it reads
+    /// one ([`crate::limits::fit_extensions_to_device`]). `None` on every
+    /// other output.
+    pub(crate) declared_user_address: Option<UserAddressReceivers>,
 }
 
 impl core::fmt::Debug for ShieldedActionRecord {
@@ -951,6 +963,7 @@ impl core::fmt::Debug for ShieldedActionRecord {
             .field("rcv", &REDACTED)
             .field("note_plaintext_version", &self.note_plaintext_version)
             .field("extension", &self.extension)
+            .field("declared_user_address", &self.declared_user_address)
             .finish()
     }
 }
@@ -1012,7 +1025,10 @@ impl ShieldedActionRecord {
         self.note_plaintext_version
     }
 
-    /// The output extension the metadata packet ends with, if any.
+    /// The output extension the metadata packet ends with, if any: the
+    /// destination-account declaration for an output declared to another
+    /// account, otherwise the user address on a displayed, nonzero output
+    /// that is not change. Never both, which the app refuses together.
     pub fn extension(&self) -> Option<&OutputExtension> {
         self.extension.as_ref()
     }

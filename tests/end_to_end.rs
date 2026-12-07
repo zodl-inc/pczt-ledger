@@ -9107,9 +9107,10 @@ mod destination_account_extension {
     use super::*;
 
     use pczt_ledger::{
-        apdu::encode::{OutputExtension, OUTPUT_EXTENSION_ACCOUNT_LEN},
+        apdu::encode::{OutputExtension, OUTPUT_EXTENSION_ACCOUNT_LEN, UA_SHIELDED_RECEIVER_LEN},
         viewing::OtherAccount,
     };
+    use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
 
     /// One transparent input, less the ZIP 317 fee for it and two Orchard
     /// actions (the payment and the padding dummy), paid to one recipient.
@@ -9137,6 +9138,8 @@ mod destination_account_extension {
     const UNRELEASED_BEFORE_DECLARATIONS_APP: (u8, u8, u8) = (3, 9, 5);
     /// The value of the transparent coin the fixtures spend.
     const INPUT_VALUE: u64 = 1_160_000;
+    /// Filler for the Sapling receiver of the address the user entered.
+    const SAPLING: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x33; UA_SHIELDED_RECEIVER_LEN];
 
     /// The Orchard key of account `n` of a seed other than the fixture's own
     /// account: any key the account's own does not open.
@@ -9278,6 +9281,67 @@ mod destination_account_extension {
                 usize::from(OUTPUT_EXTENSION_ACCOUNT_LEN)
             );
         }
+    }
+
+    /// The app refuses a declaration and a user address on one output, so a
+    /// declared output that carries a `user_address` is sent the declaration
+    /// alone.
+    #[test]
+    fn a_declared_output_is_sent_its_declaration_and_not_its_user_address() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let index = paying_action(&fixture);
+        let pczt = fixture.pczt();
+        let paid = pczt.orchard().actions()[index]
+            .output()
+            .recipient()
+            .expect("the builder records the recipient");
+        let address = UnifiedAddress::try_from_items(
+            Revision::R0,
+            vec![
+                Uitem::Data(Receiver::Orchard(paid)),
+                Uitem::Data(Receiver::Sapling(SAPLING)),
+            ],
+        )
+        .expect("a valid unified address")
+        .encode(&NetworkType::Test);
+        let stamped = Fixture {
+            bytes: Updater::new(pczt)
+                .update_orchard_with(|mut updater| {
+                    updater.update_action_with(index, |mut action| {
+                        action.set_output_user_address(address);
+                        Ok(())
+                    })
+                })
+                .expect("updater")
+                .finish()
+                .serialize()
+                .expect("serializes"),
+            ..fixture
+        };
+
+        let mut session = new_session(
+            &stamped,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        assert_eq!(
+            session.plan().stream().orchard_actions()[index].extension(),
+            Some(&OutputExtension::DestinationAccount(OTHER_ACCOUNT))
+        );
+        let mut device = pinned_device();
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        assert_eq!(
+            device.wire().orchard_actions[index].extensions,
+            vec![WireExtension {
+                tag: OUTPUT_EXTENSION_ACCOUNT,
+                value: OTHER_ACCOUNT.to_le_bytes().to_vec(),
+            }]
+        );
     }
 
     /// Without the other account's keys the output is an ordinary payment,

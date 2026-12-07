@@ -42,7 +42,7 @@
 use alloc::vec::Vec;
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
+    BundleTrailerRecord, OutputExtension, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
     TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD,
     OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6,
     SIGHASH_ALL,
@@ -2072,6 +2072,11 @@ fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize,
 /// the user address extension under bounds that send none
 /// ([`DeviceBounds::user_address_extension`]).
 ///
+/// A declaration that is removed gives its place to the output's checked user
+/// address, which the plan keeps beside the declaration, when it has one and
+/// the user address extension reaches the app: the two are never sent
+/// together, which the app refuses.
+///
 /// An extension changes only what the device shows, never what it signs, so
 /// an older app is sent the plain record and reviews the output as it always
 /// did: by its paid receiver alone, or as an unrecognised recipient. A
@@ -2089,7 +2094,15 @@ pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds
         for action in actions {
             if let Some(extension) = &action.extension {
                 if !bounds.delivers_extension(extension.tag()) {
-                    action.extension = None;
+                    let in_its_place = match extension {
+                        OutputExtension::DestinationAccount(_) => {
+                            action.declared_user_address.take()
+                        }
+                        OutputExtension::UserAddress(_) => None,
+                    };
+                    action.extension = in_its_place
+                        .filter(|_| bounds.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS))
+                        .map(OutputExtension::UserAddress);
                 }
             }
         }

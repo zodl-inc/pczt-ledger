@@ -1815,6 +1815,14 @@ fn sole_derivation(
 /// What the bundle must carry for this to succeed is the caller's contract,
 /// and is documented as such under "The shielded bundles" in
 /// [`build_plan_with_keys`].
+///
+/// Each output carries at most one extension, since the app refuses the two
+/// tags together: the destination-account declaration on an output that
+/// opens under another listed account, otherwise the user address on a
+/// displayed, nonzero output the keys open as a payment. A declared output's
+/// checked user address is kept beside the declaration
+/// ([`ShieldedActionRecord::declared_user_address`]), to be sent in its place
+/// to an app the declaration does not reach.
 fn convert_bundle(
     section: Section,
     bundle: &orchard::pczt::Bundle,
@@ -2111,7 +2119,7 @@ fn convert_bundle(
         // output the keys prove the device will show: not change, not a
         // zero-valued output (a dummy from v3.11.1), and none at all without
         // keys, which cannot rule out change.
-        let user_address = match (output.user_address(), network) {
+        let mut user_address = match (output.user_address(), network) {
             (None, _) => None,
             (Some(address), Some(network)) => {
                 output_user_address(Some(address), &PaidReceiver::Orchard(recipient), network)
@@ -2141,6 +2149,7 @@ fn convert_bundle(
         };
         let mut shown = false;
         let mut extension = None;
+        let mut declared_user_address = None;
         if is_change {
             // Change gets no screen, and the device runs no further trial.
             // From v3.11.1 a zero-valued one never reaches the trial at all.
@@ -2179,6 +2188,10 @@ fn convert_bundle(
             out.displayed_memos
                 .push((section, index, memo_display(&memo)));
             extension = Some(OutputExtension::DestinationAccount(index_of));
+            // The app refuses both tags on one output
+            // (`parse_output_extensions`), so the declaration takes the
+            // address's place, which it gives back to an app it does not reach.
+            declared_user_address = user_address.take();
         } else {
             // `transpose` rather than a flatten: the two comparisons below
             // read `None` (no keys were supplied) apart from `Some(None)`
@@ -2234,6 +2247,7 @@ fn convert_bundle(
                     .filter(|_| shown)
                     .map(OutputExtension::UserAddress)
             }),
+            declared_user_address,
         });
     }
 

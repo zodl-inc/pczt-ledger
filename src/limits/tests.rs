@@ -859,12 +859,29 @@ const PAID_VALUE: u64 = 1;
 /// Filler for the Orchard receiver of the address the user entered.
 const ORCHARD_FILL: u8 = 0x55;
 
-/// A plan whose Orchard action declares a destination account and whose
-/// transparent output carries a user address.
+/// Filler for the Sapling receiver of the address the user entered.
+const SAPLING_FILL: u8 = 0x33;
+
+/// The checked user address a declared Orchard output keeps beside its
+/// declaration.
+fn declared_user_address() -> UserAddressReceivers {
+    UserAddressReceivers::new(
+        PaidOutputKind::Shielded,
+        vec![UserAddressReceiver::Sapling(
+            [SAPLING_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed")
+}
+
+/// A plan whose Orchard action declares a destination account, keeping a
+/// user address beside it, and whose transparent output carries a user
+/// address.
 fn plan_with_both_extensions() -> StreamPlan {
     let mut plan = v5_plan();
     plan.orchard_actions[0].extension =
         Some(OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT));
+    plan.orchard_actions[0].declared_user_address = Some(declared_user_address());
     let receivers = UserAddressReceivers::new(
         PaidOutputKind::Transparent,
         vec![UserAddressReceiver::Orchard(
@@ -932,8 +949,9 @@ fn an_unread_extension_is_refused_by_name() {
 const ABOVE_PIN: (u8, u8, u8) = (3, 12, 0);
 
 /// An app above the pin reads both tags by its caps, and is sent what the
-/// caller's choice of set lets through: nothing under the strictest set, both
-/// under the most permissive.
+/// caller's choice of set lets through: nothing under the strictest set, not
+/// even the declared output's user address in place of its declaration, and
+/// both under the most permissive.
 #[test]
 fn an_app_above_the_pin_is_sent_the_extensions_the_chosen_set_allows() {
     let caps = DeviceCaps::from_version(ABOVE_PIN.0, ABOVE_PIN.1, ABOVE_PIN.2);
@@ -1003,4 +1021,39 @@ fn bounds_are_held_to_the_extensions_the_app_reads() {
             caps.user_address_extension()
         );
     }
+}
+
+/// A declaration the app is not sent gives its place to the output's checked
+/// user address when the app is sent that tag, and to nothing when it is not;
+/// the two tags are never sent together.
+#[test]
+fn a_removed_declaration_gives_its_place_to_the_user_address() {
+    let caps = DeviceCaps::from_version(FIRMWARE_PIN.0, FIRMWARE_PIN.1, FIRMWARE_PIN.2);
+    let declaring_none = DeviceBounds {
+        declared_accounts: 0,
+        ..DeviceBounds::V3_11_1
+    };
+    let mut plan = plan_with_both_extensions();
+    fit_extensions_to_device(&mut plan, &caps, &declaring_none);
+    assert_eq!(
+        plan.orchard_actions[0].extension(),
+        Some(&OutputExtension::UserAddress(declared_user_address()))
+    );
+    validate_against_caps(&plan, &caps).expect("a fitted plan is accepted");
+
+    let sending_none = DeviceBounds {
+        user_address_extension: false,
+        ..declaring_none
+    };
+    let mut plan = plan_with_both_extensions();
+    fit_extensions_to_device(&mut plan, &caps, &sending_none);
+    assert_eq!(extension_tags(&plan), (None, false));
+
+    // Kept, the declaration is sent alone.
+    let mut plan = plan_with_both_extensions();
+    fit_extensions_to_device(&mut plan, &caps, &DeviceBounds::V3_11_1);
+    assert_eq!(
+        plan.orchard_actions[0].extension(),
+        Some(&OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT))
+    );
 }
