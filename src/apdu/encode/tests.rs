@@ -361,6 +361,56 @@ fn ironwood_note_plaintext_version_makes_metadata_116_bytes() {
     assert_eq!(*groups[6].last().unwrap(), 0x03);
 }
 
+/// The account an Ironwood action is declared to in the golden tail below.
+const GOLDEN_DECLARED_ACCOUNT: u32 = 3;
+/// Filler for the Sapling receiver in the golden user address tail below.
+const GOLDEN_SAPLING_FILL: u8 = 0x33;
+
+/// On an Ironwood action the extension block follows the
+/// `notePlaintextVersion` byte: `parse_ironwood_output_metadata` reads the
+/// version byte from a packet longer than 115 bytes, then hands the rest to
+/// `parse_output_extensions` as `tag u8 · len u8 · value[len]`.
+#[test]
+fn an_ironwood_extension_follows_the_note_plaintext_version_byte() {
+    let plain = {
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+        shielded_action_groups(&[action], Some(&orchard_trailer_vector())).unwrap()[6].clone()
+    };
+    let metadata = |extension: OutputExtension| {
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+        action.extension = Some(extension);
+        shielded_action_groups(&[action], Some(&orchard_trailer_vector())).unwrap()[6].clone()
+    };
+    // The version byte is the 116th; the tail starts with it.
+    let tail_at = plain.len() - 1;
+
+    // Tag 0x01: version 0x03, tag 0x01, length 4, the account index LE.
+    let declared = metadata(OutputExtension::DestinationAccount(GOLDEN_DECLARED_ACCOUNT));
+    assert_eq!(declared[..tail_at], plain[..tail_at]);
+    assert_eq!(
+        declared[tail_at..],
+        [0x03, 0x01, 0x04, 0x03, 0x00, 0x00, 0x00]
+    );
+
+    // Tag 0x02: version 0x03, tag 0x02, length 44, then the Sapling receiver
+    // as typecode 0x02 and its 43 bytes.
+    let receivers = UserAddressReceivers::new(
+        PaidOutputKind::Shielded,
+        vec![UserAddressReceiver::Sapling(
+            [GOLDEN_SAPLING_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed");
+    let user_address = metadata(OutputExtension::UserAddress(receivers));
+    assert_eq!(user_address[..tail_at], plain[..tail_at]);
+    assert_eq!(
+        user_address[tail_at..],
+        [&[0x03, 0x02, 0x2C, 0x02][..], &[0x33; 43][..]].concat()
+    );
+}
+
 /// The action record's `Debug` form publishes what the chain publishes and
 /// nothing that opens or links it: `alpha`, `rcv`, both `rseed`s, both
 /// addresses and the ciphertexts are redacted.
