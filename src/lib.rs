@@ -11,24 +11,28 @@
 //!
 //! # Normative sources
 //!
-//! **All protocol knowledge here is pinned to `LedgerHQ/app-zcash` commit
-//! `1a0f649`** (v3.9.4, `main`). Anything that moves the firmware moves this
-//! pin, deliberately. v3.9.4 differs from v3.9.3 (`22dc385`) at runtime only
-//! in `memo_display` (`src/parser/pczt.rs`), which now initializes the context
-//! it hashes an undisplayable memo with; every other file this crate cites is
-//! the same at both commits, which is why most citations below still name
-//! `22dc385`. The Known discrepancies below were re-checked at `1a0f649`.
+//! **All protocol knowledge here is pinned to `LedgerHQ/app-zcash` v3.11.2,
+//! commit `c2d4ac3`** ([`limits::FIRMWARE_PIN`]). Anything that moves the
+//! firmware moves this pin, deliberately. A citation names the firmware item
+//! it means and, where it names a commit, the commit its claim was read at;
+//! most name v3.9.3 (`22dc385`). The Known discrepancies below were re-checked
+//! at `c2d4ac3`.
 //!
-//! **v3.9.3 (`22dc385`) and v3.9.2 (`0e048bb`) remain supported**, except
-//! that a plan whose review would hash a memo is refused on them when the
-//! host can see the memos ([`limits::DeviceBounds::hashed_memo_review`]).
+//! **v3.11.1 (`631cbec`), v3.11.0 (`e2f212f`), v3.10.0 (`2db9d5a`), v3.9.4
+//! (`1a0f649`), v3.9.3 (`22dc385`) and v3.9.2 (`0e048bb`) remain supported**,
+//! and v3.6.0 through v3.9.2 are held to v3.9.2's bounds; an app older than
+//! v3.6.0 has no PCZT instructions and is refused before a transaction byte
+//! is sent. Before v3.9.4 a plan whose review would hash a memo is refused
+//! when the host can see the memos
+//! ([`limits::DeviceBounds::hashed_memo_review`]).
 //! v3.9.3 is a security release and
 //! it moved the device contract: three of the four record bounds rose, a
 //! shielded displayed-output budget and a memo retention budget appeared,
 //! transparent input scripts were narrowed to P2PKH, change gained an account
-//! binding, and the SDK's `0x6901` became something a host has to tolerate. Where the two versions disagree
+//! binding, and the SDK's `0x6901` became something a host has to tolerate. Where versions disagree
 //! about what a device will *accept*, the difference is gated on the version
-//! `GET_FIRMWARE_VERSION` reports — see [`limits::DeviceBounds`] — rather than
+//! `GET_FIRMWARE_VERSION` reports — see [`limits::DeviceBounds`], and
+//! [`limits::DeviceCaps`] for the output extensions — rather than
 //! compiled in; a version this crate has not been checked against gets no set
 //! at all ([`limits::DeviceBounds::for_caps`] answers `None`), and the caller
 //! says which bounds such a device is held to, the strictest combination of
@@ -146,10 +150,13 @@
 //!    imposes one — enforced by
 //!    [`plan::PlanError::TransparentLockTimeRequired`].
 //! 4. **Transparent DER quirks.** The `0x31` header byte (`sig[0] |= 0x01` on
-//!    an odd `y`) and the trailing sighash byte (`comm.append(&[sighash_type])`)
-//!    that [`apply::normalize_ledger_der`] undoes are in `handler_hash_sign`
-//!    (`src/handlers/sign_tx.rs`) and in neither APDU document. A reply with
-//!    the canonical header is accepted too, and one without the trailing byte
+//!    an odd `y`) that [`apply::normalize_ledger_der`] undoes is written by
+//!    `append_signature` (`src/handlers/sign_tx.rs`), which
+//!    `handler_pczt_sign_transparent` calls, and is in neither APDU document;
+//!    `docs/APDU.md` documents only the trailing sighash byte
+//!    (`INS_PCZT_SIGN_TRANSPARENT`), which `normalize_ledger_der` strips. A
+//!    reply with the canonical header is accepted too, and one without the
+//!    trailing byte
 //!    is refused, so a firmware that dropped either quirk would fail closed at
 //!    the first signature. The same holds for the mode byte a `GET_VK`
 //!    continuation repeats in P2 (see [`pairing::VkExchange`]): in the

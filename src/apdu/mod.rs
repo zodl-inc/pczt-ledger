@@ -1,11 +1,11 @@
 //! APDU layer: constants, command framing and the ≤255-byte chunker.
 //!
 //! Every constant and rule in this module is pinned to `LedgerHQ/app-zcash`
-//! commit `1a0f649` (v3.9.4, `main`); nothing it covers differs from
-//! `22dc385` (v3.9.3), which the citations below name. v3.9.3 and v3.9.2
-//! (`0e048bb`) are still supported; where they differ, the difference is
-//! version-gated through [`crate::limits::DeviceBounds`] rather than
-//! recompiled.
+//! v3.11.2, commit `c2d4ac3` ([`crate::limits::FIRMWARE_PIN`]); a citation
+//! that names an older commit gives the one its claim was read at. Where a
+//! supported version differs, the difference is version-gated through
+//! [`crate::limits::DeviceBounds`] and [`crate::limits::DeviceCaps`] rather
+//! than recompiled.
 //!
 //! - `docs/APDU.md` — instruction table, P1/P2 semantics, response shapes.
 //! - `docs/PCZT_APDU.md` — PCZT payload framing and the packet-sequence rules.
