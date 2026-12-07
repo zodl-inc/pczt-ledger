@@ -1893,7 +1893,7 @@ pub fn validate_records(
         }
     }
 
-    if h.coin_type != COIN_TYPE_MAINNET && h.coin_type != COIN_TYPE_TESTNET {
+    if Network::from_coin_type(h.coin_type).is_none() {
         out.push(LimitViolation::UnknownCoinType { got: h.coin_type });
     }
 
