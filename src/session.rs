@@ -77,7 +77,7 @@ use crate::apdu::{Apdu, StatusClass, StatusWord};
 use crate::apply::{apply_device_signatures_to_bytes, ApplyError, DeviceSignatures};
 use crate::limits::{
     fit_extensions_to_device, validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation,
-    Section,
+    Section, FIRMWARE_PIN,
 };
 use crate::pairing::{device_identity_path, DeviceIdentity};
 use crate::plan::{build_plan_with_keys, validate_plan, Plan, PlanError};
@@ -597,7 +597,7 @@ pub enum SessionError {
     ///
     /// [`DeviceCaps::bounds`] answers `None` for such a version — one from
     /// v3.9.3 up that is unreleased or above
-    /// [`FIRMWARE_PIN`](crate::limits::FIRMWARE_PIN) — rather than assuming
+    /// [`FIRMWARE_PIN`] — rather than assuming
     /// it is at least as permissive as a known one. Set
     /// [`SessionParams::unknown_version_bounds`] — to
     /// [`DeviceBounds::MOST_RESTRICTIVE`], the strictest combination of every
@@ -781,14 +781,29 @@ impl core::fmt::Display for SessionError {
                 "internal error: an output declares account {account}, which is not a ZIP 32 \
                  account index, so the device's confirmation for it could not be announced"
             ),
-            SessionError::UnknownDeviceVersion { version } => write!(
-                f,
-                "app v{}.{}.{} is newer than any version this crate has been checked against, \
-                 and no bounds were chosen for such a version; pass \
-                 SessionParams::with_unknown_version_bounds to hold it to the most restrictive \
-                 or the most permissive known set",
-                version.0, version.1, version.2
-            ),
+            SessionError::UnknownDeviceVersion { version } => {
+                let (major, minor, patch) = *version;
+                let (pin_major, pin_minor, pin_patch) = FIRMWARE_PIN;
+                if *version > FIRMWARE_PIN {
+                    write!(
+                        f,
+                        "app v{major}.{minor}.{patch} is newer than v{pin_major}.{pin_minor}.\
+                         {pin_patch}, the latest version this crate has been checked against"
+                    )?;
+                } else {
+                    write!(
+                        f,
+                        "app v{major}.{minor}.{patch} is not a released version this crate has \
+                         been checked against"
+                    )?;
+                }
+                write!(
+                    f,
+                    ", and no bounds were chosen for such a version; pass \
+                     SessionParams::with_unknown_version_bounds to hold it to the most \
+                     restrictive or the most permissive known set"
+                )
+            }
             SessionError::UserRejected { stage } => {
                 write!(f, "the user declined on the device during {stage}")
             }

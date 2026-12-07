@@ -85,6 +85,10 @@ and this library adheres to Rust's notion of
 - `viewing::AccountViewingKeys` equality now compares the full viewing key and the ordered list of
   other accounts (`AccountViewingKeys::other_accounts`), where it compared the full viewing key
   only: two keys over the same full viewing key with different other accounts are now unequal.
+- The `Display` of `session::SessionError::UnknownDeviceVersion` now says a version above the pin
+  is newer than the pin, naming it, and an unreleased version below the pin is not a released
+  version the crate has been checked against, where it called every such version newer than any
+  version checked.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

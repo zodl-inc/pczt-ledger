@@ -1,6 +1,8 @@
 use proptest::prelude::*;
 
-use crate::limits::{DeviceBounds, Section, MAX_BIP44_ACCOUNT, MAX_BIP44_ADDRESS_INDEX};
+use crate::limits::{
+    DeviceBounds, DeviceCaps, Section, FIRMWARE_PIN, MAX_BIP44_ACCOUNT, MAX_BIP44_ADDRESS_INDEX,
+};
 use crate::pairing::DeviceIdentity;
 use crate::session::{
     path_compliance_error, signing_index, Network, PathRule, SessionError, SessionParams,
@@ -51,6 +53,50 @@ fn every_stage_has_a_display_name() {
         (Stage::Failed, "failure"),
     ] {
         assert_eq!(stage.to_string(), name);
+    }
+}
+
+/// An app version between two released ones that was never released itself,
+/// so no bounds set is known for it.
+const UNRELEASED_VERSION_BETWEEN_KNOWN: (u8, u8, u8) = (3, 9, 5);
+
+/// The unknown-version refusal says why the version is unknown: newer than
+/// the pin, naming the pin, or an unreleased version below it, which is not
+/// "newer than any version" checked.
+#[test]
+fn an_unknown_version_refusal_says_why_the_version_is_unknown() {
+    let (pin_major, pin_minor, pin_patch) = FIRMWARE_PIN;
+    let above_pin = (pin_major, pin_minor, pin_patch + 1);
+    let between = UNRELEASED_VERSION_BETWEEN_KNOWN;
+    for (major, minor, patch) in [above_pin, between] {
+        assert!(
+            DeviceCaps::from_version(major, minor, patch)
+                .bounds()
+                .is_none(),
+            "v{major}.{minor}.{patch} must have no known bounds set"
+        );
+    }
+
+    let newer = SessionError::UnknownDeviceVersion { version: above_pin }.to_string();
+    assert!(
+        newer.contains(&format!(
+            "is newer than v{pin_major}.{pin_minor}.{pin_patch}, the latest version"
+        )),
+        "{newer}"
+    );
+
+    let unreleased = SessionError::UnknownDeviceVersion { version: between }.to_string();
+    assert!(
+        unreleased.contains("is not a released version this crate has been checked against"),
+        "{unreleased}"
+    );
+    assert!(!unreleased.contains("newer"), "{unreleased}");
+
+    for shown in [&newer, &unreleased] {
+        assert!(
+            shown.contains("SessionParams::with_unknown_version_bounds"),
+            "{shown}"
+        );
     }
 }
 
