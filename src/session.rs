@@ -388,6 +388,14 @@ impl core::error::Error for LedgerViolation {
 /// reads a version above the newer firmware pin, for which
 /// [`DeviceCaps::bounds`] returns `None` rather than choosing.
 ///
+/// Whether a destination-account declaration reaches the app is read off
+/// `bounds` alone ([`DeviceBounds::declared_accounts`]). A session holds the
+/// bounds to the connected app's [`DeviceCaps`] first, so for an app that
+/// does not read the declaration but is held to a set that declares accounts
+/// — an unreleased version before v3.10.0 under
+/// [`DeviceBounds::MOST_PERMISSIVE`] — the session refuses what this passes,
+/// or the reverse; [`crate::session::preflight`] runs the session's checks.
+///
 /// # Errors
 ///
 /// As [`validate_for_ledger_with_keys`].
@@ -1106,6 +1114,9 @@ fn prepare(
                 version: caps.version(),
             })?,
     };
+    // As this app is held to them: both validation passes then read whether
+    // a declaration reaches it exactly as `fit_extensions_to_device` does.
+    let bounds = bounds.for_app(caps);
     validate_for_ledger_with_keys(&pczt, &bounds, params.viewing_keys.as_ref())
         .map_err(SessionError::Validation)?;
 

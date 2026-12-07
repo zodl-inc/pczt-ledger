@@ -68,7 +68,8 @@ and this library adheres to Rust's notion of
   opens under one of the listed accounts is sent with the destination-account output extension to
   an app from v3.10.0, which shows it as that account; `validate_plan` refuses more distinct
   accounts than `DeviceBounds::declared_accounts`, and a declared output the external OVK does not
-  open when the app would not receive its declaration.
+  open when the app would not receive its declaration. Whether it receives one is read off the
+  bounds alone by `validate_for_ledger`, and by a session off the bounds held to the app's caps.
 - The stream packet carrying the first declaration of each destination account now waits on the
   user: for it, `LedgerSignSession::pending_user_action` returns
   `Some(UserAction::CheckAccount { account })` where it returned `None`,

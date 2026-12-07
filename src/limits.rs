@@ -623,6 +623,37 @@ impl DeviceBounds {
             Some(DeviceBounds::V3_9_2)
         }
     }
+
+    /// These bounds as an app with `caps` is held to them: an app that does
+    /// not read an output extension is declared no account
+    /// ([`DeviceBounds::declared_accounts`] zero) or sent no user address
+    /// ([`DeviceBounds::user_address_extension`] `false`). Every other bound
+    /// is unchanged, and a released version's own set declares the same
+    /// accounts to it narrowed as not.
+    #[must_use]
+    pub(crate) const fn for_app(self, caps: &DeviceCaps) -> DeviceBounds {
+        DeviceBounds {
+            declared_accounts: if caps.account_extension {
+                self.declared_accounts
+            } else {
+                0
+            },
+            user_address_extension: self.user_address_extension && caps.user_address_extension,
+            ..self
+        }
+    }
+
+    /// Whether an output extension with this tag reaches an app held to these
+    /// bounds: the one answer [`fit_extensions_to_device`], which removes the
+    /// extensions that do not, and [`crate::plan::validate_plan`], which
+    /// refuses what their removal leaves unreviewable, both read.
+    pub(crate) const fn delivers_extension(&self, tag: u8) -> bool {
+        match tag {
+            OUTPUT_EXTENSION_ACCOUNT => self.declared_accounts > 0,
+            OUTPUT_EXTENSION_USER_ADDRESS => self.user_address_extension,
+            _ => false,
+        }
+    }
 }
 
 /// `(major, minor, patch)` equality, in a `const fn` because tuple
@@ -2036,18 +2067,6 @@ fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize,
         ))
 }
 
-/// Whether an output extension with this tag is sent to an app with these
-/// caps held to these bounds: the app must read it, and the bounds must let it
-/// be sent.
-fn extension_delivered(tag: u8, caps: &DeviceCaps, bounds: &DeviceBounds) -> bool {
-    extension_supported(tag, caps)
-        && match tag {
-            OUTPUT_EXTENSION_ACCOUNT => bounds.declared_accounts > 0,
-            OUTPUT_EXTENSION_USER_ADDRESS => bounds.user_address_extension,
-            _ => false,
-        }
-}
-
 /// Removes every output extension the connected app does not read, the
 /// destination-account extension under bounds that declare no account, and
 /// the user address extension under bounds that send none
@@ -2060,7 +2079,8 @@ fn extension_delivered(tag: u8, caps: &DeviceCaps, bounds: &DeviceBounds) -> boo
 /// such an app cannot review; [`crate::plan::validate_plan`] refuses it
 /// ([`LimitViolation::DeclaredOutputUnreadable`]).
 pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds: &DeviceBounds) {
-    if !extension_delivered(OUTPUT_EXTENSION_USER_ADDRESS, caps, bounds) {
+    let bounds = bounds.for_app(caps);
+    if !bounds.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS) {
         for output in &mut plan.transparent_outputs {
             output.user_address = None;
         }
@@ -2068,7 +2088,7 @@ pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds
     let fit = |actions: &mut [ShieldedActionRecord]| {
         for action in actions {
             if let Some(extension) = &action.extension {
-                if !extension_delivered(extension.tag(), caps, bounds) {
+                if !bounds.delivers_extension(extension.tag()) {
                     action.extension = None;
                 }
             }

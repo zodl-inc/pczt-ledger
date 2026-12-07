@@ -50,7 +50,8 @@ use zcash_transparent::address::TransparentAddress;
 use crate::apdu::encode::{
     BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord, StreamPlan,
     TransparentDerivation, TransparentInputRecord, TransparentOutputRecord, TxFormat,
-    Zip32Derivation, NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
+    Zip32Derivation, NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, OUTPUT_EXTENSION_ACCOUNT,
+    SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
     hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Network, Section,
@@ -1122,7 +1123,9 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     // number of other accounts, and a declared output only those keys open
     // cannot be reviewed by an app that is not sent the declaration.
     let declared_account = |action: &ShieldedActionRecord| match action.extension {
-        Some(OutputExtension::DestinationAccount(account)) if bounds.declared_accounts > 0 => {
+        Some(OutputExtension::DestinationAccount(account))
+            if bounds.delivers_extension(OUTPUT_EXTENSION_ACCOUNT) =>
+        {
             Some(account)
         }
         _ => None,

@@ -951,3 +951,56 @@ fn an_app_above_the_pin_is_sent_the_extensions_the_chosen_set_allows() {
         (Some(OUTPUT_EXTENSION_ACCOUNT), true)
     );
 }
+
+/// An unreleased version before the destination-account extension, for which
+/// no bounds set is chosen.
+const UNRELEASED_BEFORE_DECLARATIONS: (u8, u8, u8) = (3, 9, 5);
+
+/// Every released version, by the version it reports.
+const RELEASED: [(u8, u8, u8); 8] = [
+    MIN_VERSION_PCZT,
+    (3, 9, 2),
+    MIN_VERSION_RAISED_BOUNDS,
+    MIN_VERSION_MEMO_HASH_FIX,
+    MIN_VERSION_SPLIT_CHANGE,
+    MIN_VERSION_USER_ADDRESS,
+    MIN_VERSION_ZERO_VALUE_DUMMIES,
+    FIRMWARE_PIN,
+];
+
+/// A set held to what an app reads delivers no extension the app does not
+/// read and changes nothing else; held to a released version's own caps, its
+/// own set delivers exactly what the caps read.
+#[test]
+fn bounds_are_held_to_the_extensions_the_app_reads() {
+    let (major, minor, patch) = UNRELEASED_BEFORE_DECLARATIONS;
+    let caps = DeviceCaps::from_version(major, minor, patch);
+    assert_eq!(caps.bounds(), None);
+    let permissive = DeviceBounds::MOST_PERMISSIVE;
+    let held = permissive.for_app(&caps);
+    assert!(!held.delivers_extension(OUTPUT_EXTENSION_ACCOUNT));
+    assert!(!held.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS));
+    assert_eq!(
+        DeviceBounds {
+            declared_accounts: permissive.declared_accounts(),
+            user_address_extension: permissive.user_address_extension(),
+            ..held
+        },
+        permissive
+    );
+
+    for (major, minor, patch) in RELEASED {
+        let caps = DeviceCaps::from_version(major, minor, patch);
+        let own = caps.bounds().expect("a released version");
+        let held = own.for_app(&caps);
+        assert_eq!(held.declared_accounts(), own.declared_accounts());
+        assert_eq!(
+            held.delivers_extension(OUTPUT_EXTENSION_ACCOUNT),
+            caps.account_extension()
+        );
+        assert_eq!(
+            held.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS),
+            caps.user_address_extension()
+        );
+    }
+}

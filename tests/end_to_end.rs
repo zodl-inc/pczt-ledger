@@ -9132,6 +9132,9 @@ mod destination_account_extension {
     const NO_EXTENSION_APP: (u8, u8, u8) = (3, 9, 4);
     /// A version above the pin, which no bounds set is chosen for.
     const UNKNOWN_APP: (u8, u8, u8) = (3, 12, 0);
+    /// An unreleased version before the destination-account extension, which
+    /// no bounds set is chosen for either.
+    const UNRELEASED_BEFORE_DECLARATIONS_APP: (u8, u8, u8) = (3, 9, 5);
     /// The value of the transparent coin the fixtures spend.
     const INPUT_VALUE: u64 = 1_160_000;
 
@@ -9412,6 +9415,43 @@ mod destination_account_extension {
                     got: accounts.len(),
                     max,
                 }
+            )),
+            "{err}"
+        );
+    }
+
+    /// An unreleased app before the extension, held to the permissive set,
+    /// is sent no declaration, so it is not refused for declaring more
+    /// accounts than a set that declares them derives: the checks before and
+    /// after fitting the stream read the same answer.
+    #[test]
+    fn declarations_an_app_is_not_sent_are_not_counted() {
+        let max = DeviceBounds::MOST_PERMISSIVE.declared_accounts();
+        let accounts: Vec<u32> = (1..=u32::try_from(max + 1).expect("small")).collect();
+        let fvks: Vec<FullViewingKey> = accounts.iter().map(|&n| other_fvk(n)).collect();
+        let fixture = fixture_paying(&fvks, source_ovk(), FIVE_RECIPIENTS_VALUE);
+        let others = accounts.iter().map(|&n| other_account(n)).collect();
+        let (major, minor, patch) = UNRELEASED_BEFORE_DECLARATIONS_APP;
+        let err = LedgerSignSession::new(
+            &fixture.bytes,
+            DeviceCaps::from_version(major, minor, patch),
+            fixture
+                .params_with_keys(None, keys_with(others))
+                .with_unknown_version_bounds(Some(DeviceBounds::MOST_PERMISSIVE)),
+        )
+        .expect_err("five recipients are over the displayed budget");
+        let violations = violations(&err);
+        assert!(
+            violations.iter().any(|v| matches!(
+                v,
+                LedgerViolation::Limit(LimitViolation::TooManyDisplayedShieldedOutputs { .. })
+            )),
+            "{err}"
+        );
+        assert!(
+            !violations.iter().any(|v| matches!(
+                v,
+                LedgerViolation::Limit(LimitViolation::TooManyDeclaredAccounts { .. })
             )),
             "{err}"
         );
