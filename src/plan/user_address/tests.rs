@@ -1,4 +1,8 @@
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use zcash_address::{
     unified::{self, Encoding, MetadataItem, Receiver, Revision, Uitem},
@@ -141,6 +145,24 @@ fn an_address_on_another_network_is_refused() {
             expected: NET,
             actual: NetworkType::Main
         })
+    );
+}
+
+/// The refusal names each network in words, whichever side it is on.
+#[test]
+fn a_wrong_network_refusal_names_both_networks() {
+    let refusal = |expected, actual| UserAddressRefusal::WrongNetwork { expected, actual };
+    assert_eq!(
+        refusal(NetworkType::Test, NetworkType::Main).to_string(),
+        "it is a mainnet address on a testnet transaction"
+    );
+    assert_eq!(
+        refusal(NetworkType::Main, NetworkType::Test).to_string(),
+        "it is a testnet address on a mainnet transaction"
+    );
+    assert_eq!(
+        refusal(NetworkType::Main, NetworkType::Regtest).to_string(),
+        "it is a regtest address on a mainnet transaction"
     );
 }
 

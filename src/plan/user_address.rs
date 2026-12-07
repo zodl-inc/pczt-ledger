@@ -78,7 +78,9 @@ impl core::fmt::Display for UserAddressRefusal {
             UserAddressRefusal::NotAnAddress => write!(f, "it is not a Zcash address"),
             UserAddressRefusal::WrongNetwork { expected, actual } => write!(
                 f,
-                "it is a {actual:?} address on a {expected:?} transaction"
+                "it is a {} address on a {} transaction",
+                network_name(*actual),
+                network_name(*expected)
             ),
             UserAddressRefusal::MissingPaidReceiver => {
                 write!(f, "it does not contain the receiver the output pays")
@@ -88,6 +90,15 @@ impl core::fmt::Display for UserAddressRefusal {
                 "the transaction's coin type names no network to check it against"
             ),
         }
+    }
+}
+
+/// The network's name, as a refusal shows it to the user.
+fn network_name(network: NetworkType) -> &'static str {
+    match network {
+        NetworkType::Main => "mainnet",
+        NetworkType::Test => "testnet",
+        NetworkType::Regtest => "regtest",
     }
 }
 
