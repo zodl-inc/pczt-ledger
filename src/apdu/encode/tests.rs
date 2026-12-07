@@ -652,6 +652,62 @@ fn transparent_records_redact_keys_and_scripts_in_debug() {
     assert!(shown.contains("prevout_index: 1"), "{shown}");
 }
 
+/// The value of the transparent output a user address is attached to.
+const USER_ADDRESS_OUTPUT_VALUE: u64 = 1;
+/// Filler for a receiver of the address the user entered.
+const USER_ADDRESS_RECEIVER_FILL: u8 = 0x55;
+
+/// The receivers of a unified address beside a paid transparent receiver.
+fn transparent_user_address() -> UserAddressReceivers {
+    UserAddressReceivers::new(
+        PaidOutputKind::Transparent,
+        vec![UserAddressReceiver::Orchard(
+            [USER_ADDRESS_RECEIVER_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed")
+}
+
+#[test]
+fn a_user_address_attaches_to_an_external_transparent_output() {
+    let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None)
+        .with_user_address(transparent_user_address())
+        .expect("an external output");
+    assert_eq!(output.user_address(), Some(&transparent_user_address()));
+}
+
+/// The app reads no extension after a derivation, which marks change.
+#[test]
+fn a_change_output_takes_no_user_address() {
+    let change = TransparentOutputRecord::new(
+        USER_ADDRESS_OUTPUT_VALUE,
+        p2pkh_script(),
+        Some(transparent_derivation()),
+    );
+    assert_eq!(
+        change.with_user_address(transparent_user_address()),
+        Err(TransparentUserAddressError::ChangeOutput)
+    );
+}
+
+/// Receivers checked for a shielded output may hold a transparent receiver,
+/// which the app refuses beside a transparent output.
+#[test]
+fn receivers_checked_for_a_shielded_output_do_not_attach_to_a_transparent_one() {
+    let shielded = UserAddressReceivers::new(
+        PaidOutputKind::Shielded,
+        vec![UserAddressReceiver::Sapling(
+            [USER_ADDRESS_RECEIVER_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed beside a shielded output");
+    let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None);
+    assert_eq!(
+        output.with_user_address(shielded),
+        Err(TransparentUserAddressError::NotForTransparentOutput)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Sign / key / version commands
 // ---------------------------------------------------------------------------

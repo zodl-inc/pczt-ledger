@@ -9158,8 +9158,11 @@ mod user_address_extension {
 mod transparent_user_address_extension {
     use super::*;
 
-    use pczt_ledger::apdu::encode::{
-        UA_SHIELDED_RECEIVER_LEN, UA_TRANSPARENT_RECEIVER_LEN, UA_TYPECODE_ORCHARD,
+    use pczt_ledger::{
+        apdu::encode::{
+            UA_SHIELDED_RECEIVER_LEN, UA_TRANSPARENT_RECEIVER_LEN, UA_TYPECODE_ORCHARD,
+        },
+        plan::UserAddressRefusal,
     };
     use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
 
@@ -9169,6 +9172,58 @@ mod transparent_user_address_extension {
     const USER_ADDRESS_APP: (u8, u8, u8) = (3, 11, 2);
     /// The transparent output the fixture pays.
     const PAID_OUTPUT: usize = 0;
+    /// `OP_TRUE`: a script that pays no address.
+    const NON_STANDARD_SCRIPT: [u8; 1] = [0x51];
+
+    /// A script that pays no address has no receiver for an address to
+    /// contain, so a `user_address` on it is refused before the first APDU,
+    /// ahead of the script refusal the records check makes.
+    #[test]
+    fn a_user_address_on_a_non_standard_script_is_refused() {
+        let fixture = fixture_v5_transparent_only_with(None);
+        let hash: [u8; UA_TRANSPARENT_RECEIVER_LEN] =
+            match transparent_keys(&v5_network()).change_address {
+                TransparentAddress::PublicKeyHash(hash) => hash,
+                TransparentAddress::ScriptHash(_) => panic!("the fixture pays a P2PKH address"),
+            };
+        let address = UnifiedAddress::try_from_items(
+            Revision::R0,
+            vec![
+                Uitem::Data(Receiver::P2pkh(hash)),
+                Uitem::Data(Receiver::Orchard(ORCHARD)),
+            ],
+        )
+        .expect("a valid unified address")
+        .encode(&NetworkType::Test);
+        let non_standard = patch_json(fixture.pczt(), |v| {
+            v["transparent"]["outputs"][PAID_OUTPUT]["script_pubkey"] =
+                serde_json::json!(NON_STANDARD_SCRIPT);
+        });
+        // Built unstamped so that it is JSON, patched, then stamped the way a
+        // wallet stamps it.
+        let stamped = stamp_transparent_input_derivations(
+            non_standard,
+            transparent_keys(&v5_network()).pubkey.serialize(),
+        );
+        let pczt = Updater::new(stamped)
+            .update_transparent_with(|mut updater| {
+                updater.update_output_with(PAID_OUTPUT, |mut output| {
+                    output.set_user_address(address);
+                    Ok(())
+                })
+            })
+            .expect("transparent updater")
+            .finish();
+
+        assert_eq!(
+            build_plan(&pczt).expect_err("refused"),
+            PlanError::UserAddressRefused {
+                section: Section::TransparentOutput,
+                index: PAID_OUTPUT,
+                reason: UserAddressRefusal::MissingPaidReceiver,
+            }
+        );
+    }
 
     /// A transparent payment, paying the P2PKH receiver of a unified address
     /// whose other receiver is `ORCHARD`, reaches the app as that receiver,
