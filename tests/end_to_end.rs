@@ -1152,6 +1152,31 @@ fn fixture_v5_seed_orchard_and_transparent_change(transparent_change: u64) -> Fi
     seed_orchard_change_fixture(1, Some(transparent_change))
 }
 
+/// [`fixture_v5_seed_orchard_and_transparent_change`] with everything the
+/// recipient and the fee leave going to the transparent change output, so the
+/// Orchard change note carries no value.
+fn fixture_v5_seed_zero_valued_change_beside_transparent_change() -> Fixture {
+    let transparent_change =
+        SEED_CHANGE_FIXTURE_SPEND - SEED_CHANGE_FIXTURE_RECIPIENT - seed_change_fee(1, true);
+    seed_orchard_change_fixture(1, Some(transparent_change))
+}
+
+/// The value of the one note [`seed_orchard_change_fixture`] spends.
+const SEED_CHANGE_FIXTURE_SPEND: u64 = 1_000_000;
+
+/// What [`seed_orchard_change_fixture`] pays its external recipient.
+const SEED_CHANGE_FIXTURE_RECIPIENT: u64 = 100_000;
+
+/// The ZIP 317 fee of a [`seed_orchard_change_fixture`] with `change_notes`
+/// Orchard change notes, and a transparent output when `transparent` is set:
+/// one logical action for the recipient, one per change note and one for the
+/// transparent output, never fewer than the grace actions.
+fn seed_change_fee(change_notes: u32, transparent: bool) -> u64 {
+    let logical_actions = u64::from(1 + change_notes) + u64::from(transparent);
+    let grace_actions = u64::try_from(zip317::GRACE_ACTIONS).expect("a small count");
+    zip317::MARGINAL_FEE.into_u64() * logical_actions.max(grace_actions)
+}
+
 fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64>) -> Fixture {
     let params = v5_network();
     let t = transparent_keys(&params);
@@ -1159,7 +1184,8 @@ fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64
         .expect("the fixture seed derives an Orchard spending key");
     let fvk = FullViewingKey::from(&sk);
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) =
+        synthetic_note(&fvk, SEED_CHANGE_FIXTURE_SPEND, NoteVersion::V2);
 
     let mut builder = Builder::new(
         params,
@@ -1179,26 +1205,26 @@ fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64
         .add_orchard_output::<zip317::FeeRule>(
             Some(fvk.to_ovk(Scope::External)),
             fvk.address_at(0u32, Scope::External),
-            Zatoshis::const_from_u64(100_000),
+            Zatoshis::const_from_u64(SEED_CHANGE_FIXTURE_RECIPIENT),
             MemoBytes::empty(),
         )
         .expect("orchard output");
 
-    // 1_000_000 in, 100_000 to the recipient, less the ZIP 317 fee for a bundle
+    // The spend, less the recipient's share and the ZIP 317 fee for a bundle
     // of `1 + change_notes` logical actions (plus one for a transparent
     // output), split evenly across the change notes. Each change note goes to
     // a *different* internal diversifier index, which is what a wallet does
     // and what keeps the test from passing by accident on a single hard-coded
     // address.
-    let logical_actions = u64::from(1 + change_notes) + u64::from(transparent_change.is_some());
-    let fee = 5_000 * logical_actions.max(2);
+    let fee = seed_change_fee(change_notes, transparent_change.is_some());
     let transparent = transparent_change.unwrap_or(0);
     if let Some(amount) = transparent_change {
         builder
             .add_transparent_output(&t.change_address, Zatoshis::const_from_u64(amount))
             .expect("transparent change output");
     }
-    let change_total = 1_000_000 - 100_000 - transparent - fee;
+    let change_total =
+        SEED_CHANGE_FIXTURE_SPEND - SEED_CHANGE_FIXTURE_RECIPIENT - transparent - fee;
     for j in 0..change_notes {
         let mut amount = change_total / u64::from(change_notes);
         if j == 0 {
@@ -4131,6 +4157,41 @@ fn shielded_and_transparent_change_together_are_refused() {
         ),
         other => panic!("unexpected error: {other:?}"),
     }
+}
+
+/// A zero-valued note to the account's internal scope beside a transparent
+/// change output: change to an app up to v3.11.0, which refuses the pair, and
+/// a dummy to one from v3.11.1, which settles it by its note commitment before
+/// any decryption (`recognize_undeclared_orchard_output`) and signs.
+#[test]
+fn a_zero_valued_change_note_is_not_change_from_v3_11_1() {
+    let fixture = fixture_v5_seed_zero_valued_change_beside_transparent_change();
+    let keys = seed_viewing_keys();
+    let plan = build_plan_with_keys(&fixture.pczt(), Some(&keys)).expect("plans");
+    assert_eq!(plan.shielded_change_outputs(), Some(1));
+
+    let err = LedgerSignSession::new(
+        &fixture.bytes,
+        DeviceCaps::from_version(3, 11, 0),
+        fixture.params_with_keys(fixture.change_info(), keys.clone()),
+    )
+    .expect_err("an app that decrypts the note holds it as shielded change");
+    match err {
+        SessionError::Validation(violations) => assert_eq!(
+            violations,
+            vec![LedgerViolation::Limit(
+                LimitViolation::TransparentAndShieldedChange { shielded: 1 }
+            )]
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    LedgerSignSession::new(
+        &fixture.bytes,
+        DeviceCaps::from_version(3, 11, 1),
+        fixture.params_with_keys(fixture.change_info(), keys),
+    )
+    .expect("an app that takes the note for a dummy sees one change output");
 }
 
 /// Two *transparent* change outputs are refused with no viewing key at all.

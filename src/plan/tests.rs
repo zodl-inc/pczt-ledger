@@ -132,6 +132,7 @@ fn v5_plan_with_outputs(outputs: Vec<TransparentOutputRecord>) -> crate::plan::P
         shielded_change_outputs: None,
         displayed_memos: None,
         zero_valued_displayed: Vec::new(),
+        zero_valued_change: Vec::new(),
         declared_without_ovk: Vec::new(),
         missing_zip32: Vec::new(),
     }
@@ -384,5 +385,59 @@ fn zero_valued_outputs_leave_the_review_from_v3_11_1() {
             exact: true,
         }),
         "{errs:?}"
+    );
+}
+
+/// A zero-valued note the internal IVK opens is change up to v3.11.0 and a
+/// dummy from v3.11.1, which settles it before any decryption: beside a
+/// transparent change output it is refused only by the older app, and it
+/// takes a change slot and a retained slot only there.
+#[test]
+fn zero_valued_change_leaves_the_change_count_from_v3_11_1() {
+    let transparent_change = TransparentOutputRecord {
+        user_address: None,
+        value: 1,
+        script_pubkey: p2pkh_script(),
+        derivation: Some(transparent_derivation()),
+    };
+    let beside_transparent = crate::plan::Plan {
+        displayed_shielded_outputs: 1,
+        shielded_change_outputs: Some(1),
+        displayed_memos: Some(Vec::new()),
+        zero_valued_change: vec![(Section::Orchard, 1)],
+        ..v5_plan_with_outputs(vec![transparent_change])
+    };
+    assert_eq!(
+        validate_plan(&beside_transparent, &DeviceBounds::V3_10_0).unwrap_err(),
+        vec![LimitViolation::TransparentAndShieldedChange { shielded: 1 }]
+    );
+    assert_eq!(
+        validate_plan(&beside_transparent, &DeviceBounds::V3_11_1),
+        Ok(())
+    );
+
+    // One recipient and one change note past the split bound, the extra one
+    // zero-valued.
+    let past_the_split = crate::plan::Plan {
+        zero_valued_change: vec![(Section::Orchard, 1)],
+        ..plan_with_shielded_counts(1, MAX_SPLIT_CHANGE_OUTPUTS + 1)
+    };
+    assert_eq!(
+        validate_plan(&past_the_split, &DeviceBounds::V3_10_0).unwrap_err(),
+        vec![
+            LimitViolation::TooManyChangeOutputs {
+                got: MAX_SPLIT_CHANGE_OUTPUTS + 1,
+                max: MAX_SPLIT_CHANGE_OUTPUTS,
+                shielded: Some(MAX_SPLIT_CHANGE_OUTPUTS + 1),
+            },
+            LimitViolation::TooManyRetainedShieldedOutputs {
+                got: MAX_RETAINED_SHIELDED_OUTPUTS + 1,
+                max: MAX_RETAINED_SHIELDED_OUTPUTS,
+            },
+        ]
+    );
+    assert_eq!(
+        validate_plan(&past_the_split, &DeviceBounds::V3_11_1),
+        Ok(())
     );
 }

@@ -232,7 +232,9 @@ pub struct DeviceBounds {
     /// other and, when the OVK opens it, displayed with its memo. From v3.11.1
     /// "zero-valued shielded outputs are accepted only as dummy outputs and are
     /// never shown": the output is settled by its note commitment and never
-    /// decrypted, so it takes neither a displayed slot nor any memo budget.
+    /// decrypted, so it takes neither a displayed slot nor any memo budget,
+    /// and a zero-valued note to the account's internal scope is not change
+    /// (`recognize_undeclared_orchard_output`).
     pub(crate) zero_valued_outputs_reviewed: bool,
     /// Whether the app lets shielded change be split across several notes.
     ///

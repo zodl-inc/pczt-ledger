@@ -904,7 +904,9 @@ pub struct Plan {
     /// signed either way.
     pub(crate) displayed_shielded_outputs: usize,
     /// How many shielded outputs, across both pools, open under the account's
-    /// **internal** scope — the device's `is_change` outputs.
+    /// **internal** scope — the device's `is_change` outputs up to v3.11.0.
+    /// Zero-valued ones are counted, and listed in
+    /// [`Self::zero_valued_change`] as well.
     ///
     /// `None` when [`build_plan`] was given no viewing keys, which is also what
     /// leaves [`Self::displayed_shielded_outputs`] a count over the nonzero
@@ -935,6 +937,16 @@ pub struct Plan {
     /// budget for such an app. Empty for a plan built without viewing keys,
     /// which cannot open them.
     pub(crate) zero_valued_displayed: Vec<(Section, usize)>,
+    /// The zero-valued outputs among [`Self::shielded_change_outputs`]: those
+    /// the account's internal IVK opens, as `(section, index)`.
+    ///
+    /// An app up to v3.11.0 decrypts them and holds them as change; from
+    /// v3.11.1 a zero-valued output is settled as a dummy before any
+    /// decryption (`recognize_undeclared_orchard_output`,
+    /// `recognize_undeclared_ironwood_output`), so [`validate_plan`] takes
+    /// them out of the change count for such an app. Empty for a plan built
+    /// without viewing keys.
+    pub(crate) zero_valued_change: Vec<(Section, usize)>,
     /// Shielded outputs declared as paying another account of the seed that
     /// the account's external OVK does not open, as `(section, index)`.
     ///
@@ -1077,13 +1089,19 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     };
 
     // An app from v3.11.1 never decrypts a zero-valued output, so the ones the
-    // OVK opens are not on its review; see `Plan::zero_valued_displayed`.
-    let unreviewed: &[(Section, usize)] = if bounds.zero_valued_outputs_reviewed {
-        &[]
-    } else {
-        &plan.zero_valued_displayed
-    };
+    // OVK opens are not on its review and the ones the internal IVK opens are
+    // not its change; see `Plan::zero_valued_displayed` and
+    // `Plan::zero_valued_change`.
+    let (unreviewed, unreviewed_change): (&[(Section, usize)], usize) =
+        if bounds.zero_valued_outputs_reviewed {
+            (&[], 0)
+        } else {
+            (&plan.zero_valued_displayed, plan.zero_valued_change.len())
+        };
     let displayed = plan.displayed_shielded_outputs - unreviewed.len();
+    let shielded = plan
+        .shielded_change_outputs
+        .map(|change| change - unreviewed_change);
 
     // Destination-account declarations: the app derives keys for a bounded
     // number of other accounts, and a declared output only those keys open
@@ -1167,10 +1185,7 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     // included; with the keys the plan's counts are the device's own, and
     // without them a zero-valued output the OVK opens is invisible, so the
     // check runs only with them. See `LimitViolation::NoReviewableOutputs`.
-    if plan.stream.transparent_outputs.is_empty()
-        && plan.shielded_change_outputs == Some(0)
-        && displayed == 0
-    {
+    if plan.stream.transparent_outputs.is_empty() && shielded == Some(0) && displayed == 0 {
         out.push(LimitViolation::NoReviewableOutputs);
     }
 
@@ -1192,7 +1207,6 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         .iter()
         .filter(|o| o.derivation.is_some())
         .count();
-    let shielded = plan.shielded_change_outputs;
     let max = bounds.change_outputs;
     if bounds.split_change {
         // From v3.10.0 the shielded parsers no longer share the change flag
@@ -1696,6 +1710,11 @@ pub fn build_plan_with_keys(
             outputs.extend(ironwood.zero_valued_displayed);
             outputs
         },
+        zero_valued_change: {
+            let mut outputs = orchard.zero_valued_change;
+            outputs.extend(ironwood.zero_valued_change);
+            outputs
+        },
         missing_zip32,
     })
 }
@@ -1719,6 +1738,9 @@ struct BundleRecords {
     /// The displayed outputs of this bundle that carry no value. Empty when no
     /// viewing keys were supplied.
     zero_valued_displayed: Vec<(Section, usize)>,
+    /// The change outputs of this bundle that carry no value. Empty when no
+    /// viewing keys were supplied.
+    zero_valued_change: Vec<(Section, usize)>,
     /// The outputs of this bundle declared as paying another account that the
     /// account's external OVK does not open.
     declared_without_ovk: Vec<(Section, usize)>,
@@ -2036,8 +2058,12 @@ fn convert_bundle(
         // The review-budget count. `value` is the *output's* value, not the
         // spend's: it is the output that gets a screen.
         //
-        // The device's order is: internal IVK (change, no screen) → external
-        // OVK (displayed) → zero-valued dummy (no screen) → refuse.
+        // The device's order up to v3.11.0 is: internal IVK (change, no
+        // screen) → external OVK (displayed) → zero-valued dummy (no screen)
+        // → refuse. From v3.11.1 a zero-valued output is a dummy before either
+        // trial; this pass classifies by the older order and records the
+        // zero-valued outputs it counted, which `validate_plan` takes back out
+        // for such an app (`DeviceBounds::zero_valued_outputs_reviewed`).
         // `opens_as_change` is the first trial, with the same key on the same
         // bytes. A nonzero output is then displayed without asking (a nonzero
         // output that opens under neither key is one the device refuses
@@ -2095,7 +2121,11 @@ fn convert_bundle(
         let mut extension = None;
         if is_change {
             // Change gets no screen, and the device runs no further trial.
+            // From v3.11.1 a zero-valued one never reaches the trial at all.
             out.change_outputs += 1;
+            if value == 0 {
+                out.zero_valued_change.push((section, index));
+            }
         } else if let Some((account, memo)) = declared {
             let index_of = u32::from(account);
             // `own_account_path` refuses the account being spent.

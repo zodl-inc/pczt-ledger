@@ -50,7 +50,8 @@ and this library adheres to Rust's notion of
   refused beside shielded change, shielded change to `change_outputs`, and displayed outputs plus
   shielded change to `retained_shielded_outputs`; a transaction with no external output must have
   its change fit the displayed budget. Under `zero_valued_outputs_reviewed == false`, zero-valued
-  outputs no longer count against the displayed budget or the memo budget.
+  outputs no longer count against the displayed budget or the memo budget, and a zero-valued note
+  to the account's internal scope no longer counts as shielded change.
 - An output's ZIP 374 `user_address` is now checked: an address that is not a Zcash address, is
   for another network, or does not contain the receiver the output pays is refused
   (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
