@@ -33,8 +33,10 @@ pub const OUTPUT_EXTENSION_ACCOUNT: u8 = 0x01;
 pub const OUTPUT_EXTENSION_USER_ADDRESS: u8 = 0x02;
 /// The length of the destination-account value: a `u32`, little-endian.
 pub const OUTPUT_EXTENSION_ACCOUNT_LEN: u8 = 4;
-/// `MAX_ACCOUNT_INDEX`: the highest ZIP 32 account index a declared output may
-/// name, the same bound the app holds a change path's account to.
+/// `MAX_ACCOUNT_INDEX` (`src/consts.rs`): the highest ZIP 32 account index a
+/// declared output may name, the same bound the app holds a change path's
+/// account to ([`MAX_BIP44_ACCOUNT`](crate::limits::MAX_BIP44_ACCOUNT), which
+/// is defined from this one).
 pub const MAX_DECLARED_ACCOUNT_INDEX: u32 = 100;
 
 /// `UA_TYPECODE_P2PKH` (ZIP 316).

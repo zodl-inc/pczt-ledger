@@ -43,9 +43,9 @@ use alloc::vec::Vec;
 
 use crate::apdu::encode::{
     BundleTrailerRecord, OutputExtension, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
-    TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD,
-    OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6,
-    SIGHASH_ALL,
+    TransparentOutputRecord, TxFormat, MAX_DECLARED_ACCOUNT_INDEX, MAX_PATH_COMPONENTS,
+    NOTE_VERSION_IRONWOOD, OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS,
+    PCZT_VERSION_V5, PCZT_VERSION_V6, SIGHASH_ALL,
 };
 use zcash_protocol::consensus::NetworkType;
 
@@ -689,17 +689,20 @@ pub use zcash_protocol::constants::{
     V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
 
-/// `MAX_BIP44_ACCOUNT_RECOMMENDED` — the largest account index a transparent
-/// change output's derivation path may name.
+/// `MAX_ACCOUNT_INDEX` (`src/consts.rs`) — the largest account index a
+/// transparent change output's derivation path may name.
 ///
-/// `check_bip44_compliance` in `Bip44CheckMode::Full` (`src/utils.rs` @
-/// `22dc385`, the same at `0e048bb`), which every transparent *output*
-/// derivation is put through (`finish_transparent_output_bip32_derivation`,
+/// The app's one account bound, so defined as
+/// [`MAX_DECLARED_ACCOUNT_INDEX`]. `check_bip44_compliance` in
+/// `Bip44CheckMode::Full` (`src/utils.rs`; there named
+/// `MAX_BIP44_ACCOUNT_RECOMMENDED` @ `22dc385` and `0e048bb`, with the same
+/// value), which every transparent *output* derivation is put through
+/// (`finish_transparent_output_bip32_derivation`,
 /// `src/parser/pczt/transparent.rs`). Signing paths are checked in
 /// `OnlyCoinType` mode and are not bound by it, so a shielded-only transaction
 /// from a higher account is fine; one with transparent change is refused
 /// mid-stream unless it is refused here first.
-pub const MAX_BIP44_ACCOUNT: u32 = 100;
+pub const MAX_BIP44_ACCOUNT: u32 = MAX_DECLARED_ACCOUNT_INDEX;
 
 /// `MAX_BIP44_ADDRESS_INDEX_RECOMMENDED` — the largest address index a
 /// transparent change output's derivation path may name, under the same rule

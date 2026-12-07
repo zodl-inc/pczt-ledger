@@ -1719,7 +1719,7 @@ pub(crate) fn path_compliance_error(
             } else if path[2] & !HARDENED > crate::limits::MAX_BIP44_ACCOUNT {
                 Some(
                     "a change output's account index must be at most 100 \
-                     (MAX_BIP44_ACCOUNT_RECOMMENDED)",
+                     (MAX_ACCOUNT_INDEX)",
                 )
             } else if path[3] != crate::shape::TRANSPARENT_INTERNAL_SCOPE {
                 Some(
