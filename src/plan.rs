@@ -2105,8 +2105,9 @@ fn convert_bundle(
             .map_err(no_domain)?
             .unwrap_or(false);
         // Every `user_address` is checked; the extension goes only on an
-        // output the device will show: not change, not a zero-valued output
-        // (a dummy from v3.11.1), and not one the keys could not open.
+        // output the keys prove the device will show: not change, not a
+        // zero-valued output (a dummy from v3.11.1), and none at all without
+        // keys, which cannot rule out change.
         let user_address = match (output.user_address(), network) {
             (None, _) => None,
             (Some(address), Some(network)) => {
@@ -2190,7 +2191,9 @@ fn convert_bundle(
                 return Err(PlanError::UndecryptableOutput { section, index });
             }
             if value != 0 || matches!(recovered, Some(Some(_))) {
-                shown = value != 0;
+                // Opened by the keys, so not change: only then is the output
+                // known to reach the review rather than the change trial.
+                shown = value != 0 && matches!(recovered, Some(Some(_)));
                 out.displayed_outputs += 1;
                 if value == 0 {
                     out.zero_valued_displayed.push((section, index));

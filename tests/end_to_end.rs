@@ -8932,6 +8932,102 @@ mod user_address_extension {
             "unexpected error: {err}"
         );
     }
+
+    /// The split-change fixture's payment and change actions, in that order:
+    /// the change is the nonzero note to the seed account's internal address.
+    fn seed_payment_and_change(pczt: &Pczt) -> (usize, usize) {
+        let sk = SpendingKey::from_zip32_seed(&SEED, FIXTURE_COIN_TYPE, zip32::AccountId::ZERO)
+            .expect("the fixture seed derives an Orchard spending key");
+        let internal = FullViewingKey::from(&sk)
+            .address_at(0u32, Scope::Internal)
+            .to_raw_address_bytes();
+        let actions = pczt.orchard().actions();
+        let change = actions
+            .iter()
+            .position(|a| a.output().recipient() == &Some(internal))
+            .expect("the fixture pays one change note to the internal address");
+        let payment = actions
+            .iter()
+            .position(|a| {
+                a.output().value().is_some_and(|v| v != 0)
+                    && a.output().recipient() != &Some(internal)
+            })
+            .expect("the fixture pays one recipient");
+        (payment, change)
+    }
+
+    /// `pczt` with a valid `user_address` stamped on each of `indices`: the
+    /// address of the receiver the action pays, with a Sapling receiver
+    /// beside it.
+    fn stamp_actions(pczt: Pczt, indices: &[usize]) -> Vec<u8> {
+        let addresses: Vec<(usize, String)> = indices
+            .iter()
+            .map(|&i| {
+                let paid = paid_receiver(&pczt, i);
+                let address = encoded_ua(
+                    vec![Receiver::Orchard(paid), Receiver::Sapling(SAPLING)],
+                    NetworkType::Test,
+                );
+                (i, address)
+            })
+            .collect();
+        Updater::new(pczt)
+            .update_orchard_with(|mut updater| {
+                for (i, address) in addresses {
+                    updater.update_action_with(i, |mut action| {
+                        action.set_output_user_address(address);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+            .expect("updater")
+            .finish()
+            .serialize()
+            .expect("serializes")
+    }
+
+    /// Streams the transaction to a device of `version` up to the first
+    /// Orchard signing command, for a fixture with no transparent input.
+    fn streamed_to_orchard_signing(
+        mut session: LedgerSignSession,
+        version: (u8, u8, u8),
+    ) -> FakeDevice {
+        let mut device = FakeDevice::new();
+        device.version = version;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignOrchard.code());
+        device
+    }
+
+    /// Without viewing keys the host cannot tell change from a payment, and
+    /// the app refuses a user address on change, so no shielded output is
+    /// sent one: not the change note, and not the payment either.
+    #[test]
+    fn a_session_without_viewing_keys_sends_no_shielded_user_address() {
+        let fixture = fixture_v5_seed_orchard_split_change(1);
+        let pczt = fixture.pczt();
+        let (payment, change) = seed_payment_and_change(&pczt);
+        let bytes = stamp_actions(pczt, &[payment, change]);
+
+        let session = LedgerSignSession::new(
+            &bytes,
+            DeviceCaps::from_version(USER_ADDRESS_APP.0, USER_ADDRESS_APP.1, USER_ADDRESS_APP.2),
+            fixture.params(None),
+        )
+        .expect("accepted");
+        assert!(session
+            .plan()
+            .stream()
+            .orchard_actions()
+            .iter()
+            .all(|a| a.extension().is_none()));
+        let device = streamed_to_orchard_signing(session, USER_ADDRESS_APP);
+        assert!(device
+            .wire()
+            .orchard_actions
+            .iter()
+            .all(|a| a.extensions.is_empty()));
+    }
 }
 
 mod transparent_user_address_extension {

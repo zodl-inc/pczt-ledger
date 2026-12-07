@@ -159,7 +159,10 @@ pub struct SessionParams {
     pub(crate) transparent_account_key: Option<TransparentAccountKey>,
     /// The account's shielded viewing keys, if the caller has them.
     ///
-    /// They change nothing about what is streamed. They let the display-budget
+    /// They change what is streamed only through the output extensions: an
+    /// output is declared to another account, or carries the user address
+    /// extension, only when these keys classify it, so without them no
+    /// shielded output carries either. They let the display-budget
     /// and change-output checks reach the device's own answer instead of an
     /// approximation of it — see
     /// [`crate::plan::Plan::displayed_shielded_outputs`] — and they are what

@@ -58,8 +58,9 @@ and this library adheres to Rust's notion of
 - An output's ZIP 374 `user_address` is now checked: an address that is not a Zcash address, is
   for another network, or does not contain the receiver the output pays is refused
   (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
-  displayed, nonzero output is sent as the user address output extension; a session removes it
-  for an app older than v3.11.0. `validate_against_caps` refuses an extension the app does not
+  displayed, nonzero output is sent as the user address output extension, on a shielded output
+  only when the plan is built with the account's viewing keys, which rule out change; a session
+  removes it for an app older than v3.11.0. `validate_against_caps` refuses an extension the app does not
   read.
 - With `AccountViewingKeys::with_other_accounts`, a nonzero shielded output that is not change and
   opens under one of the listed accounts is sent with the destination-account output extension to
