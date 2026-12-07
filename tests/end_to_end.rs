@@ -9301,6 +9301,9 @@ mod destination_account_extension {
     /// One transparent input, less the ZIP 317 fee for it and three Orchard
     /// actions, split three ways.
     const THREE_RECIPIENTS_VALUE: u64 = 380_000;
+    /// One transparent input, less the ZIP 317 fee for it and four Orchard
+    /// actions, split four ways.
+    const FOUR_RECIPIENTS_VALUE: u64 = 283_750;
     /// The other account of the seed the fixtures pay.
     const OTHER_ACCOUNT: u32 = 1;
     /// A second other account of the seed.
@@ -9356,9 +9359,25 @@ mod destination_account_extension {
         recipients: &[(FullViewingKey, u64)],
         ovk: Option<orchard::keys::OutgoingViewingKey>,
     ) -> Fixture {
+        let t = transparent_keys(&v5_network());
+        let (sk, _) = orchard_keys();
+        Fixture {
+            bytes: finish_fixture(paying_parts(recipients, ovk), Some(t.pubkey.serialize())),
+            orchard_ask: SpendAuthorizingKey::from(&sk),
+            transparent_sk: Some(t.sk),
+            change_pubkey: t.change_pubkey.serialize(),
+            change_output_index: None,
+        }
+    }
+
+    /// The builder output behind [`fixture_paying_values`], before the
+    /// Creator, the IO Finalizer and the redaction.
+    fn paying_parts(
+        recipients: &[(FullViewingKey, u64)],
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+    ) -> PcztResult<LocalNetwork> {
         let params = v5_network();
         let t = transparent_keys(&params);
-        let (sk, _) = orchard_keys();
         let mut builder = Builder::new(
             params,
             TARGET_HEIGHT.into(),
@@ -9390,16 +9409,9 @@ mod destination_account_extension {
                 )
                 .expect("orchard output");
         }
-        let parts = builder
+        builder
             .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
-            .expect("build_for_pczt");
-        Fixture {
-            bytes: finish_fixture(parts, Some(t.pubkey.serialize())),
-            orchard_ask: SpendAuthorizingKey::from(&sk),
-            transparent_sk: Some(t.sk),
-            change_pubkey: t.change_pubkey.serialize(),
-            change_output_index: None,
-        }
+            .expect("build_for_pczt")
     }
 
     fn source_ovk() -> Option<orchard::keys::OutgoingViewingKey> {
@@ -9724,6 +9736,101 @@ mod destination_account_extension {
             fixture
                 .params_with_keys(None, keys_with(others))
                 .with_unknown_version_bounds(Some(DeviceBounds::MOST_PERMISSIVE)),
+        )
+        .expect_err("five recipients are over the displayed budget");
+        let violations = violations(&err);
+        assert!(
+            violations.iter().any(|v| matches!(
+                v,
+                LedgerViolation::Limit(LimitViolation::TooManyDisplayedShieldedOutputs { .. })
+            )),
+            "{err}"
+        );
+        assert!(
+            !violations.iter().any(|v| matches!(
+                v,
+                LedgerViolation::Limit(LimitViolation::TooManyDeclaredAccounts { .. })
+            )),
+            "{err}"
+        );
+    }
+
+    /// The app opens a declared output under the declared account's keys and
+    /// refuses it unless the note it opens is the action's declared recipient
+    /// and value (`validate_deciphered_orchard_output`), so a note the account
+    /// opens that the action does not declare is not one it opens.
+    #[test]
+    fn an_account_does_not_open_a_note_the_action_does_not_declare() {
+        let paid = [(other_fvk(OTHER_ACCOUNT), ONE_RECIPIENT_VALUE)];
+        let pczt = Pczt::parse(&finish_fixture(paying_parts(&paid, source_ovk()), None))
+            .expect("the fixture parses");
+        let index = pczt
+            .orchard()
+            .actions()
+            .iter()
+            .position(|a| a.output().value().is_some_and(|v| v != 0))
+            .expect("one action pays the recipient");
+        let other = other_account(OTHER_ACCOUNT);
+        let opens = |pczt: Pczt| {
+            let mut memo = None;
+            Verifier::new(pczt)
+                .with_orchard::<(), _>(|bundle| {
+                    memo = other
+                        .opens(&bundle.actions()[index], *bundle.bundle_version())
+                        .expect("the Orchard pool has a note encryption domain");
+                    Ok(())
+                })
+                .expect("the Orchard bundle verifies");
+            memo
+        };
+        assert!(opens(pczt.clone()).is_some(), "the declared note opens");
+
+        let another_value = patch_json(pczt.clone(), |v| {
+            v["orchard"]["actions"][index]["output"]["value"] =
+                serde_json::json!(ONE_RECIPIENT_VALUE + 1);
+        });
+        assert_eq!(opens(another_value), None);
+
+        let another_recipient = other_fvk(SECOND_OTHER_ACCOUNT)
+            .address_at(0u32, Scope::External)
+            .to_raw_address_bytes();
+        let another_recipient = patch_json(pczt, |v| {
+            v["orchard"]["actions"][index]["output"]["recipient"] =
+                serde_json::json!(another_recipient.to_vec());
+        });
+        assert_eq!(opens(another_recipient), None);
+    }
+
+    /// The app derives keys per account, not per output: several outputs to
+    /// one account count once against the bound, and as many accounts as the
+    /// bound are accepted.
+    #[test]
+    fn the_declared_account_bound_counts_distinct_accounts() {
+        let max = DeviceBounds::V3_11_1.declared_accounts();
+        let at_bound: Vec<u32> = (1..=u32::try_from(max).expect("small")).collect();
+        let fvks: Vec<FullViewingKey> = at_bound.iter().map(|&n| other_fvk(n)).collect();
+        let fixture = fixture_paying(&fvks, source_ovk(), FOUR_RECIPIENTS_VALUE);
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(at_bound.iter().map(|&n| other_account(n)).collect()),
+        )
+        .expect("as many accounts as the app derives are accepted");
+        let mut device = pinned_device();
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        let declared: BTreeSet<u32> = declared_accounts(device.wire()).into_iter().collect();
+        assert_eq!(declared, at_bound.iter().copied().collect());
+
+        // One more output than there are accounts: five declarations of four
+        // accounts. Five outputs are over the displayed budget, but the
+        // accounts are within theirs.
+        let repeated: Vec<u32> = at_bound.iter().copied().chain([OTHER_ACCOUNT]).collect();
+        let fvks: Vec<FullViewingKey> = repeated.iter().map(|&n| other_fvk(n)).collect();
+        let fixture = fixture_paying(&fvks, source_ovk(), FIVE_RECIPIENTS_VALUE);
+        let err = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(at_bound.iter().map(|&n| other_account(n)).collect()),
         )
         .expect_err("five recipients are over the displayed budget");
         let violations = violations(&err);
