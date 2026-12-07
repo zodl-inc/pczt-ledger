@@ -276,6 +276,87 @@ fn the_permissive_set_holds_the_retained_budget() {
     );
 }
 
+/// A set that splits change refuses one shielded change note past the split
+/// bound, alone, even with no displayed output to share the retained budget.
+#[test]
+fn a_split_set_refuses_shielded_change_past_the_split_bound() {
+    let over = plan_with_shielded_counts(0, MAX_SPLIT_CHANGE_OUTPUTS + 1);
+    for bounds in [DeviceBounds::V3_11_1, DeviceBounds::MOST_PERMISSIVE] {
+        assert_eq!(
+            validate_plan(&over, &bounds).unwrap_err(),
+            vec![LimitViolation::TooManyChangeOutputs {
+                got: MAX_SPLIT_CHANGE_OUTPUTS + 1,
+                max: MAX_SPLIT_CHANGE_OUTPUTS,
+                shielded: Some(MAX_SPLIT_CHANGE_OUTPUTS + 1),
+            }]
+        );
+    }
+}
+
+/// A set that splits change still takes one transparent change output, and
+/// refuses a second, alone and with no viewing key.
+#[test]
+fn a_split_set_refuses_a_second_transparent_change_output() {
+    let change = || TransparentOutputRecord {
+        user_address: None,
+        value: 1,
+        script_pubkey: p2pkh_script(),
+        derivation: Some(transparent_derivation()),
+    };
+    assert_eq!(
+        validate_plan(
+            &v5_plan_with_outputs(vec![change()]),
+            &DeviceBounds::V3_10_0
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_plan(
+            &v5_plan_with_outputs(vec![change(), change()]),
+            &DeviceBounds::V3_10_0
+        )
+        .unwrap_err(),
+        vec![LimitViolation::TooManyChangeOutputs {
+            got: MAX_TRANSPARENT_CHANGE_OUTPUTS + 1,
+            max: MAX_TRANSPARENT_CHANGE_OUTPUTS,
+            shielded: None,
+        }]
+    );
+}
+
+/// A long text memo on a zero-valued output fills the memo budget of an app
+/// up to v3.11.0, leaving none for the next displayed memo; an app from
+/// v3.11.1 never decrypts the zero-valued output and keeps the whole budget
+/// for the next one.
+#[test]
+fn a_zero_valued_outputs_memo_spends_the_budget_only_up_to_v3_11_0() {
+    let plan = crate::plan::Plan {
+        zero_valued_displayed: vec![(Section::Orchard, 0)],
+        displayed_memos: Some(vec![
+            (
+                Section::Orchard,
+                0,
+                MemoDisplay::Text(MAX_RETAINED_MEMO_BYTES),
+            ),
+            (
+                Section::Orchard,
+                1,
+                MemoDisplay::Text(MAX_RETAINED_MEMO_BYTES),
+            ),
+        ]),
+        ..plan_with_shielded_counts(2, 0)
+    };
+    assert_eq!(
+        validate_plan(&plan, &DeviceBounds::V3_10_0).unwrap_err(),
+        vec![LimitViolation::MemoRetentionBudgetExceeded {
+            section: Section::Orchard,
+            index: 1,
+            max: MAX_RETAINED_MEMO_BYTES,
+        }]
+    );
+    assert_eq!(validate_plan(&plan, &DeviceBounds::V3_11_1), Ok(()));
+}
+
 /// From v3.10.0 shielded change may be split up to the bound beside one
 /// recipient; the old sets keep the single change output.
 #[test]

@@ -4303,6 +4303,33 @@ fn a_zero_valued_output_under_the_accounts_ovk_claims_a_display_slot() {
         )],
     );
 
+    // The plan names the output an app from v3.11.1 settles as a dummy and
+    // never shows, so the fifth slot is claimed up to v3.11.0 only.
+    let zero_valued = exact
+        .stream()
+        .orchard_actions()
+        .iter()
+        .position(|action| action.value() == 0)
+        .expect("one zero-valued output");
+    assert_eq!(
+        exact.zero_valued_displayed_outputs(),
+        &[(Section::Orchard, zero_valued)]
+    );
+    let violations = validate_for_ledger_with_keys(&memo_only, &DeviceBounds::V3_10_0, Some(&keys))
+        .expect_err("an app up to v3.11.0 shows the zero-valued output");
+    assert_eq!(
+        violations,
+        vec![LedgerViolation::Limit(
+            LimitViolation::TooManyDisplayedShieldedOutputs {
+                got: 5,
+                max: 4,
+                exact: true,
+            }
+        )],
+    );
+    validate_for_ledger_with_keys(&memo_only, &DeviceBounds::V3_11_1, Some(&keys))
+        .expect("an app from v3.11.1 shows the four nonzero outputs alone");
+
     // No OVK: the device cannot open it, the dummy check passes, no slot.
     let unrecoverable = fixture_v5_four_recipients_plus_zero_valued(None).pczt();
     let exact = build_plan_with_keys(&unrecoverable, Some(&keys)).expect("plans");
