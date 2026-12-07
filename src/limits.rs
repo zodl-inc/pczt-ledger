@@ -79,9 +79,15 @@ pub const MAX_CHANGE_OUTPUTS: usize = 1;
 /// [`DeviceBounds::retained_shielded_outputs`].
 pub const MAX_RETAINED_SHIELDED_OUTPUTS: usize = 6;
 
-/// The shielded change notes an app from v3.10.0 accepts beside one
-/// recipient: the retained budget less that recipient's slot
-/// (`docs/PCZT_APDU.md`, "Common rules": "up to five beside one recipient").
+/// The shielded change notes this crate lets a transaction carry for an app
+/// from v3.10.0: the retained budget less one recipient's slot.
+///
+/// Host policy, stricter than the firmware, which has no change-note
+/// constant and bounds change notes only through
+/// [`MAX_RETAINED_SHIELDED_OUTPUTS`], shared with the displayed outputs
+/// (`claim_retained_shielded_output`). The two agree whenever one shielded
+/// recipient is displayed (`docs/PCZT_APDU.md`, "Common rules": "up to five
+/// beside one recipient"); with none, the app also accepts a sixth note.
 pub const MAX_SPLIT_CHANGE_OUTPUTS: usize = MAX_RETAINED_SHIELDED_OUTPUTS - 1;
 
 /// The transparent change outputs every known app version accepts: one
@@ -185,10 +191,13 @@ pub struct DeviceBounds {
     /// `push_deciphered_ironwood_output`, the same at `0e048bb`, `22dc385` and
     /// `1a0f649`).
     ///
-    /// From v3.10.0 the shielded parsers no longer read the flag: change may
-    /// be split across [`MAX_SPLIT_CHANGE_OUTPUTS`] notes, bounded together
-    /// with the displayed outputs by
-    /// [`DeviceBounds::retained_shielded_outputs`]. Transparent change stays
+    /// From v3.10.0 the shielded parsers read the flag only to refuse shielded
+    /// change beside transparent change, and the app bounds change notes only
+    /// together with the displayed outputs, by
+    /// [`DeviceBounds::retained_shielded_outputs`]. The bound here is then
+    /// host policy, [`MAX_SPLIT_CHANGE_OUTPUTS`]: what the retained budget
+    /// leaves beside one recipient, one note fewer than the app accepts when
+    /// no shielded recipient is displayed. Transparent change stays
     /// at [`MAX_TRANSPARENT_CHANGE_OUTPUTS`] on every version and is refused
     /// beside a shielded change note (`"Transparent and shielded change
     /// outputs detected"`); see [`LimitViolation::TransparentAndShieldedChange`].
@@ -302,8 +311,10 @@ impl DeviceBounds {
     }
 
     /// The shielded change notes one transaction may carry: how many notes a
-    /// wallet may split its change into. One before v3.10.0,
-    /// [`MAX_SPLIT_CHANGE_OUTPUTS`] from it; see
+    /// wallet may split its change into. One before v3.10.0, the app's own
+    /// limit; [`MAX_SPLIT_CHANGE_OUTPUTS`] from it, a host policy stricter
+    /// than the app, which bounds change only through
+    /// [`DeviceBounds::retained_shielded_outputs`]. See
     /// [`LimitViolation::TooManyChangeOutputs`].
     pub const fn change_outputs(&self) -> usize {
         self.change_outputs
@@ -1092,12 +1103,16 @@ pub enum LimitViolation {
     /// record before it has been streamed, and as a bare `IncorrectData` the
     /// host cannot tell from any other parse failure.
     ///
-    /// The limit is for the whole transaction, across every pool; it is one
-    /// on every known version. A wallet whose note-management policy splits
-    /// change across several notes produces this, and has to build with no
-    /// more change notes than the limit; reading
-    /// [`DeviceBounds::change_outputs`] before building is how it avoids
-    /// the refusal altogether.
+    /// Before v3.10.0 the limit is one, for the whole transaction across every
+    /// pool. From v3.10.0 transparent change is limited to
+    /// [`MAX_TRANSPARENT_CHANGE_OUTPUTS`] by the app, and shielded change to
+    /// [`MAX_SPLIT_CHANGE_OUTPUTS`] by host policy: that app bounds shielded
+    /// change only through [`DeviceBounds::retained_shielded_outputs`], and
+    /// accepts a sixth note when no shielded recipient is displayed. A wallet
+    /// whose note-management policy splits change across several notes
+    /// produces this, and has to build with no more change notes than the
+    /// limit; reading [`DeviceBounds::change_outputs`] before building is how
+    /// it avoids the refusal altogether.
     ///
     /// The transparent half needs no key: an output is change to the device
     /// exactly when it carries a `bip32_derivation`, which is in the plan
