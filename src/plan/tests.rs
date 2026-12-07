@@ -261,6 +261,21 @@ fn plan_with_shielded_counts(displayed: usize, change: usize) -> crate::plan::Pl
     }
 }
 
+/// Every app that splits change refuses a full review beside a full change
+/// split with its retained budget, and every app that does not refuses the
+/// split itself, so the permissive set refuses it too.
+#[test]
+fn the_permissive_set_holds_the_retained_budget() {
+    let full = plan_with_shielded_counts(MAX_DISPLAYED_SHIELDED_OUTPUTS, MAX_SPLIT_CHANGE_OUTPUTS);
+    assert_eq!(
+        validate_plan(&full, &DeviceBounds::MOST_PERMISSIVE).unwrap_err(),
+        vec![LimitViolation::TooManyRetainedShieldedOutputs {
+            got: MAX_DISPLAYED_SHIELDED_OUTPUTS + MAX_SPLIT_CHANGE_OUTPUTS,
+            max: MAX_RETAINED_SHIELDED_OUTPUTS,
+        }]
+    );
+}
+
 /// From v3.10.0 shielded change may be split up to the bound beside one
 /// recipient; the old sets keep the single change output.
 #[test]

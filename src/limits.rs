@@ -524,7 +524,9 @@ impl DeviceBounds {
     /// same on every set, so they are here as well: no app version is sent
     /// more than they allow. Zero-valued outputs count against no budget, and
     /// as outputs on the review
-    /// ([`DeviceBounds::zero_valued_outputs_fill_review`]).
+    /// ([`DeviceBounds::zero_valued_outputs_fill_review`]). It splits change,
+    /// so it carries the retained-output budget every app that splits change
+    /// has; an app that does not holds no more than that budget.
     ///
     /// It is also the other of the two sets a caller chooses between for an
     /// app version this crate has not been checked against — see
@@ -540,7 +542,7 @@ impl DeviceBounds {
         hashed_memo_review: true,
         change_outputs: MAX_SPLIT_CHANGE_OUTPUTS,
         nu7_branch: true,
-        retained_shielded_outputs: None,
+        retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: MAX_DECLARED_ACCOUNTS,
         zero_valued_outputs_reviewed: false,
         zero_valued_outputs_fill_review: true,

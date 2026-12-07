@@ -43,11 +43,12 @@ and this library adheres to Rust's notion of
 - The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.11.2. `DeviceBounds::for_caps`
   now returns `V3_10_0` for v3.10.0 and v3.11.0 and `V3_11_1` for v3.11.1 and v3.11.2, where it
   returned `None` before; v3.9.5, v3.10.1 and anything above v3.11.2 still return `None`.
-- `DeviceBounds::MOST_PERMISSIVE` now splits change (`change_outputs` 5), accepts NU7, declares up
-  to four accounts and does not count zero-valued outputs against its budgets, but does count them
-  as outputs on the review. `DeviceBounds::MOST_RESTRICTIVE` gains the retained-output budget, and
-  `validate_plan` under it no longer counts a zero-valued output as an output on the review when it
-  refuses an empty review (`NoReviewableOutputs`) or reveals change (`TooManyRevealedChangeOutputs`).
+- `DeviceBounds::MOST_PERMISSIVE` now splits change (`change_outputs` 5) under the retained-output
+  budget (`retained_shielded_outputs` 6), accepts NU7, declares up to four accounts and does not
+  count zero-valued outputs against its budgets, but does count them as outputs on the review.
+  `DeviceBounds::MOST_RESTRICTIVE` gains the retained-output budget, and `validate_plan` under it no
+  longer counts a zero-valued output as an output on the review when it refuses an empty review
+  (`NoReviewableOutputs`) or reveals change (`TooManyRevealedChangeOutputs`).
 - `validate_plan`: for a set with `split_change`, transparent change is limited to one output and
   refused beside shielded change, shielded change to `change_outputs`, and displayed outputs plus
   shielded change to `retained_shielded_outputs`; a transaction with no external output must have

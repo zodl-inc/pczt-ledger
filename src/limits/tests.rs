@@ -353,9 +353,29 @@ fn the_fallback_bounds_bracket_every_real_set() {
         strictest.zero_valued_outputs_fill_review(),
         real.iter().all(DeviceBounds::zero_valued_outputs_reviewed)
     );
-    // The retained budget: absent is unbounded, so the permissive set has none
-    // and the restrictive one the smallest any real app has.
-    assert_eq!(most.retained_shielded_outputs(), None);
+    // The retained budget: absent is unbounded. The permissive set splits
+    // change, so it has the largest budget of the real sets that split change
+    // when every one of them has one, and none otherwise; an app that does
+    // not split change holds no more than its displayed budget and its one
+    // change output, which must fit that budget. The restrictive set has the
+    // smallest any real app has.
+    let splitting = real.iter().filter(|bounds| bounds.split_change());
+    let permissive_retained = if splitting
+        .clone()
+        .all(|bounds| bounds.retained_shielded_outputs().is_some())
+    {
+        splitting
+            .filter_map(DeviceBounds::retained_shielded_outputs)
+            .max()
+    } else {
+        None
+    };
+    assert_eq!(most.retained_shielded_outputs(), permissive_retained);
+    if let Some(budget) = most.retained_shielded_outputs() {
+        for bounds in real.iter().filter(|bounds| !bounds.split_change()) {
+            assert!(bounds.displayed_shielded_outputs() + bounds.change_outputs() <= budget);
+        }
+    }
     assert_eq!(
         strictest.retained_shielded_outputs(),
         real.iter()
