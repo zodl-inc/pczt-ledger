@@ -385,7 +385,7 @@ impl core::error::Error for LedgerViolation {
 /// version has been read; the version-gated check then runs inside
 /// [`LedgerSignSession::new`]. [`DeviceBounds::MOST_RESTRICTIVE`] is the
 /// conservative choice, for a caller that will never learn the version or that
-/// reads a version above the newer firmware pin, for which
+/// reads one this crate has not been checked against, for which
 /// [`DeviceCaps::bounds`] returns `None` rather than choosing.
 ///
 /// Whether a destination-account declaration reaches the app is read off
@@ -595,8 +595,10 @@ pub enum SessionError {
     /// The device reports an app version this crate has not been checked
     /// against, and no bounds were chosen for such a version.
     ///
-    /// [`DeviceCaps::bounds`] answers `None` above the newer firmware pin
-    /// rather than assuming a newer app is at least as permissive. Set
+    /// [`DeviceCaps::bounds`] answers `None` for such a version — one from
+    /// v3.9.3 up that is unreleased or above
+    /// [`FIRMWARE_PIN`](crate::limits::FIRMWARE_PIN) — rather than assuming
+    /// it is at least as permissive as a known one. Set
     /// [`SessionParams::unknown_version_bounds`] — to
     /// [`DeviceBounds::MOST_RESTRICTIVE`], the strictest combination of every
     /// known set, or to [`DeviceBounds::MOST_PERMISSIVE`] — to accept such a
@@ -1103,10 +1105,10 @@ fn prepare(
 ) -> Result<(crate::shape::Shaped, Plan), SessionError> {
     // Against the *connected* app's bounds, which is what makes a
     // transaction of eleven actions refused here for a v3.9.2 device and
-    // accepted for a v3.9.3 one. A version above the newer firmware pin has
-    // no set of its own, and this crate does not choose one on the caller's
-    // behalf: either the caller said which bounds such a device is held to,
-    // or the session refuses it before the first APDU.
+    // accepted for a v3.9.3 one. A version this crate has not been checked
+    // against has no set of its own, and this crate does not choose one on
+    // the caller's behalf: either the caller said which bounds such a device
+    // is held to, or the session refuses it before the first APDU.
     let bounds = match caps.bounds() {
         Some(bounds) => bounds,
         None => params

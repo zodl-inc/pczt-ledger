@@ -914,12 +914,14 @@ pub struct ShieldedActionRecord {
     /// thing, since the parser's per-action reset leaves the field at `0x03`.
     ///
     /// Must be `None` for an Orchard action: `parse_orchard_output_metadata`
-    /// accepts only the 115-byte packet.
+    /// reads the 115-byte packet plus an optional extension block, so a
+    /// version byte would be read as an extension tag, which the app refuses.
     pub(crate) note_plaintext_version: Option<u8>,
     /// The output extension that ends the output metadata packet, after `rcv`
     /// and, on Ironwood, the `notePlaintextVersion` byte, which must then be
-    /// present. `None` on change and dummy outputs, which the app refuses
-    /// either tag on.
+    /// present. `None` on change and dummy outputs: the app refuses a user
+    /// address on either, and this crate declares an account only on a
+    /// nonzero output that is not change (see [`extension`]).
     ///
     /// At most one: the app refuses a destination-account declaration and a
     /// user address on one output (`parse_output_extensions`), and an output
@@ -1213,7 +1215,7 @@ fn shielded_action_groups_declaring(
         groups.push(out_ct);
 
         // 2f. Output metadata — 115 bytes, or 116 with the Ironwood
-        //     notePlaintextVersion byte.
+        //     notePlaintextVersion byte, then the optional extension block.
         let mut meta = Vec::with_capacity(116);
         meta.extend_from_slice(&a.recipient);
         meta.extend_from_slice(&a.value.to_le_bytes());

@@ -914,8 +914,9 @@ impl DeviceCaps {
     }
 
     /// The record bounds this app version enforces, or `None` for a version
-    /// above the newer firmware pin; see [`DeviceBounds::for_caps`] for the
-    /// choice `None` leaves to the caller.
+    /// this crate has not been checked against: one from v3.9.3 up that is
+    /// unreleased or above [`FIRMWARE_PIN`]. See [`DeviceBounds::for_caps`]
+    /// for the choice `None` leaves to the caller.
     #[must_use]
     pub const fn bounds(&self) -> Option<DeviceBounds> {
         DeviceBounds::for_caps(self)
@@ -1153,7 +1154,7 @@ pub enum LimitViolation {
         index: usize,
     },
     /// `consensus_branch_id` is a branch this crate knows and the connected
-    /// app does not: NU7 (`0x77190AD9`), on every known version. The app
+    /// app does not: NU7 (`0x77190AD9`), on an app before v3.10.0. The app
     /// refuses it at the header APDU (`BranchId::try_from` in `parse_global`,
     /// `src/parser/pczt/common.rs`), so nothing would be signed; this pulls
     /// the refusal before the first APDU. See [`DeviceBounds::nu7_branch`].
@@ -1998,8 +1999,11 @@ pub fn validate_records(
 /// # Errors
 ///
 /// `Err` with [`LimitViolation::PcztUnsupported`] when the app predates the
-/// PCZT protocol, and [`LimitViolation::IronwoodUnsupported`] for a V6 plan on
-/// an app without the Ironwood pool.
+/// PCZT protocol, [`LimitViolation::IronwoodUnsupported`] for a V6 plan on
+/// an app without the Ironwood pool, and
+/// [`LimitViolation::OutputExtensionUnsupported`] for each output extension
+/// the app does not read; [`fit_extensions_to_device`], run on the plan
+/// first, removes those.
 pub fn validate_against_caps(
     plan: &StreamPlan,
     caps: &DeviceCaps,

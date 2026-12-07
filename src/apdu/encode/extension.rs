@@ -17,10 +17,16 @@
 //!   the one the output pays, from which the device rebuilds that address and
 //!   shows it in full.
 //!
-//! The app refuses either on a change or dummy output, and an app that
-//! predates a tag refuses the longer packet; which tags a connected app reads
-//! is [`crate::limits::DeviceCaps::account_extension`] and
-//! [`crate::limits::DeviceCaps::user_address_extension`].
+//! The app refuses a user address on a change or dummy output. A declared
+//! account it checks before any change or dummy classification: it refuses
+//! the declaration when it names the account being spent
+//! (`own_account_path`) or when the output does not open under the declared
+//! account's keys, and accepts a zero-valued output that does. Declaring only
+//! nonzero outputs that are not change is this crate's rule, not the app's.
+//!
+//! An app that predates a tag refuses the longer packet; which tags a
+//! connected app reads is [`crate::limits::DeviceCaps::account_extension`]
+//! and [`crate::limits::DeviceCaps::user_address_extension`].
 
 use alloc::vec::Vec;
 

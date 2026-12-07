@@ -164,8 +164,9 @@ pub enum PlanError {
     /// The device refuses it at the header (`BranchId::try_from` in
     /// `parse_global`, `src/parser/pczt/common.rs` @ `22dc385`) and the `pczt`
     /// extractor refuses it in the return path (`UnknownConsensusBranchId`).
-    /// The device's set is smaller: every known app also refuses NU7, which
-    /// this crate's `zcash_protocol` knows; that refusal is
+    /// An app before v3.10.0 also refuses NU7, which this crate's
+    /// `zcash_protocol` knows ([`crate::limits::DeviceBounds::nu7_branch`]);
+    /// that refusal is
     /// [`crate::limits::LimitViolation::BranchIdUnsupportedByDevice`].
     UnknownBranchId {
         /// The value in the PCZT.
