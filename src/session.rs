@@ -189,9 +189,11 @@ pub struct SessionParams {
     /// known set, so a plan that passes is one every known app would take —
     /// and [`DeviceBounds::MOST_PERMISSIVE`].
     ///
-    /// It selects record bounds and nothing else. The session's first command
-    /// still reads the connected device's version and refuses to continue
-    /// unless it derives the session's [`DeviceCaps`]
+    /// It selects record bounds, and which output extensions such an app is
+    /// sent ([`DeviceBounds::declared_accounts`],
+    /// [`DeviceBounds::user_address_extension`]), and nothing else. The
+    /// session's first command still reads the connected device's version
+    /// and refuses to continue unless it derives the session's [`DeviceCaps`]
     /// ([`SessionError::CapsMismatch`]), and every other rule — the instruction
     /// gating, the field shapes, the review budgets — is unchanged.
     pub(crate) unknown_version_bounds: Option<DeviceBounds>,

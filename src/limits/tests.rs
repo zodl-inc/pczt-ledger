@@ -316,12 +316,17 @@ fn the_fallback_bounds_bracket_every_real_set() {
         strictest.hashed_memo_review(),
         real.iter().all(DeviceBounds::hashed_memo_review)
     );
-    // Likewise a branch, the change split, and the review of a zero-valued
+    // Likewise a branch, the change split, the user address extension, and
+    // the review of a zero-valued
     // output (reviewing it is the stricter answer: it takes a displayed slot).
     type Flag = (&'static str, fn(&DeviceBounds) -> bool);
-    let permissive_when_true: [Flag; 2] = [
+    let permissive_when_true: [Flag; 3] = [
         ("NU7 branch", DeviceBounds::nu7_branch),
         ("change split", DeviceBounds::split_change),
+        (
+            "user address extension",
+            DeviceBounds::user_address_extension,
+        ),
     ];
     for (what, flag) in permissive_when_true {
         assert_eq!(flag(&most), real.iter().any(flag), "{what}");
@@ -920,5 +925,29 @@ fn an_unread_extension_is_refused_by_name() {
             tag: OUTPUT_EXTENSION_USER_ADDRESS,
             version: (3, 10, 0),
         }]
+    );
+}
+
+/// A version above the pin, for which no bounds set is chosen.
+const ABOVE_PIN: (u8, u8, u8) = (3, 12, 0);
+
+/// An app above the pin reads both tags by its caps, and is sent what the
+/// caller's choice of set lets through: nothing under the strictest set, both
+/// under the most permissive.
+#[test]
+fn an_app_above_the_pin_is_sent_the_extensions_the_chosen_set_allows() {
+    let caps = DeviceCaps::from_version(ABOVE_PIN.0, ABOVE_PIN.1, ABOVE_PIN.2);
+    assert_eq!(caps.bounds(), None);
+    assert!(caps.account_extension() && caps.user_address_extension());
+
+    let mut plan = plan_with_both_extensions();
+    fit_extensions_to_device(&mut plan, &caps, &DeviceBounds::MOST_RESTRICTIVE);
+    assert_eq!(extension_tags(&plan), (None, false));
+
+    let mut plan = plan_with_both_extensions();
+    fit_extensions_to_device(&mut plan, &caps, &DeviceBounds::MOST_PERMISSIVE);
+    assert_eq!(
+        extension_tags(&plan),
+        (Some(OUTPUT_EXTENSION_ACCOUNT), true)
     );
 }

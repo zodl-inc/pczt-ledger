@@ -14,7 +14,8 @@ and this library adheres to Rust's notion of
   MAX_TRANSPARENT_CHANGE_OUTPUTS, MAX_DECLARED_ACCOUNTS}`
 - `pczt_ledger::limits::DeviceBounds::{V3_10_0, V3_11_1}`
 - `pczt_ledger::limits::DeviceBounds::{retained_shielded_outputs, declared_accounts,
-  zero_valued_outputs_reviewed, zero_valued_outputs_fill_review, split_change}`
+  user_address_extension, zero_valued_outputs_reviewed, zero_valued_outputs_fill_review,
+  split_change}`
 - `pczt_ledger::limits::DeviceCaps::{account_extension, user_address_extension}`
 - `pczt_ledger::limits::LimitViolation::{TransparentAndShieldedChange,
   TooManyRetainedShieldedOutputs, TooManyRevealedChangeOutputs}`
@@ -60,7 +61,8 @@ and this library adheres to Rust's notion of
   (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
   displayed, nonzero output is sent as the user address output extension, on a shielded output
   only when the plan is built with the account's viewing keys, which rule out change; a session
-  removes it for an app older than v3.11.0. `validate_against_caps` refuses an extension the app does not
+  removes it for an app older than v3.11.0, and for a version above the pin held to a set without
+  `DeviceBounds::user_address_extension` (`MOST_RESTRICTIVE`). `validate_against_caps` refuses an extension the app does not
   read.
 - With `AccountViewingKeys::with_other_accounts`, a nonzero shielded output that is not change and
   opens under one of the listed accounts is sent with the destination-account output extension to

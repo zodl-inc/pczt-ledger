@@ -234,6 +234,15 @@ pub struct DeviceBounds {
     /// transaction may declare outputs to (output extension tag `0x01`), or
     /// zero for an app that does not read the extension.
     pub(crate) declared_accounts: usize,
+    /// Whether the user address output extension (tag `0x02`) may be sent to
+    /// an app that reads it ([`DeviceCaps::user_address_extension`]).
+    ///
+    /// `false` on the sets of apps that predate the extension, `true` on the
+    /// sets from v3.10.0, whose apps the caps tell apart. For a version this
+    /// crate has not been checked against it is the caller's choice of set:
+    /// [`DeviceBounds::MOST_RESTRICTIVE`] sends no extension the crate has not
+    /// read that app's parser for, [`DeviceBounds::MOST_PERMISSIVE`] sends it.
+    pub(crate) user_address_extension: bool,
     /// Whether the app reviews a zero-valued shielded output that its account's
     /// outgoing viewing key opens.
     ///
@@ -338,6 +347,12 @@ impl DeviceBounds {
         self.declared_accounts
     }
 
+    /// Whether the user address output extension may be sent to an app that
+    /// reads it; `false` on [`DeviceBounds::MOST_RESTRICTIVE`].
+    pub const fn user_address_extension(&self) -> bool {
+        self.user_address_extension
+    }
+
     /// Whether the app reviews a zero-valued shielded output its account's
     /// outgoing viewing key opens; `false` from v3.11.1, which treats every
     /// zero-valued output as a dummy.
@@ -385,6 +400,7 @@ impl DeviceBounds {
         nu7_branch: false,
         retained_shielded_outputs: None,
         declared_accounts: 0,
+        user_address_extension: false,
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: true,
         split_change: false,
@@ -413,6 +429,7 @@ impl DeviceBounds {
         nu7_branch: false,
         retained_shielded_outputs: None,
         declared_accounts: 0,
+        user_address_extension: false,
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: true,
         split_change: false,
@@ -437,6 +454,7 @@ impl DeviceBounds {
         nu7_branch: false,
         retained_shielded_outputs: None,
         declared_accounts: 0,
+        user_address_extension: false,
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: true,
         split_change: false,
@@ -463,6 +481,7 @@ impl DeviceBounds {
         nu7_branch: true,
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: MAX_DECLARED_ACCOUNTS,
+        user_address_extension: true,
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: true,
         split_change: true,
@@ -485,6 +504,7 @@ impl DeviceBounds {
         nu7_branch: true,
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: MAX_DECLARED_ACCOUNTS,
+        user_address_extension: true,
         zero_valued_outputs_reviewed: false,
         zero_valued_outputs_fill_review: false,
         split_change: true,
@@ -507,7 +527,8 @@ impl DeviceBounds {
     /// This is one of the two sets a caller chooses between for an app version
     /// this crate has not been checked against, which
     /// [`DeviceBounds::for_caps`] declines to choose for it; the other is
-    /// [`DeviceBounds::MOST_PERMISSIVE`].
+    /// [`DeviceBounds::MOST_PERMISSIVE`]. Such an app is sent no output
+    /// extension under it: it declares no account and sends no user address.
     pub const MOST_RESTRICTIVE: DeviceBounds = DeviceBounds {
         transparent_inputs: 10,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
@@ -520,6 +541,7 @@ impl DeviceBounds {
         nu7_branch: false,
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: 0,
+        user_address_extension: false,
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: false,
         split_change: false,
@@ -542,7 +564,7 @@ impl DeviceBounds {
     /// It is also the other of the two sets a caller chooses between for an
     /// app version this crate has not been checked against — see
     /// [`DeviceBounds::MOST_RESTRICTIVE`], which is the conservative one of the
-    /// two.
+    /// two. Such an app is sent every output extension its caps read.
     pub const MOST_PERMISSIVE: DeviceBounds = DeviceBounds {
         transparent_inputs: 32,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
@@ -555,6 +577,7 @@ impl DeviceBounds {
         nu7_branch: true,
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: MAX_DECLARED_ACCOUNTS,
+        user_address_extension: true,
         zero_valued_outputs_reviewed: false,
         zero_valued_outputs_fill_review: true,
         split_change: true,
@@ -835,6 +858,10 @@ impl DeviceCaps {
     /// Whether the app reads the destination-account output extension (tag
     /// `0x01`), from v3.10.0. An app that predates it refuses the longer output
     /// packet with `IncorrectData`.
+    ///
+    /// Derived from the version alone, so a version above [`FIRMWARE_PIN`]
+    /// reports it too; whether such an app is sent the extension is the
+    /// bounds set's answer ([`DeviceBounds::declared_accounts`]).
     pub const fn account_extension(&self) -> bool {
         self.account_extension
     }
@@ -844,6 +871,10 @@ impl DeviceCaps {
     /// app from v3.11.0 shown a displayed shielded output without it warns
     /// that the address cannot be checked; an older app refuses the longer
     /// output packet with `IncorrectData`.
+    ///
+    /// Derived from the version alone, so a version above [`FIRMWARE_PIN`]
+    /// reports it too; whether such an app is sent the extension is the
+    /// bounds set's answer ([`DeviceBounds::user_address_extension`]).
     pub const fn user_address_extension(&self) -> bool {
         self.user_address_extension
     }
@@ -2005,8 +2036,22 @@ fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize,
         ))
 }
 
-/// Removes every output extension the connected app does not read, and the
-/// destination-account extension under bounds that declare no account.
+/// Whether an output extension with this tag is sent to an app with these
+/// caps held to these bounds: the app must read it, and the bounds must let it
+/// be sent.
+fn extension_delivered(tag: u8, caps: &DeviceCaps, bounds: &DeviceBounds) -> bool {
+    extension_supported(tag, caps)
+        && match tag {
+            OUTPUT_EXTENSION_ACCOUNT => bounds.declared_accounts > 0,
+            OUTPUT_EXTENSION_USER_ADDRESS => bounds.user_address_extension,
+            _ => false,
+        }
+}
+
+/// Removes every output extension the connected app does not read, the
+/// destination-account extension under bounds that declare no account, and
+/// the user address extension under bounds that send none
+/// ([`DeviceBounds::user_address_extension`]).
 ///
 /// An extension changes only what the device shows, never what it signs, so
 /// an older app is sent the plain record and reviews the output as it always
@@ -2015,7 +2060,7 @@ fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize,
 /// such an app cannot review; [`crate::plan::validate_plan`] refuses it
 /// ([`LimitViolation::DeclaredOutputUnreadable`]).
 pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds: &DeviceBounds) {
-    if !caps.user_address_extension {
+    if !extension_delivered(OUTPUT_EXTENSION_USER_ADDRESS, caps, bounds) {
         for output in &mut plan.transparent_outputs {
             output.user_address = None;
         }
@@ -2023,10 +2068,7 @@ pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds
     let fit = |actions: &mut [ShieldedActionRecord]| {
         for action in actions {
             if let Some(extension) = &action.extension {
-                let kept = extension_supported(extension.tag(), caps)
-                    && (extension.tag() != OUTPUT_EXTENSION_ACCOUNT
-                        || bounds.declared_accounts > 0);
-                if !kept {
+                if !extension_delivered(extension.tag(), caps, bounds) {
                     action.extension = None;
                 }
             }
