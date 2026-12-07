@@ -192,8 +192,8 @@ pub enum OtherAccountError {
     /// The index is above [`MAX_DECLARED_ACCOUNT_INDEX`], which the app refuses
     /// in a destination-account extension.
     IndexAboveMaximum {
-        /// The refused index.
-        account: u32,
+        /// The refused account.
+        account: zip32::AccountId,
     },
 }
 
@@ -202,8 +202,9 @@ impl core::fmt::Display for OtherAccountError {
         match self {
             OtherAccountError::IndexAboveMaximum { account } => write!(
                 f,
-                "account {account} is above {MAX_DECLARED_ACCOUNT_INDEX}, the highest account \
-                 the device accepts as an output's destination"
+                "account {} is above {MAX_DECLARED_ACCOUNT_INDEX}, the highest account the device \
+                 accepts as an output's destination",
+                u32::from(*account)
             ),
         }
     }
@@ -219,9 +220,8 @@ impl OtherAccount {
     /// [`OtherAccountError::IndexAboveMaximum`] for an index above
     /// [`MAX_DECLARED_ACCOUNT_INDEX`].
     pub fn new(account: zip32::AccountId, fvk: FullViewingKey) -> Result<Self, OtherAccountError> {
-        let index = u32::from(account);
-        if index > MAX_DECLARED_ACCOUNT_INDEX {
-            return Err(OtherAccountError::IndexAboveMaximum { account: index });
+        if u32::from(account) > MAX_DECLARED_ACCOUNT_INDEX {
+            return Err(OtherAccountError::IndexAboveMaximum { account });
         }
         let ivks = [Scope::Internal, Scope::External]
             .map(|scope| PreparedIncomingViewingKey::new(&fvk.to_ivk(scope)));

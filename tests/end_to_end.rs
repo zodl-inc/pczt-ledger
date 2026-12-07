@@ -9694,7 +9694,7 @@ mod destination_account_extension {
             vec![LedgerViolation::Plan(PlanError::DeclaredAccountIsSpent {
                 section: Section::Orchard,
                 index,
-                account: u32::from(account()),
+                account: account(),
             })]
         );
     }

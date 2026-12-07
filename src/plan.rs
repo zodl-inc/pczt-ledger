@@ -445,7 +445,7 @@ pub enum PlanError {
         /// Index of the action.
         index: usize,
         /// The account.
-        account: u32,
+        account: zip32::AccountId,
     },
     /// An output's ZIP 374 `user_address`, which a Signer must confirm
     /// contains the receiver the output pays, is refused.
@@ -672,8 +672,9 @@ impl core::fmt::Display for PlanError {
                 account,
             } => write!(
                 f,
-                "{section} {index} pays account {account}, which was supplied as another account of \
-                 the seed but is the account being spent"
+                "{section} {index} pays account {}, which was supplied as another account of the \
+                 seed but is the account being spent",
+                u32::from(*account)
             ),
             PlanError::UserAddressRefused {
                 section,
@@ -2169,7 +2170,7 @@ fn convert_bundle(
                 return Err(PlanError::DeclaredAccountIsSpent {
                     section,
                     index,
-                    account: index_of,
+                    account,
                 });
             }
             // An app that predates the extension is sent the plain record and

@@ -34,11 +34,12 @@ fn an_account_above_the_device_bound_cannot_be_declared() {
     let at = |n: u32| {
         super::OtherAccount::new(zip32::AccountId::try_from(n).expect("valid"), fvk.clone())
     };
+    let above = crate::apdu::encode::MAX_DECLARED_ACCOUNT_INDEX + 1;
     assert!(at(crate::apdu::encode::MAX_DECLARED_ACCOUNT_INDEX).is_ok());
     assert_eq!(
-        at(crate::apdu::encode::MAX_DECLARED_ACCOUNT_INDEX + 1).err(),
+        at(above).err(),
         Some(super::OtherAccountError::IndexAboveMaximum {
-            account: crate::apdu::encode::MAX_DECLARED_ACCOUNT_INDEX + 1
+            account: zip32::AccountId::try_from(above).expect("valid")
         })
     );
 }

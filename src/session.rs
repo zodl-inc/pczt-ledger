@@ -578,7 +578,8 @@ pub enum SessionError {
     /// [`AccountId`] — and refused before the first APDU rather than sent
     /// unannounced.
     DeclaredAccountOutOfRange {
-        /// The declared index.
+        /// The declared index, as the wire carries it: raw, because it is the
+        /// value that is not a ZIP 32 account index.
         account: u32,
     },
     /// The user declined on the device (`0x6985`, `AppSW::Deny`).
