@@ -82,6 +82,9 @@ and this library adheres to Rust's notion of
   before each packet that raises a prompt (each account check, then the review), where they took
   `on_review: FnMut()`, called before the review packet only. Migrate `|| notify()` to
   `|_| notify()`, or match on the action.
+- `viewing::AccountViewingKeys` equality now compares the full viewing key and the ordered list of
+  other accounts (`AccountViewingKeys::other_accounts`), where it compared the full viewing key
+  only: two keys over the same full viewing key with different other accounts are now unequal.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

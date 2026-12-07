@@ -276,8 +276,9 @@ impl core::fmt::Debug for AccountViewingKeys {
     }
 }
 
-/// Two wrappers are equal exactly when they wrap the same full viewing key;
-/// the prepared incoming viewing key is derived from it.
+/// Two wrappers are equal exactly when they wrap the same full viewing key and
+/// the same other accounts in the same order; the prepared incoming viewing
+/// key is derived from the full viewing key.
 impl PartialEq for AccountViewingKeys {
     fn eq(&self, other: &Self) -> bool {
         self.fvk == other.fvk && self.other_accounts == other.other_accounts

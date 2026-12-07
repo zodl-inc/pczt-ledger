@@ -1,3 +1,5 @@
+use alloc::vec;
+
 use super::*;
 
 use orchard::keys::SpendingKey;
@@ -41,5 +43,32 @@ fn an_account_above_the_device_bound_cannot_be_declared() {
         Some(super::OtherAccountError::IndexAboveMaximum {
             account: zip32::AccountId::try_from(above).expect("valid")
         })
+    );
+}
+
+/// Equality covers the other accounts, in order, as well as the account's own
+/// full viewing key.
+#[test]
+fn keys_are_equal_only_with_the_same_other_accounts_in_order() {
+    let fvk = |seed: u8| {
+        FullViewingKey::from(&SpendingKey::from_bytes([seed; 32]).expect("valid spending key"))
+    };
+    let other = |n: u32, seed: u8| {
+        OtherAccount::new(zip32::AccountId::try_from(n).expect("valid"), fvk(seed))
+            .expect("within the bound")
+    };
+    let keys = |others: Vec<OtherAccount>| {
+        AccountViewingKeys::from_orchard_fvk(fvk(0)).with_other_accounts(others)
+    };
+
+    assert_eq!(keys(vec![other(1, 1)]), keys(vec![other(1, 1)]));
+    assert_ne!(keys(vec![]), keys(vec![other(1, 1)]));
+    assert_ne!(
+        keys(vec![other(1, 1), other(2, 2)]),
+        keys(vec![other(2, 2), other(1, 1)])
+    );
+    assert_ne!(
+        AccountViewingKeys::from_orchard_fvk(fvk(0)),
+        AccountViewingKeys::from_orchard_fvk(fvk(1))
     );
 }
