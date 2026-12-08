@@ -650,9 +650,24 @@ impl TransparentOutputRecord {
     /// built for [`PaidOutputKind::Shielded`], or emptied by
     /// [`Zeroize`] since they were built.
     pub fn with_user_address(
-        self,
+        mut self,
         receivers: UserAddressReceivers,
     ) -> Result<Self, TransparentUserAddressError> {
+        self.attach_user_address(receivers)?;
+        Ok(self)
+    }
+
+    /// [`TransparentOutputRecord::with_user_address`] in place: on an error
+    /// the record is left as it was and the receivers are dropped, which
+    /// wipes them.
+    ///
+    /// # Errors
+    ///
+    /// As [`TransparentOutputRecord::with_user_address`].
+    pub(crate) fn attach_user_address(
+        &mut self,
+        receivers: UserAddressReceivers,
+    ) -> Result<(), TransparentUserAddressError> {
         if self.derivation.is_some() {
             return Err(TransparentUserAddressError::ChangeOutput);
         }
@@ -662,10 +677,8 @@ impl TransparentOutputRecord {
         if receivers.kind() != PaidOutputKind::Transparent || receivers.receivers().is_empty() {
             return Err(TransparentUserAddressError::NotForTransparentOutput);
         }
-        Ok(TransparentOutputRecord {
-            user_address: Some(receivers),
-            ..self
-        })
+        self.user_address = Some(receivers);
+        Ok(())
     }
 
     /// The user address extension, if one is attached.

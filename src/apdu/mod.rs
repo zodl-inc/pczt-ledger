@@ -385,7 +385,7 @@ pub fn chunk_bytes(data: &[u8]) -> Vec<&[u8]> {
 /// this crate builds is empty: every group opens with a `CompactSize` or a
 /// fixed field.
 pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    pack_groups_marking_ends(groups).0
+    pack(groups, None)
 }
 
 /// [`pack_groups`], with the index of the packet that ends each group, in
@@ -394,19 +394,29 @@ pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// The device parses a group once its last packet is in, so a prompt raised
 /// while parsing the group holds back that packet's reply.
 pub(crate) fn pack_groups_marking_ends(groups: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<usize>) {
-    let mut packets = Vec::new();
     let mut ends = Vec::with_capacity(groups.len());
+    let packets = pack(groups, Some(&mut ends));
+    (packets, ends)
+}
+
+/// [`pack_groups`], pushing the index of the packet that ends each group onto
+/// `ends` when the caller wants them.
+fn pack(groups: &[Vec<u8>], mut ends: Option<&mut Vec<usize>>) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
     for group in groups {
         for chunk in chunk_bytes(group) {
             packets.push(chunk.to_vec());
         }
-        // `chunk_bytes` yields at least one chunk, so a packet was just pushed.
-        ends.push(packets.len() - 1);
+        if let Some(ends) = ends.as_mut() {
+            // `chunk_bytes` yields at least one chunk, so a packet was just
+            // pushed.
+            ends.push(packets.len() - 1);
+        }
     }
     if packets.is_empty() {
         packets.push(Vec::new());
     }
-    (packets, ends)
+    packets
 }
 
 /// Assigns the P1 sequence and the [`Finish`] P2 marker over packed groups.
@@ -422,7 +432,7 @@ pub(crate) fn pack_groups_marking_ends(groups: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec
 /// transparent commands ignore P2 and the crate's encoders pass
 /// [`Finish::Continue`] for them.
 pub fn chunk_command(ins: Ins, groups: &[Vec<u8>], finish: Finish) -> Vec<Apdu> {
-    chunk_command_marking_ends(ins, groups, finish).0
+    sequence_packets(ins, pack_groups(groups), finish)
 }
 
 /// [`chunk_command`], with the index of the APDU that ends each group, as
@@ -433,9 +443,14 @@ pub(crate) fn chunk_command_marking_ends(
     finish: Finish,
 ) -> (Vec<Apdu>, Vec<usize>) {
     let (packets, ends) = pack_groups_marking_ends(groups);
-    let total = packets.len();
+    (sequence_packets(ins, packets, finish), ends)
+}
 
-    let apdus = packets
+/// The APDUs of one command from its packed packets, with the P1 sequence
+/// and the [`Finish`] marker [`chunk_command`] documents.
+fn sequence_packets(ins: Ins, packets: Vec<Vec<u8>>, finish: Finish) -> Vec<Apdu> {
+    let total = packets.len();
+    packets
         .into_iter()
         .enumerate()
         .map(|(i, data)| {
@@ -450,8 +465,7 @@ pub(crate) fn chunk_command_marking_ends(
             };
             Apdu::new(ins, p1, finish.p2_for(i, total), data)
         })
-        .collect();
-    (apdus, ends)
+        .collect()
 }
 
 /// How many consecutive `0x6901` replies to one command a pump tolerates.

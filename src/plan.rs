@@ -1711,27 +1711,25 @@ pub fn build_plan_with_keys(
                         return Err(refused(UserAddressRefusal::UnknownNetwork))
                     }
                 };
-                let record = TransparentOutputRecord::new(
+                let mut record = TransparentOutputRecord::new(
                     *wire.value(),
                     wire.script_pubkey().clone(),
                     derivation,
                 );
                 // A zero-valued output pays no one, so it shows no address;
                 // `validate_records` refuses it in any case.
-                let record = match user_address.filter(|_| *wire.value() != 0) {
-                    None => record,
-                    // The constructor owns the rule that change, marked by
-                    // its derivation, carries no user address: the app reads
-                    // no extension after a derivation. Refused there, the
-                    // output goes out as the plain record.
-                    Some(receivers) => match record.clone().with_user_address(receivers) {
-                        Ok(with_address) => with_address,
-                        Err(TransparentUserAddressError::ChangeOutput) => record,
+                if let Some(receivers) = user_address.filter(|_| *wire.value() != 0) {
+                    // The record owns the rule that change, marked by its
+                    // derivation, carries no user address: the app reads no
+                    // extension after a derivation. Refused there, the output
+                    // goes out as the plain record.
+                    match record.attach_user_address(receivers) {
+                        Ok(()) | Err(TransparentUserAddressError::ChangeOutput) => {}
                         // Not reached: the receivers were checked against the
                         // transparent receiver this output pays.
-                        Err(TransparentUserAddressError::NotForTransparentOutput) => record,
-                    },
-                };
+                        Err(TransparentUserAddressError::NotForTransparentOutput) => {}
+                    }
+                }
                 transparent_outputs.push(record);
             }
 
