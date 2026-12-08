@@ -1206,23 +1206,37 @@ pub enum LimitViolation {
         /// The value in the PCZT.
         got: u32,
     },
-    /// The transaction carries more change outputs than the connected app
-    /// accepts, [`DeviceBounds::change_outputs`], which it refuses mid-stream
-    /// with `"Multiple change outputs detected"` at the first one past the
-    /// limit — before the review, so nothing is approved, but after every
-    /// record before it has been streamed, and as a bare `IncorrectData` the
-    /// host cannot tell from any other parse failure.
+    /// The transaction carries more change outputs than the connected app's
+    /// limit allows, counted over the outputs that limit covers.
     ///
-    /// Before v3.10.0 the limit is one, for the whole transaction across every
-    /// pool. From v3.10.0 transparent change is limited to
-    /// [`MAX_TRANSPARENT_CHANGE_OUTPUTS`] by the app, and shielded change to
-    /// [`MAX_SPLIT_CHANGE_OUTPUTS`] by host policy: that app bounds shielded
-    /// change only through [`DeviceBounds::retained_shielded_outputs`], and
-    /// accepts a sixth note when no shielded recipient is displayed. A wallet
-    /// whose note-management policy splits change across several notes
-    /// produces this, and has to build with no more change notes than the
-    /// limit; reading [`DeviceBounds::change_outputs`] before building is how
-    /// it avoids the refusal altogether.
+    /// Before v3.10.0, under bounds without [`DeviceBounds::split_change`],
+    /// the limit is one, [`DeviceBounds::change_outputs`], for the whole
+    /// transaction across every pool, and the app refuses the
+    /// second change output it meets mid-stream with `"Multiple change outputs
+    /// detected"` — before the review, so nothing is approved, but after every
+    /// record before it has been streamed, and as a bare `IncorrectData` the
+    /// host cannot tell from any other parse failure. `got` then counts the
+    /// change of every pool that could be counted.
+    ///
+    /// From v3.10.0, under bounds with [`DeviceBounds::split_change`], each
+    /// pool is counted on its own, and this is raised once per pool over its
+    /// limit:
+    ///
+    /// - transparent change, limited to [`MAX_TRANSPARENT_CHANGE_OUTPUTS`] by
+    ///   the app, which refuses the second one mid-stream with the same
+    ///   message. `got` counts transparent change alone, so `shielded` is
+    ///   `Some(0)`;
+    /// - shielded change, limited to [`DeviceBounds::change_outputs`],
+    ///   [`MAX_SPLIT_CHANGE_OUTPUTS`], by host policy: the app bounds change
+    ///   notes only together with the displayed outputs, by
+    ///   [`DeviceBounds::retained_shielded_outputs`], and accepts a sixth note
+    ///   when no shielded recipient is displayed. `got` counts shielded change
+    ///   alone, so `shielded` is `Some(got)`.
+    ///
+    /// A wallet whose note-management policy splits change across several
+    /// notes produces this, and has to build with no more change notes than
+    /// the limit; reading [`DeviceBounds::change_outputs`] before building is
+    /// how it avoids the refusal altogether.
     ///
     /// The transparent half needs no key: an output is change to the device
     /// exactly when it carries a `bip32_derivation`, which is in the plan
@@ -1231,18 +1245,20 @@ pub enum LimitViolation {
     /// classified from another's derivation). The
     /// shielded half is counted only for a plan built with the account's
     /// viewing keys — without them the host cannot tell a shielded change
-    /// output from a payment — so `shielded` is `None` for a plan built
-    /// without them, and `got` then counts transparent change alone. A refusal
-    /// raised without keys is one the device would make too; the keys only
-    /// let it be raised for shielded change as well. See
-    /// [`crate::plan::Plan::shielded_change_outputs`].
+    /// output from a payment — so a refusal raised without keys is one the
+    /// device would make too; the keys only let it be raised for shielded
+    /// change as well. See [`crate::plan::Plan::shielded_change_outputs`].
     TooManyChangeOutputs {
-        /// Change outputs found, across every pool that could be counted.
+        /// Change outputs counted against `max`: across every pool without
+        /// [`DeviceBounds::split_change`], and in the one pool over its limit
+        /// with it.
         got: usize,
-        /// The connected app's limit.
+        /// The limit `got` is held to.
         max: usize,
-        /// How many of those are shielded, or `None` when the plan was built
-        /// without viewing keys and shielded change could not be counted.
+        /// How many of `got` are shielded. `None` only without
+        /// [`DeviceBounds::split_change`], for a plan built without viewing
+        /// keys: `got` then counts transparent change alone, because shielded
+        /// change could not be counted.
         shielded: Option<usize>,
     },
     /// A transparent change output beside a shielded change note, which an
@@ -1613,20 +1629,31 @@ impl core::fmt::Display for LimitViolation {
                  as a third-party recipient. Rebuild the transaction with a single change output"
             ),
             LimitViolation::TooManyChangeOutputs { got, max, shielded } => {
-                write!(f, "this transaction has {got} change output(s) (")?;
                 match shielded {
-                    Some(shielded) => write!(f, "{shielded} shielded")?,
                     None => write!(
                         f,
-                        "all transparent; shielded change was not counted, since no viewing \
-                         keys were supplied"
+                        "this transaction has {got} transparent change output(s); shielded change \
+                         was not counted, since no viewing keys were supplied"
+                    )?,
+                    Some(0) => {
+                        write!(f, "this transaction has {got} transparent change output(s)")?
+                    }
+                    Some(shielded) if shielded == got => {
+                        write!(f, "this transaction has {got} shielded change output(s)")?
+                    }
+                    Some(shielded) => write!(
+                        f,
+                        "this transaction has {got} change output(s), {shielded} of them shielded"
                     )?,
                 }
                 write!(
                     f,
-                    "), and the connected app accepts at most {max} across all pools; it refuses \
-                     the next one mid-stream with \"Multiple change outputs detected\". Build the \
-                     transaction with at most {max} change output(s)."
+                    ", and at most {max} are allowed for the connected app. An app before v3.10.0 \
+                     accepts one change output across all pools, and an app from v3.10.0 one \
+                     transparent change output, refusing the next one mid-stream with \"Multiple \
+                     change outputs detected\"; shielded change split across notes on an app from \
+                     v3.10.0 is held to this crate's limit, below what the app's retained-output \
+                     budget holds. Build the transaction with at most {max} such change output(s)."
                 )
             }
             LimitViolation::TransparentAndShieldedChange { shielded } => write!(

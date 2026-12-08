@@ -942,11 +942,12 @@ pub struct Plan {
     /// leaves [`Self::displayed_shielded_outputs`] a count over the nonzero
     /// outputs rather than the device's own.
     ///
-    /// The device limits the change outputs in a transaction, across the
-    /// shielded pools and the transparent one together
-    /// ([`crate::limits::DeviceBounds::change_outputs`], one on every known
-    /// version). That is checked in [`validate_plan`], which is the only place
-    /// that can see the transparent half as well.
+    /// The change outputs in a transaction are limited across the shielded
+    /// pools and the transparent one together before v3.10.0, and per pool
+    /// from it ([`crate::limits::DeviceBounds::change_outputs`],
+    /// [`crate::limits::LimitViolation::TooManyChangeOutputs`]). That is
+    /// checked in [`validate_plan`], which is the only place that can see the
+    /// transparent half as well.
     pub(crate) shielded_change_outputs: Option<usize>,
     /// The memo of every displayed shielded output, classified the way the
     /// device's `memo_display` classifies it, in the order the device meets
@@ -1263,11 +1264,13 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         // with the transparent one: transparent change is one output, never
         // beside a shielded change note, and shielded change may be split up
         // to the bound.
+        // `got` counts transparent change alone here, so none of it is
+        // shielded, whether or not shielded change could be counted.
         if transparent > MAX_TRANSPARENT_CHANGE_OUTPUTS {
             out.push(LimitViolation::TooManyChangeOutputs {
                 got: transparent,
                 max: MAX_TRANSPARENT_CHANGE_OUTPUTS,
-                shielded,
+                shielded: Some(0),
             });
         }
         if let Some(shielded_count) = shielded {

@@ -319,9 +319,40 @@ fn a_split_set_refuses_a_second_transparent_change_output() {
         vec![LimitViolation::TooManyChangeOutputs {
             got: MAX_TRANSPARENT_CHANGE_OUTPUTS + 1,
             max: MAX_TRANSPARENT_CHANGE_OUTPUTS,
-            shielded: None,
+            shielded: Some(0),
         }]
     );
+}
+
+/// The transparent count of a set that splits change holds no shielded
+/// change, whatever the plan's shielded change: with keys and change notes
+/// beside two transparent change outputs, the transparent violation reports
+/// none of its count as shielded, and its message counts transparent change.
+#[test]
+fn a_split_sets_transparent_change_count_holds_no_shielded_change() {
+    let change = || TransparentOutputRecord {
+        user_address: None,
+        value: 1,
+        script_pubkey: p2pkh_script(),
+        derivation: Some(transparent_derivation()),
+    };
+    let plan = crate::plan::Plan {
+        shielded_change_outputs: Some(MAX_SPLIT_CHANGE_OUTPUTS),
+        ..v5_plan_with_outputs(vec![change(), change()])
+    };
+    let errs = validate_plan(&plan, &DeviceBounds::V3_11_1).unwrap_err();
+    let transparent = LimitViolation::TooManyChangeOutputs {
+        got: MAX_TRANSPARENT_CHANGE_OUTPUTS + 1,
+        max: MAX_TRANSPARENT_CHANGE_OUTPUTS,
+        shielded: Some(0),
+    };
+    assert!(errs.contains(&transparent), "{errs:?}");
+    let shown = transparent.to_string();
+    assert!(
+        shown.contains("transparent change output(s), and at most"),
+        "{shown}"
+    );
+    assert!(!shown.contains("of them shielded"), "{shown}");
 }
 
 /// A long text memo on a zero-valued output fills the memo budget of an app

@@ -57,6 +57,11 @@ and this library adheres to Rust's notion of
   its change fit the displayed budget. Under `zero_valued_outputs_reviewed == false`, zero-valued
   outputs no longer count against the displayed budget or the memo budget, and a zero-valued note
   to the account's internal scope no longer counts as shielded change.
+- `limits::LimitViolation::TooManyChangeOutputs` raised by `validate_plan` for transparent change
+  under a set with `split_change` now reports `shielded: Some(0)`, where it reported the plan's
+  shielded change count (`None` without viewing keys); `shielded` counts the shielded outputs among
+  `got`. Its `Display` now names the pool it counted and says which limit applies, where it said
+  the app accepts at most `max` across all pools and refuses the next one mid-stream.
 - An output's ZIP 374 `user_address` is now checked: an address that is not a Zcash address, is
   for another network, or does not contain the receiver the output pays is refused
   (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
