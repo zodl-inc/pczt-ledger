@@ -253,22 +253,41 @@ impl OtherAccount {
         bundle_version: BundleVersion,
     ) -> Result<Option<[u8; MEMO_SIZE]>, UnsupportedBundleVersion> {
         let output = action.output();
-        let (Some(declared_recipient), Some(declared_value)) = (output.recipient(), output.value())
-        else {
+        if output.recipient().is_none() || output.value().is_none() {
             return Ok(None);
-        };
+        }
         for ivk in &self.ivks {
             if let Some((note, recipient, memo)) =
                 action.decrypt_output_with_ivk(ivk, bundle_version)?
             {
-                let same_value = note.value().inner().ct_eq(&declared_value.inner());
-                let same_recipient = recipient.to_raw_address_bytes()[..]
-                    .ct_eq(&declared_recipient.to_raw_address_bytes()[..]);
-                return Ok(bool::from(same_value & same_recipient).then_some(memo));
+                return Ok(is_declared_note(output, &note, &recipient).then_some(memo));
             }
         }
         Ok(None)
     }
+}
+
+/// Whether a decrypted note carries the value and recipient the output
+/// declares, which the device requires of every output it opens
+/// (`validate_deciphered_orchard_output`); `false` when the output declares
+/// either one not at all.
+///
+/// A successful decryption binds the note to the action's `cmx` and says
+/// nothing about those two separately transmitted fields. The comparisons are
+/// constant-time: the note comes from a key of the account's.
+fn is_declared_note(
+    output: &orchard::pczt::Output,
+    note: &orchard::Note,
+    recipient: &orchard::Address,
+) -> bool {
+    let (Some(declared_recipient), Some(declared_value)) = (output.recipient(), output.value())
+    else {
+        return false;
+    };
+    let same_value = note.value().inner().ct_eq(&declared_value.inner());
+    let same_recipient =
+        recipient.to_raw_address_bytes()[..].ct_eq(&declared_recipient.to_raw_address_bytes()[..]);
+    bool::from(same_value & same_recipient)
 }
 
 impl core::fmt::Debug for AccountViewingKeys {
@@ -396,15 +415,7 @@ impl AccountViewingKeys {
         else {
             return Ok(false);
         };
-        let output = action.output();
-        let (Some(declared_recipient), Some(declared_value)) = (output.recipient(), output.value())
-        else {
-            return Ok(false);
-        };
-        let same_value = note.value().inner().ct_eq(&declared_value.inner());
-        let same_recipient = recipient.to_raw_address_bytes()[..]
-            .ct_eq(&declared_recipient.to_raw_address_bytes()[..]);
-        Ok(bool::from(same_value & same_recipient))
+        Ok(is_declared_note(action.output(), &note, &recipient))
     }
 
     /// Opens an action's output under this account's **external** outgoing

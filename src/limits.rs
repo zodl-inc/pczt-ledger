@@ -2187,16 +2187,9 @@ pub fn validate_against_caps(
             required: MIN_VERSION_IRONWOOD,
         });
     }
-    for (section, index, tag) in output_extensions(plan) {
-        if !extension_supported(tag, caps) {
-            out.push(LimitViolation::OutputExtensionUnsupported {
-                section,
-                index,
-                tag,
-                version: caps.version,
-            });
-        }
-    }
+    out.extend(undelivered_extensions(plan, caps, |tag| {
+        extension_supported(tag, caps)
+    }));
     if out.is_empty() {
         Ok(())
     } else {
@@ -2211,6 +2204,28 @@ fn extension_supported(tag: u8, caps: &DeviceCaps) -> bool {
         OUTPUT_EXTENSION_USER_ADDRESS => caps.user_address_extension,
         _ => false,
     }
+}
+
+/// An [`LimitViolation::OutputExtensionUnsupported`] for every output
+/// extension in the plan whose tag `delivered` rejects, in stream order; the
+/// one refusal [`validate_against_caps`] and
+/// [`validate_extensions_against_bounds`] both raise, each with its own
+/// answer to which tags reach the app.
+fn undelivered_extensions<'a>(
+    plan: &'a StreamPlan,
+    caps: &'a DeviceCaps,
+    delivered: impl Fn(u8) -> bool + 'a,
+) -> impl Iterator<Item = LimitViolation> + 'a {
+    output_extensions(plan)
+        .filter(move |(_, _, tag)| !delivered(*tag))
+        .map(
+            |(section, index, tag)| LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag,
+                version: caps.version,
+            },
+        )
 }
 
 /// Every output extension of a shielded bundle, as `(section, index, tag)`.
@@ -2314,17 +2329,8 @@ pub(crate) fn validate_extensions_against_bounds(
     bounds: &DeviceBounds,
 ) -> Result<(), Vec<LimitViolation>> {
     let bounds = bounds.for_app(caps);
-    let out: Vec<LimitViolation> = output_extensions(plan)
-        .filter(|(_, _, tag)| !bounds.delivers_extension(*tag))
-        .map(
-            |(section, index, tag)| LimitViolation::OutputExtensionUnsupported {
-                section,
-                index,
-                tag,
-                version: caps.version,
-            },
-        )
-        .collect();
+    let out: Vec<LimitViolation> =
+        undelivered_extensions(plan, caps, |tag| bounds.delivers_extension(tag)).collect();
     if out.is_empty() {
         Ok(())
     } else {
