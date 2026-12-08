@@ -60,8 +60,9 @@ The wallet owns transaction construction, proving, and broadcast.
   therefore build every other shielded output with `OvkPolicy::Sender`. One
   built with `OvkPolicy::Discard`, or under any other outgoing viewing key, is
   refused: before the first APDU when the session has the account's viewing
-  keys (`PlanError::UndecryptableOutput`), and by the device mid-stream when
-  it does not. Only internal-scope outputs are change: an output to one of
+  keys (`PlanError::UndecryptableOutput`), and by the device when it does
+  not: mid-stream by an app up to v3.11.0, and by an app from v3.11.1 at the
+  review, which it answers `Deny`. Only internal-scope outputs are change: an output to one of
   the account's own external addresses is reviewed as a payment, with no
   mark that it is the user's own.
 

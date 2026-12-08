@@ -171,10 +171,16 @@ pub struct SessionParams {
     /// ([`crate::plan::Plan::displayed_memos`]) and the binding of the key
     /// itself to every real spend. `None` refuses some transactions the device
     /// would have taken (split change), and lets shapes through that the
-    /// device refuses mid-stream (a zero-valued output encrypted under the
-    /// account's own OVK, which the host cannot tell from a padding dummy
-    /// without the key; a nonzero output no key opens; memos past the
-    /// retention budget); nothing is ever signed in any of these cases.
+    /// device refuses: a nonzero output no key opens, and memos past the
+    /// retention budget, which an app up to v3.11.0 refuses mid-stream and an
+    /// app from v3.11.1 at the review packet, answered `Deny`
+    /// ([`SessionError::UserRejected`]); and, on an app up to v3.11.0 only, a
+    /// zero-valued output encrypted under the account's own OVK, which the
+    /// host cannot tell from a padding dummy without the key and which that
+    /// app displays, against a budget the host counted without it. An app
+    /// from v3.11.1 settles every zero-valued output by its commitment alone,
+    /// as a dummy, so such an output costs it nothing. Nothing is ever signed
+    /// in any of the refused cases.
     pub(crate) viewing_keys: Option<AccountViewingKeys>,
     /// Which bounds an app version this crate has not been checked against is
     /// held to, if such a device is to be accepted at all.
@@ -819,11 +825,19 @@ impl core::fmt::Display for SessionError {
                      restrictive or the most permissive known set"
                 )
             }
+            SessionError::UserRejected {
+                stage: Stage::Streaming,
+            } => write!(
+                f,
+                "the device answered Deny during {}: the user declined an account check or \
+                 the transaction review, or, at the review on an app from v3.11.1, the app \
+                 refused a transaction it could not verify",
+                Stage::Streaming
+            ),
             SessionError::UserRejected { stage } => {
                 write!(
                     f,
-                    "the device answered Deny during {stage}: the user declined, or the app \
-                     refused a transaction it could not verify"
+                    "the device answered Deny during {stage}: the user declined"
                 )
             }
             SessionError::WrongApp { status } => write!(
@@ -1368,6 +1382,14 @@ impl LedgerSignSession {
     ///   running the Zcash app; when the reply was malformed (a protocol
     ///   mismatch a retry cannot fix); and for every host-side failure, which
     ///   is deterministic in the input.
+    ///
+    /// A `Deny` to the review packet is `true` like any rejection, but on an
+    /// app from v3.11.1 it may be the app's own refusal of a shielded output
+    /// it could not verify ([`SessionError::UserRejected`]), which the host
+    /// cannot tell from a decline. That refusal is deterministic: a fresh
+    /// session for the same transaction, on the same app, is refused again at
+    /// the same packet. `true` says a restart is worth offering, not that the
+    /// device will take the transaction.
     pub fn is_restartable(&self) -> bool {
         match &self.failure {
             None => false,

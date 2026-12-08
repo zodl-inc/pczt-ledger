@@ -13,18 +13,19 @@
 //! change — a wallet that splits change across several notes produces a bundle
 //! a value-only count refuses even though the device would display a single
 //! output — and under-counts a zero-valued output the account's OVK opens,
-//! which the device displays. With the key the host reaches the device's own
+//! which an app up to v3.11.0 displays. With the key the host reaches the device's own
 //! answer. See [`crate::plan::Plan::displayed_shielded_outputs`].
 //!
 //! The same trials are why a Ledger account can only build shielded outputs
 //! with `OvkPolicy::Sender`. The device has no other way to review a
 //! non-change output than to open it under the external OVK, so a nonzero
 //! output built with `OvkPolicy::Discard` (no recoverable `out_ciphertext`) or
-//! under another key is refused mid-stream, "PCZT orchard output could not be
-//! decrypted". With these keys the host runs the device's two trials first and
-//! refuses such an output before the first APDU
-//! ([`crate::plan::PlanError::UndecryptableOutput`]); without them it cannot
-//! tell, and the device refuses it after the review has begun.
+//! under another key is refused, "PCZT orchard output could not be
+//! decrypted": mid-stream by an app up to v3.11.0, and by an app from v3.11.1
+//! at the review packet, which it answers `Deny`. With these keys the host
+//! runs the device's two trials first and refuses such an output before the
+//! first APDU ([`crate::plan::PlanError::UndecryptableOutput`]); without them
+//! it cannot tell, and the device refuses it once it has been streamed.
 //!
 //! # One key, both pools
 //!
@@ -330,10 +331,12 @@ impl AccountViewingKeys {
     /// app did up to v3.10.0. At the pin, v3.11.2, the app authenticates the
     /// whole change ciphertext instead (`decipher_change_with_ivk_tracked`,
     /// "Change is hidden from the review, so its whole ciphertext is
-    /// authenticated"). The two agree on every well-formed note; a note intact
-    /// only in its compact prefix is change here and refused by that app,
-    /// which holds the refusal back to the review packet and answers it
-    /// `Deny`, so nothing is signed.
+    /// authenticated"). The two agree on every well-formed note; a nonzero
+    /// note intact only in its compact prefix is change here and refused by
+    /// that app, which holds the refusal back to the review packet and answers
+    /// it `Deny`, so nothing is signed. A zero-valued one is not refused: an
+    /// app from v3.11.1 settles a zero-valued output by its commitment alone,
+    /// as a dummy, before any decryption, and signs the transaction.
     ///
     /// `try_decipher_current_orchard_output` (`src/parser/pczt/orchard.rs` @
     /// `22dc385`, and its Ironwood twin) opens the *compact* note ciphertext

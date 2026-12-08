@@ -358,7 +358,9 @@ pub enum PlanError {
     /// it under its `fvk`), `rk` (not `ak` randomized by `alpha`), or `cmx`
     /// (the output's recipient, value and `rseed` do not commit to it). The
     /// device runs the `cv_net`, `nullifier` and `rk` checks with its own key
-    /// mid-stream and the `cmx` check for zero-valued outputs only; the
+    /// mid-stream and the `cmx` check for zero-valued outputs only, whose
+    /// failure an app from v3.11.1 holds back to the review packet and answers
+    /// `Deny` (`defer_output_refusal`) rather than refusing mid-stream; the
     /// Signer role runs the nullifier check before it stores a signature; the
     /// prover builds the output note from the declared `rseed` and fails on a
     /// `cmx` it does not commit to. Each is run here first, so that an opaque
@@ -847,6 +849,14 @@ pub struct Plan {
     /// 4. else the device refuses the transaction outright, with
     ///    `"PCZT orchard output could not be decrypted"`.
     ///
+    /// That is the order up to v3.11.0, which refuses at step 4 mid-stream.
+    /// From v3.11.1 a zero-valued output that declares no account goes to
+    /// step 3 alone, before any trial (`recognize_undeclared_orchard_output`),
+    /// so it is never change and never displayed, and a refusal is held back
+    /// to the review packet, which the app answers `Deny`
+    /// (`defer_output_refusal`); see [`Self::zero_valued_displayed`] and
+    /// [`Self::zero_valued_change`] for how [`validate_plan`] accounts for it.
+    ///
     /// # Which outgoing viewing keys an account can use
     ///
     /// Both trials run under keys the device derives from its own account
@@ -874,10 +884,11 @@ pub struct Plan {
     /// *and* either its value is nonzero or it opens under the account's
     /// external OVK (step 2, reproduced by
     /// [`AccountViewingKeys::recover_output`](crate::viewing::AccountViewingKeys::recover_output)).
-    /// The OVK trial matters for zero-valued outputs alone: the device runs it
-    /// *before* the dummy check, so a memo-only output the wallet encrypted
-    /// under the account's own OVK takes a slot even though its value is zero,
-    /// while a padding dummy — encrypted under a throwaway key — does not. A
+    /// The OVK trial matters for zero-valued outputs alone: an app up to
+    /// v3.11.0 runs it *before* the dummy check, so a memo-only output the
+    /// wallet encrypted under the account's own OVK takes a slot even though
+    /// its value is zero, while a padding dummy — encrypted under a throwaway
+    /// key — does not. A
     /// nonzero output is counted without the trial, which is the fail-closed
     /// direction; see below for why.
     ///
@@ -888,9 +899,10 @@ pub struct Plan {
     /// change notes turns a one-recipient send into five nonzero outputs,
     /// counted here as five against a budget of four while the device counts
     /// one — and it *under*-counts a zero-valued output the account's OVK
-    /// opens, which the device displays and the host cannot recognise without
-    /// the key: four recipients plus one such output pass a budget of four
-    /// here and are refused at the fifth slot on the device. The second gap
+    /// opens, which an app up to v3.11.0 displays and the host cannot
+    /// recognise without the key: four recipients plus one such output pass a
+    /// budget of four here and are refused at the fifth slot on such an app.
+    /// An app from v3.11.1 displays no zero-valued output. The second gap
     /// cannot be closed blind: nothing in the PCZT plaintext tells such an
     /// output from a padding dummy, and counting every zero-valued output
     /// would refuse every padded bundle. A caller that wants the budget
@@ -2026,13 +2038,17 @@ fn convert_bundle(
 
         // `validate_current_orchard_dummy_output` on the device recomputes a
         // zero-valued output's note commitment from the streamed recipient,
-        // value, `rseed` and the spend's nullifier, and refuses a mismatch
-        // mid-stream; for an output it deciphers it never reads the streamed
-        // `rseed` at all, so a declared `rseed` that disagrees with the
-        // ciphertext's is reviewed, approved and signed, and fails only when
-        // the prover builds the output note from it. Every input to the
-        // check is in the record, so it runs here for every output, without
-        // a key.
+        // value, `rseed` and the spend's nullifier, and refuses a mismatch:
+        // an app up to v3.11.0 runs it after both decryption trials failed
+        // and refuses mid-stream; an app from v3.11.1 runs it before any
+        // decryption, for every undeclared zero-valued output, and holds the
+        // refusal back to the review packet, which it answers `Deny`
+        // (`defer_output_refusal`). For an output it deciphers it never reads
+        // the streamed `rseed` at all, so a declared `rseed` that disagrees
+        // with the ciphertext's is reviewed, approved and signed, and fails
+        // only when the prover builds the output note from it. Every input to
+        // the check is in the record, so it runs here for every output,
+        // without a key.
         if let Err(error) = output.verify_note_commitment(spend) {
             return Err(PlanError::ActionInconsistent {
                 section,

@@ -152,7 +152,9 @@ pub struct DeviceBounds {
     /// printable-ASCII memo that fits what is left of the budget retains its
     /// length; anything else retains [`MEMO_HASH_DISPLAY_LEN`] for its hash,
     /// and when even that does not fit the device refuses with
-    /// `NotEnoughMemorySpace` mid-stream. A v3.9.2 app renders memos the same
+    /// `NotEnoughMemorySpace` — mid-stream up to v3.11.0, and from v3.11.1 held
+    /// back to the review packet, which it answers `Deny`
+    /// (`defer_output_refusal`). A v3.9.2 app renders memos the same
     /// way but keeps a text memo whole where v3.9.3 would hash it. Under a
     /// display budget of [`MAX_DISPLAYED_SHIELDED_OUTPUTS`] the first two
     /// memos always fit this budget, so only the third and the fourth can be
@@ -1127,7 +1129,10 @@ pub enum LimitViolation {
     /// `claim_displayed_shielded_output` (`src/parser/pczt.rs` @ `22dc385`)
     /// refuses the one past the budget with `NotEnoughMemorySpace`
     /// (`0x6A84`) — mid-stream, at whichever action packet happens to cross
-    /// it, taking the transaction context with it. An app before v3.9.3 has
+    /// it, taking the transaction context with it, up to v3.11.0; from v3.11.1
+    /// the app holds the refusal back to where the review would start
+    /// (`defer_output_refusal`) and answers the review packet `Deny` from a
+    /// `Transaction cannot be verified` screen. An app before v3.9.3 has
     /// no budget and no refusal: it holds every displayed output for the
     /// review until the heap gives out, and then exits. Counting on the host
     /// turns both into a refusal before the first APDU; see
@@ -1149,15 +1154,17 @@ pub enum LimitViolation {
         /// exactly as the device does. `false` when it was not: `got` is then
         /// a count over the nonzero outputs, change included, so a refusal
         /// may be one the device would not make, and a pass is no promise — a
-        /// zero-valued output the account's OVK opens takes a slot on the
-        /// device and none here. See
+        /// zero-valued output the account's OVK opens takes a slot on an app
+        /// up to v3.11.0 and none here. See
         /// [`crate::plan::Plan::displayed_shielded_outputs`].
         exact: bool,
     },
     /// The displayed outputs' memos would exhaust the memo retention budget,
-    /// [`MAX_RETAINED_MEMO_BYTES`], which a v3.9.3 app refuses mid-stream
-    /// with `NotEnoughMemorySpace` (`0x6A84`) at the offending action and an
-    /// older app does not bound at all.
+    /// [`MAX_RETAINED_MEMO_BYTES`], which an app from v3.9.3 refuses with
+    /// `NotEnoughMemorySpace` (`0x6A84`) at the offending action, mid-stream,
+    /// up to v3.11.0; from v3.11.1 the app holds the refusal back to where the
+    /// review would start (`defer_output_refusal`) and answers the review
+    /// packet `Deny`. An older app does not bound it at all.
     ///
     /// Counted only for a plan built with the account's viewing keys, which
     /// are what recover the memos; see [`DeviceBounds::retained_memo_bytes`]
@@ -1584,7 +1591,8 @@ impl core::fmt::Display for LimitViolation {
                 f,
                 "{section} {index}'s memo does not fit what is left of the device's {max}-byte \
                  memo retention budget, which the earlier displayed outputs' memos have used up; \
-                 the device refuses it mid-stream. Send fewer or shorter memos in one transaction"
+                 the device refuses it, mid-stream or, on an app from v3.11.1, by answering the \
+                 review Deny. Send fewer or shorter memos in one transaction"
             ),
             LimitViolation::HashedMemoUnsupported { section, index } => write!(
                 f,

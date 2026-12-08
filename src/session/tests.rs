@@ -56,6 +56,29 @@ fn every_stage_has_a_display_name() {
     }
 }
 
+/// A `Deny` while streaming names both prompts the user may have declined
+/// and, for the review alone, the app's own refusal; a `Deny` at any other
+/// stage offers no app refusal, which only the review packet can carry.
+#[test]
+fn a_rejection_offers_the_apps_refusal_only_while_streaming() {
+    let streaming = SessionError::UserRejected {
+        stage: crate::session::Stage::Streaming,
+    }
+    .to_string();
+    assert!(streaming.contains("an account check"), "{streaming}");
+    assert!(
+        streaming.contains("at the review on an app from v3.11.1"),
+        "{streaming}"
+    );
+
+    let signing = SessionError::UserRejected {
+        stage: crate::session::Stage::SigningOrchard,
+    }
+    .to_string();
+    assert!(signing.contains("the user declined"), "{signing}");
+    assert!(!signing.contains("could not verify"), "{signing}");
+}
+
 /// An app version between two released ones that was never released itself,
 /// so no bounds set is known for it.
 const UNRELEASED_VERSION_BETWEEN_KNOWN: (u8, u8, u8) = (3, 9, 5);
