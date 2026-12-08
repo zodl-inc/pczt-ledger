@@ -44,10 +44,10 @@
 use alloc::vec::Vec;
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, OutputExtension, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
-    TransparentOutputRecord, TxFormat, MAX_DECLARED_ACCOUNT_INDEX, MAX_PATH_COMPONENTS,
-    NOTE_VERSION_IRONWOOD, OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS,
-    PCZT_VERSION_V5, PCZT_VERSION_V6, SIGHASH_ALL,
+    BundleTrailerRecord, OutputExtension, PaidOutputKind, ShieldedActionRecord, StreamPlan,
+    TransparentInputRecord, TransparentOutputRecord, TxFormat, MAX_DECLARED_ACCOUNT_INDEX,
+    MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD, OUTPUT_EXTENSION_ACCOUNT,
+    OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6, SIGHASH_ALL,
 };
 use zcash_protocol::consensus::NetworkType;
 
@@ -1008,6 +1008,32 @@ pub enum LimitViolation {
         /// Index of the output.
         index: usize,
     },
+    /// An output's user address was not built for its kind of output: the
+    /// receivers were checked for a shielded output on a transparent one or
+    /// for a transparent output on a shielded one, or they are empty on a
+    /// transparent output, which only a wipe makes. The app refuses a
+    /// receiver of the paid kind, a second transparent receiver, and an empty
+    /// value beside a transparent output with `IncorrectData`
+    /// ([`UserAddressReceivers::new`](crate::apdu::encode::UserAddressReceivers::new)).
+    UserAddressNotForOutput {
+        /// The output's section.
+        section: Section,
+        /// Index of the output or action.
+        index: usize,
+    },
+    /// A zero-valued shielded output carries a user address. A zero-valued
+    /// output pays nobody, so an address on it describes nothing real; from
+    /// v3.11.1 the app settles every undeclared zero-valued output as a dummy
+    /// and refuses a user address on it (`validate_current_orchard_dummy_output`
+    /// and its Ironwood twin). This crate attaches a user address only to a
+    /// nonzero output and refuses one on a zero-valued output on every
+    /// version.
+    UserAddressOnZeroValuedOutput {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
     /// An output declares a destination account above
     /// [`MAX_DECLARED_ACCOUNT_INDEX`], which the app refuses mid-stream
     /// (`parse_output_extensions`: "PCZT output account index out of range").
@@ -1463,6 +1489,16 @@ impl core::fmt::Display for LimitViolation {
                 "transparent output {index} is marked as change and also carries a user \
                  address, which the device reads only on an output that is not change"
             ),
+            LimitViolation::UserAddressNotForOutput { section, index } => write!(
+                f,
+                "{section} {index} carries a user address whose receivers were not built for \
+                 that kind of output, which the device refuses"
+            ),
+            LimitViolation::UserAddressOnZeroValuedOutput { section, index } => write!(
+                f,
+                "{section} {index} carries no value and a user address, which describes no \
+                 payment"
+            ),
             LimitViolation::DeclaredAccountIndexOutOfRange {
                 section,
                 index,
@@ -1860,6 +1896,14 @@ fn check_transparent_output(
     if output.derivation.is_some() && output.user_address.is_some() {
         out.push(LimitViolation::UserAddressOnChangeOutput { index });
     }
+    if output.user_address.as_ref().is_some_and(|receivers| {
+        receivers.kind() != PaidOutputKind::Transparent || receivers.receivers().is_empty()
+    }) {
+        out.push(LimitViolation::UserAddressNotForOutput {
+            section: Section::TransparentOutput,
+            index,
+        });
+    }
     if let Some(d) = &output.derivation {
         if d.path.0.len() > MAX_PATH_COMPONENTS {
             out.push(LimitViolation::PathTooLong {
@@ -1933,14 +1977,25 @@ fn check_shielded_bundle(
             });
         }
 
-        if let Some(OutputExtension::DestinationAccount(account)) = &a.extension {
-            if *account > MAX_DECLARED_ACCOUNT_INDEX {
+        match &a.extension {
+            Some(OutputExtension::DestinationAccount(account))
+                if *account > MAX_DECLARED_ACCOUNT_INDEX =>
+            {
                 out.push(LimitViolation::DeclaredAccountIndexOutOfRange {
                     section,
                     index,
                     got: *account,
                 });
             }
+            Some(OutputExtension::UserAddress(receivers)) => {
+                if receivers.kind() != PaidOutputKind::Shielded {
+                    out.push(LimitViolation::UserAddressNotForOutput { section, index });
+                }
+                if a.value == 0 {
+                    out.push(LimitViolation::UserAddressOnZeroValuedOutput { section, index });
+                }
+            }
+            Some(OutputExtension::DestinationAccount(_)) | None => {}
         }
     }
 }
@@ -1964,6 +2019,7 @@ fn check_shielded_bundle(
 /// `Err` with every [`LimitViolation`] found, never only the first: the count
 /// bounds, the script, sighash and derivation checks on each transparent
 /// record, the ciphertext and note-version checks on each shielded action, the
+/// output extension checks on both, the
 /// trailer rule, the header's version, encoding and coin type, and the sign of
 /// the fee.
 pub fn validate_records(

@@ -6,6 +6,7 @@ use crate::test_support::{
     orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_derivation, v5_plan,
 };
 use zcash_protocol::consensus::NetworkType;
+use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
 // Limits and capabilities
@@ -1180,5 +1181,122 @@ fn a_declared_account_above_the_app_bound_is_refused() {
     plan.orchard_actions[0].extension = Some(OutputExtension::DestinationAccount(
         MAX_DECLARED_ACCOUNT_INDEX,
     ));
+    assert_eq!(validate_records(&plan, &DeviceBounds::V3_11_1), Ok(()));
+}
+
+/// The same bound on an Ironwood action, whose version byte is present so
+/// that the account is the one rule it breaks: the refusal names the Ironwood
+/// pool, and the highest account passes.
+#[test]
+fn a_declared_ironwood_account_above_the_app_bound_is_refused() {
+    let above = MAX_DECLARED_ACCOUNT_INDEX + 1;
+    let declaring = |account| {
+        let mut plan = v6_plan();
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+        action.extension = Some(OutputExtension::DestinationAccount(account));
+        plan.ironwood_actions = Some(vec![action]);
+        plan.ironwood_trailer = Some(orchard_trailer_vector());
+        plan
+    };
+    assert_eq!(
+        validate_records(&declaring(above), &DeviceBounds::V3_11_1),
+        Err(vec![LimitViolation::DeclaredAccountIndexOutOfRange {
+            section: Section::Ironwood,
+            index: 0,
+            got: above,
+        }])
+    );
+    assert_eq!(
+        validate_records(
+            &declaring(MAX_DECLARED_ACCOUNT_INDEX),
+            &DeviceBounds::V3_11_1
+        ),
+        Ok(())
+    );
+}
+
+/// A user address whose receivers were checked for the other kind of output
+/// is refused on either kind, and so is a transparent output's wiped, empty
+/// value; the receivers built for the output pass.
+#[test]
+fn a_user_address_not_built_for_its_output_is_refused() {
+    let mut plan = v5_plan();
+    plan.orchard_actions[0].extension =
+        Some(OutputExtension::UserAddress(transparent_user_address()));
+    plan.transparent_outputs.push(TransparentOutputRecord {
+        value: PAID_VALUE,
+        script_pubkey: p2pkh_script(),
+        derivation: None,
+        user_address: Some(declared_user_address()),
+    });
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_11_1),
+        Err(vec![
+            LimitViolation::UserAddressNotForOutput {
+                section: Section::TransparentOutput,
+                index: 0,
+            },
+            LimitViolation::UserAddressNotForOutput {
+                section: Section::Orchard,
+                index: 0,
+            },
+        ])
+    );
+
+    let mut wiped = transparent_user_address();
+    wiped.zeroize();
+    plan.orchard_actions[0].extension = Some(OutputExtension::UserAddress(declared_user_address()));
+    plan.transparent_outputs[0].user_address = Some(wiped);
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_11_1),
+        Err(vec![LimitViolation::UserAddressNotForOutput {
+            section: Section::TransparentOutput,
+            index: 0,
+        }])
+    );
+
+    plan.transparent_outputs[0].user_address = Some(transparent_user_address());
+    assert_eq!(validate_records(&plan, &DeviceBounds::V3_11_1), Ok(()));
+}
+
+/// A zero-valued shielded output carrying a user address is refused, in
+/// either pool; the same output with a value passes.
+#[test]
+fn a_user_address_on_a_zero_valued_shielded_output_is_refused() {
+    let mut plan = v6_plan();
+    for actions in [
+        &mut plan.orchard_actions,
+        plan.ironwood_actions.as_mut().expect("a V6 plan"),
+    ] {
+        let mut action = orchard_action_vector();
+        action.value = 0;
+        action.note_plaintext_version = None;
+        action.extension = Some(OutputExtension::UserAddress(declared_user_address()));
+        *actions = vec![action];
+    }
+    if let Some(ironwood) = plan.ironwood_actions.as_mut() {
+        ironwood[0].note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+    }
+    plan.ironwood_trailer = Some(orchard_trailer_vector());
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_11_1),
+        Err(vec![
+            LimitViolation::UserAddressOnZeroValuedOutput {
+                section: Section::Orchard,
+                index: 0,
+            },
+            LimitViolation::UserAddressOnZeroValuedOutput {
+                section: Section::Ironwood,
+                index: 0,
+            },
+        ])
+    );
+
+    let paid = orchard_action_vector().value;
+    plan.orchard_actions[0].value = paid;
+    if let Some(ironwood) = plan.ironwood_actions.as_mut() {
+        ironwood[0].value = paid;
+    }
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_11_1), Ok(()));
 }

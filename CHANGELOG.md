@@ -31,7 +31,8 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::limits::fit_extensions_to_device`
 - `pczt_ledger::limits::Network::from_coin_type`
 - `pczt_ledger::limits::LimitViolation::OutputExtensionUnsupported`
-- `pczt_ledger::limits::LimitViolation::{UserAddressOnChangeOutput, DeclaredAccountIndexOutOfRange}`
+- `pczt_ledger::limits::LimitViolation::{UserAddressOnChangeOutput, DeclaredAccountIndexOutOfRange,
+  UserAddressNotForOutput, UserAddressOnZeroValuedOutput}`
 - `pczt_ledger::plan::PlanError::UserAddressRefused`
 - `pczt_ledger::plan::UserAddressRefusal`
 - `pczt_ledger::viewing::{OtherAccount, OtherAccountError}`
