@@ -1026,6 +1026,10 @@ fn bounds_are_held_to_the_extensions_the_app_reads() {
 /// A declaration the app is not sent gives its place to the output's checked
 /// user address when the app is sent that tag, and to nothing when it is not;
 /// the two tags are never sent together.
+///
+/// No named set declares no account while sending the user address, so the
+/// set that reaches the swap is built here; the branch is defensive, for such
+/// a set should one be added.
 #[test]
 fn a_removed_declaration_gives_its_place_to_the_user_address() {
     let caps = DeviceCaps::from_version(FIRMWARE_PIN.0, FIRMWARE_PIN.1, FIRMWARE_PIN.2);
@@ -1056,4 +1060,125 @@ fn a_removed_declaration_gives_its_place_to_the_user_address() {
         plan.orchard_actions[0].extension(),
         Some(&OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT))
     );
+}
+
+/// Skipping the fit for an app above the pin held to the strictest set leaves
+/// extensions its caps read but its bounds do not deliver: the caps check
+/// passes them, and the bounds check refuses each one. Once fitted, the plan
+/// passes both.
+#[test]
+fn an_unfitted_plan_is_refused_by_the_bounds_it_is_held_to() {
+    let caps = DeviceCaps::from_version(ABOVE_PIN.0, ABOVE_PIN.1, ABOVE_PIN.2);
+    let unfitted = plan_with_both_extensions();
+    validate_against_caps(&unfitted, &caps).expect("the caps read both tags");
+
+    let violations =
+        validate_extensions_against_bounds(&unfitted, &caps, &DeviceBounds::MOST_RESTRICTIVE)
+            .expect_err("the strictest set delivers neither tag");
+    assert_eq!(
+        violations,
+        vec![
+            LimitViolation::OutputExtensionUnsupported {
+                section: Section::TransparentOutput,
+                index: 0,
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                version: ABOVE_PIN,
+            },
+            LimitViolation::OutputExtensionUnsupported {
+                section: Section::Orchard,
+                index: 0,
+                tag: OUTPUT_EXTENSION_ACCOUNT,
+                version: ABOVE_PIN,
+            },
+        ]
+    );
+
+    let mut fitted = plan_with_both_extensions();
+    fit_extensions_to_device(&mut fitted, &caps, &DeviceBounds::MOST_RESTRICTIVE);
+    validate_extensions_against_bounds(&fitted, &caps, &DeviceBounds::MOST_RESTRICTIVE)
+        .expect("a fitted plan is accepted");
+
+    validate_extensions_against_bounds(&unfitted, &caps, &DeviceBounds::MOST_PERMISSIVE)
+        .expect("the most permissive set delivers both tags");
+}
+
+/// The receivers of a unified address beside a paid transparent receiver.
+fn transparent_user_address() -> UserAddressReceivers {
+    UserAddressReceivers::new(
+        PaidOutputKind::Transparent,
+        vec![UserAddressReceiver::Orchard(
+            [ORCHARD_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed")
+}
+
+/// A record that carries a change derivation and a user address is refused:
+/// the app reads no extension after a derivation, so the address would not
+/// be sent, and the record's own constructor refuses the pair.
+#[test]
+fn a_change_output_carrying_a_user_address_is_refused() {
+    let mut plan = v5_plan();
+    plan.transparent_outputs.push(TransparentOutputRecord {
+        value: PAID_VALUE,
+        script_pubkey: p2pkh_script(),
+        derivation: Some(transparent_derivation()),
+        user_address: Some(transparent_user_address()),
+    });
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_11_1),
+        Err(vec![LimitViolation::UserAddressOnChangeOutput { index: 0 }])
+    );
+
+    plan.transparent_outputs[0].user_address = None;
+    assert_eq!(validate_records(&plan, &DeviceBounds::V3_11_1), Ok(()));
+}
+
+/// An Ironwood action's extension follows its `notePlaintextVersion` byte; an
+/// extension without the byte is refused, since the app would read its tag as
+/// the version.
+#[test]
+fn an_ironwood_extension_needs_the_note_plaintext_version_byte() {
+    for version in [None, Some(NOTE_VERSION_IRONWOOD)] {
+        let mut plan = v6_plan();
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = version;
+        action.extension = Some(OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT));
+        plan.ironwood_actions = Some(vec![action]);
+        plan.ironwood_trailer = Some(orchard_trailer_vector());
+        let result = validate_records(&plan, &DeviceBounds::V3_11_1);
+        match version {
+            None => assert_eq!(
+                result,
+                Err(vec![LimitViolation::BadNotePlaintextVersion {
+                    section: Section::Ironwood,
+                    index: 0,
+                    got: None,
+                }])
+            ),
+            Some(_) => assert_eq!(result, Ok(()), "{version:?}"),
+        }
+    }
+}
+
+/// A declared account above `MAX_DECLARED_ACCOUNT_INDEX` is refused; the
+/// highest one the app accepts passes.
+#[test]
+fn a_declared_account_above_the_app_bound_is_refused() {
+    let above = MAX_DECLARED_ACCOUNT_INDEX + 1;
+    let mut plan = v5_plan();
+    plan.orchard_actions[0].extension = Some(OutputExtension::DestinationAccount(above));
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_11_1),
+        Err(vec![LimitViolation::DeclaredAccountIndexOutOfRange {
+            section: Section::Orchard,
+            index: 0,
+            got: above,
+        }])
+    );
+
+    plan.orchard_actions[0].extension = Some(OutputExtension::DestinationAccount(
+        MAX_DECLARED_ACCOUNT_INDEX,
+    ));
+    assert_eq!(validate_records(&plan, &DeviceBounds::V3_11_1), Ok(()));
 }

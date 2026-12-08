@@ -76,8 +76,8 @@ use crate::apdu::encode::{
 use crate::apdu::{Apdu, StatusClass, StatusWord};
 use crate::apply::{apply_device_signatures_to_bytes, ApplyError, DeviceSignatures};
 use crate::limits::{
-    fit_extensions_to_device, validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation,
-    Section, FIRMWARE_PIN,
+    fit_extensions_to_device, validate_against_caps, validate_extensions_against_bounds,
+    DeviceBounds, DeviceCaps, LimitViolation, Section, FIRMWARE_PIN,
 };
 use crate::pairing::{device_identity_path, DeviceIdentity};
 use crate::plan::{build_plan_with_keys, validate_plan, Plan, PlanError};
@@ -1184,6 +1184,12 @@ fn prepare(
         SessionError::Validation(v.into_iter().map(LedgerViolation::Limit).collect())
     })?;
     validate_against_caps(plan.stream(), caps).map_err(|v| {
+        SessionError::Validation(v.into_iter().map(LedgerViolation::Limit).collect())
+    })?;
+    // The caps check reads the version alone; this one holds the fitted plan
+    // to the bounds the app is held to, so an extension the fit should have
+    // removed is refused rather than streamed.
+    validate_extensions_against_bounds(plan.stream(), caps, &bounds).map_err(|v| {
         SessionError::Validation(v.into_iter().map(LedgerViolation::Limit).collect())
     })?;
 

@@ -49,9 +49,9 @@ use zcash_transparent::address::TransparentAddress;
 
 use crate::apdu::encode::{
     BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord, StreamPlan,
-    TransparentDerivation, TransparentInputRecord, TransparentOutputRecord, TxFormat,
-    Zip32Derivation, NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, OUTPUT_EXTENSION_ACCOUNT,
-    SEED_FINGERPRINT_SIZE,
+    TransparentDerivation, TransparentInputRecord, TransparentOutputRecord,
+    TransparentUserAddressError, TxFormat, Zip32Derivation, NOTE_VERSION_IRONWOOD,
+    ORCHARD_RAW_ADDRESS_SIZE, OUTPUT_EXTENSION_ACCOUNT, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
     hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Network, Section,
@@ -1667,17 +1667,28 @@ pub fn build_plan_with_keys(
                         return Err(refused(UserAddressRefusal::UnknownNetwork))
                     }
                 };
-                // Change is marked by its derivation, after which the app
-                // reads no extension.
-                let user_address =
-                    user_address.filter(|_| derivation.is_none() && *wire.value() != 0);
-
-                transparent_outputs.push(TransparentOutputRecord {
-                    value: *wire.value(),
-                    script_pubkey: wire.script_pubkey().clone(),
+                let record = TransparentOutputRecord::new(
+                    *wire.value(),
+                    wire.script_pubkey().clone(),
                     derivation,
-                    user_address,
-                });
+                );
+                // A zero-valued output pays no one, so it shows no address;
+                // `validate_records` refuses it in any case.
+                let record = match user_address.filter(|_| *wire.value() != 0) {
+                    None => record,
+                    // The constructor owns the rule that change, marked by
+                    // its derivation, carries no user address: the app reads
+                    // no extension after a derivation. Refused there, the
+                    // output goes out as the plain record.
+                    Some(receivers) => match record.clone().with_user_address(receivers) {
+                        Ok(with_address) => with_address,
+                        Err(TransparentUserAddressError::ChangeOutput) => record,
+                        // Not reached: the receivers were checked against the
+                        // transparent receiver this output pays.
+                        Err(TransparentUserAddressError::NotForTransparentOutput) => record,
+                    },
+                };
+                transparent_outputs.push(record);
             }
 
             Ok(())

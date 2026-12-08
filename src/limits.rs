@@ -997,6 +997,26 @@ pub enum LimitViolation {
         /// Index of the output.
         index: usize,
     },
+    /// A transparent output record carries both a change derivation and a
+    /// user address. The app reads the output extension block only after a
+    /// `bip32_derivation` count of zero, so the address would not be sent:
+    /// change carries no user address
+    /// ([`TransparentOutputRecord::with_user_address`]).
+    UserAddressOnChangeOutput {
+        /// Index of the output.
+        index: usize,
+    },
+    /// An output declares a destination account above
+    /// [`MAX_DECLARED_ACCOUNT_INDEX`], which the app refuses mid-stream
+    /// (`parse_output_extensions`: "PCZT output account index out of range").
+    DeclaredAccountIndexOutOfRange {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+        /// The declared account index.
+        got: u32,
+    },
     /// A transparent record's `bip32_derivation` names a pubkey that does not
     /// pay the record's `script_pubkey`: the script is not P2PKH, or its hash
     /// is not `HASH160(pubkey)`.
@@ -1073,8 +1093,12 @@ pub enum LimitViolation {
         has_trailer: bool,
     },
     /// An Orchard action carries a `notePlaintextVersion` byte, which
-    /// `parse_orchard_output_metadata` has no 116-byte form for, or an
-    /// Ironwood action carries one that is not `0x03`.
+    /// `parse_orchard_output_metadata` has no 116-byte form for, an Ironwood
+    /// action carries one that is not `0x03`, or an Ironwood action carries
+    /// an output extension without one: `parse_ironwood_output_metadata`
+    /// reads the byte after `rcv` whenever the packet is longer than 115
+    /// bytes, so the extension's tag would be read as the version and
+    /// refused.
     BadNotePlaintextVersion {
         /// Which pool.
         section: Section,
@@ -1410,6 +1434,20 @@ impl core::fmt::Display for LimitViolation {
                 f,
                 "transparent output {index} carries no value, which the device refuses as an \
                  output it cannot safely review"
+            ),
+            LimitViolation::UserAddressOnChangeOutput { index } => write!(
+                f,
+                "transparent output {index} is marked as change and also carries a user \
+                 address, which the device reads only on an output that is not change"
+            ),
+            LimitViolation::DeclaredAccountIndexOutOfRange {
+                section,
+                index,
+                got,
+            } => write!(
+                f,
+                "{section} {index} declares account {got} as its destination, and the device \
+                 accepts at most account {MAX_DECLARED_ACCOUNT_INDEX}"
             ),
             LimitViolation::DerivationPubkeyMismatch { section, index } => write!(
                 f,
@@ -1784,6 +1822,9 @@ fn check_transparent_output(
     if output.value == 0 {
         out.push(LimitViolation::ZeroValuedTransparentOutput { index });
     }
+    if output.derivation.is_some() && output.user_address.is_some() {
+        out.push(LimitViolation::UserAddressOnChangeOutput { index });
+    }
     if let Some(d) = &output.derivation {
         if d.path.0.len() > MAX_PATH_COMPONENTS {
             out.push(LimitViolation::PathTooLong {
@@ -1841,8 +1882,10 @@ fn check_shielded_bundle(
             // an extension tag and refused: an Orchard action must not carry
             // the byte.
             (Section::Orchard, v) => v.is_none(),
-            // Ironwood accepts 115 (implying 0x03) or 116 with 0x03.
-            (Section::Ironwood, None) => true,
+            // Ironwood accepts 115 (implying 0x03) or 116 with 0x03; an
+            // extension block needs the byte before it, or its tag is read
+            // as the version.
+            (Section::Ironwood, None) => a.extension.is_none(),
             (Section::Ironwood, Some(v)) => v == NOTE_VERSION_IRONWOOD,
             // Not a shielded action; the field is never set.
             (Section::TransparentInput | Section::TransparentOutput, _) => true,
@@ -1853,6 +1896,16 @@ fn check_shielded_bundle(
                 index,
                 got: a.note_plaintext_version,
             });
+        }
+
+        if let Some(OutputExtension::DestinationAccount(account)) = &a.extension {
+            if *account > MAX_DECLARED_ACCOUNT_INDEX {
+                out.push(LimitViolation::DeclaredAccountIndexOutOfRange {
+                    section,
+                    index,
+                    got: *account,
+                });
+            }
         }
     }
 }
@@ -2104,7 +2157,11 @@ fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize,
 /// A declaration that is removed gives its place to the output's checked user
 /// address, which the plan keeps beside the declaration, when it has one and
 /// the user address extension reaches the app: the two are never sent
-/// together, which the app refuses.
+/// together, which the app refuses. No named set reaches that branch: each
+/// either declares accounts and sends the user address, or does neither, and
+/// held to an app's caps it loses the declaration only where it loses the
+/// user address too. The branch is defensive, for a set that declares no
+/// account but sends the user address, should one be added.
 ///
 /// An extension changes only what the device shows, never what it signs, so
 /// an older app is sent the plain record and reviews the output as it always
@@ -2139,6 +2196,44 @@ pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds
     fit(&mut plan.orchard_actions);
     if let Some(actions) = plan.ironwood_actions.as_mut() {
         fit(actions);
+    }
+}
+
+/// Refuses every output extension that `bounds`, held to the connected app,
+/// do not deliver: what [`fit_extensions_to_device`] removes, checked again
+/// after it ran.
+///
+/// [`validate_against_caps`] reads the caps alone, which for an app above the
+/// pin report every tag; the bounds the caller chose for such an app may
+/// deliver none. This is the refusal that holds the plan to those bounds, so
+/// a fit that was skipped or left an extension behind stops the session
+/// before the first APDU.
+///
+/// # Errors
+///
+/// `Err` with a [`LimitViolation::OutputExtensionUnsupported`] for each
+/// output extension the bounds do not deliver.
+pub(crate) fn validate_extensions_against_bounds(
+    plan: &StreamPlan,
+    caps: &DeviceCaps,
+    bounds: &DeviceBounds,
+) -> Result<(), Vec<LimitViolation>> {
+    let bounds = bounds.for_app(caps);
+    let out: Vec<LimitViolation> = output_extensions(plan)
+        .filter(|(_, _, tag)| !bounds.delivers_extension(*tag))
+        .map(
+            |(section, index, tag)| LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag,
+                version: caps.version,
+            },
+        )
+        .collect();
+    if out.is_empty() {
+        Ok(())
+    } else {
+        Err(out)
     }
 }
 
