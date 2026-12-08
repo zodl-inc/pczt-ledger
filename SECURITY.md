@@ -34,5 +34,5 @@ compromised — the crate does not defend a wallet against its own machine.
 
 ## Supported versions
 
-There is no released version yet. Reports are taken against the `main` branch,
-and fixes land there.
+The one release so far is the pre-release `0.1.0-pre.0` (see `CHANGELOG.md`).
+Reports are taken against the `main` branch, and fixes land there.

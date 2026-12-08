@@ -183,14 +183,18 @@ pub enum PlanError {
     /// is below V3 — NU5 through NU6.2 — although the v6 format exists only
     /// from NU6.3.
     ///
-    /// Nothing before the return path notices: the host's version check reads
-    /// only the `(tx_version, version_group_id)` pair, the `pczt` Verifier
-    /// accepts any branch from NU5 on, and the device accepts whatever
-    /// `BranchId::try_from` accepts and uses it only in its digest
-    /// personalization. The user would review and approve, the device would
-    /// sign, and `Pczt::extract_tx_data` would then refuse the result with
-    /// `UnsupportedConsensusBranchId`. The `pczt` Creator never builds such a
-    /// PCZT; the edit is five bytes of the serialized `Global`.
+    /// From v3.10.0 the app refuses it at the header, before any review
+    /// (`parse_global`, `TxVersion::valid_in_branch`: "PCZT transaction
+    /// version not valid in its consensus branch"). An older app accepts
+    /// whatever `BranchId::try_from` accepts and uses it only in its digest
+    /// personalization, and nothing else before the return path notices: the
+    /// host's version check reads only the `(tx_version, version_group_id)`
+    /// pair and the `pczt` Verifier accepts any branch from NU5 on. The user
+    /// would review and approve, the device would sign, and
+    /// `Pczt::extract_tx_data` would then refuse the result with
+    /// `UnsupportedConsensusBranchId`. The host refuses it for every version,
+    /// before the first APDU. The `pczt` Creator never builds such a PCZT; the
+    /// edit is five bytes of the serialized `Global`.
     BranchIdVersionMismatch {
         /// The value in the PCZT.
         got: u32,
@@ -415,16 +419,21 @@ pub enum PlanError {
         bundle_version: BundleVersion,
     },
     /// A nonzero shielded output that opens under neither of the account's
-    /// keys, which the device refuses mid-stream with `"PCZT orchard output
-    /// could not be decrypted"`.
+    /// keys, which the device refuses with `"PCZT orchard output could not be
+    /// decrypted"`: mid-stream up to v3.11.0, and from v3.11.1 at the review
+    /// packet, which it answers `Deny` from a `Transaction cannot be verified`
+    /// screen (`defer_output_refusal`).
     ///
     /// The device's trial order is internal IVK (change), then external OVK
     /// (displayed), then the zero-value dummy check; a nonzero output that
     /// fails the first two has nowhere to go. With the account's viewing keys
-    /// the host runs the same two trials, so this is exactly the device's
-    /// refusal pulled forward. It reaches every nonzero output the wallet did
-    /// not encrypt under the account's own external OVK — `OvkPolicy::Discard`,
-    /// which leaves no recoverable `out_ciphertext` (`ovk: None`), and
+    /// the host runs the device's two trials, so this is the device's
+    /// refusal pulled forward (the change trial differs from the app's at the
+    /// pin only on a note intact in its compact prefix alone; see
+    /// [`crate::viewing::AccountViewingKeys::opens_as_change`]). It reaches
+    /// every nonzero output the wallet did not encrypt under the account's own
+    /// external OVK — `OvkPolicy::Discard`, which leaves no recoverable
+    /// `out_ciphertext` (`ovk: None`), and
     /// `OvkPolicy::Custom` under any other key — and a PCZT built for another
     /// account whose spends do not name a key, a transparent-to-shielded
     /// transaction, which the spend-side binding cannot catch. Without keys
@@ -894,14 +903,20 @@ pub struct Plan {
     /// # Step 4, with keys
     ///
     /// A nonzero output that opens under neither key is refused by the device
-    /// mid-stream, and with the account's keys the host refuses it first
+    /// (mid-stream up to v3.11.0, and from v3.11.1 at the review packet with
+    /// `Deny`), and with the account's keys the host refuses it first
     /// ([`PlanError::UndecryptableOutput`]): the two trials it runs are the
-    /// device's own, under the device's own key, on the same bytes, so the
-    /// refusal is exact. Such an output is a note built with no outgoing
-    /// viewing key, a PCZT built for another account whose spends name no key
-    /// at all, or an output addressed to one of the account's own internal
-    /// addresses whose ciphertext does not open — which the device does not
-    /// take for change either. Without keys the output is counted as
+    /// device's, under the device's own keys, so the refusal is exact for
+    /// every well-formed note. The host's change trial opens only the compact
+    /// prefix of the ciphertext, where the app at the pin authenticates the
+    /// whole of it; a note intact only in its prefix passes here and is
+    /// refused by the app at the review, with nothing signed
+    /// ([`crate::viewing::AccountViewingKeys::opens_as_change`]). Such an
+    /// output is a note built with no outgoing viewing key, a PCZT built for
+    /// another account whose spends name no key at all, or an output
+    /// addressed to one of the account's own internal addresses whose
+    /// ciphertext does not open — which the device does not take for change
+    /// either. Without keys the output is counted as
     /// displayed, which is the fail-closed direction: the host either refuses
     /// it for the budget or streams it and the device refuses it. Nothing is
     /// signed either way.
@@ -1411,17 +1426,22 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 
 /// [`build_plan`], with the account's shielded viewing keys.
 ///
-/// The keys do two things. They classify each shielded output as change or as
-/// displayed, the way the device does: with them,
+/// The keys do three things. They classify each shielded output as change or
+/// as displayed, the way the device does: with them,
 /// [`Plan::displayed_shielded_outputs`] is the device's own count and
 /// [`Plan::shielded_change_outputs`] is populated; without them the first is a
 /// count over the nonzero outputs, which the device's own can exceed as well
-/// as fall short of, and the second is `None`. And they are bound to the PCZT:
-/// every real spend's `fvk` must be the supplied key
-/// ([`PlanError::ViewingKeyMismatch`]), and its `rk` must be that key's `ak`
-/// randomized by the streamed `alpha`, which is the check the device runs with
-/// its own key mid-stream. Everything else about the plan is identical, so a
-/// caller with no key loses nothing but precision.
+/// as fall short of, and the second is `None`. They decide which shielded
+/// outputs carry an output extension: the user address extension only on an
+/// output they prove is a nonzero payment that is not change, and the
+/// destination-account extension only on one that opens under an account
+/// listed by [`crate::viewing::AccountViewingKeys::with_other_accounts`].
+/// And they are bound to the PCZT: every real spend's `fvk` must be the
+/// supplied key ([`PlanError::ViewingKeyMismatch`]), and its `rk` must be that
+/// key's `ak` randomized by the streamed `alpha`, which is the check the
+/// device runs with its own key mid-stream. Without keys the plan is otherwise
+/// the same, but its counts are less precise and no shielded output carries an
+/// output extension.
 ///
 /// # The shielded bundles
 ///
@@ -1486,7 +1506,12 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 /// classification, a dummy spending key left in place, a missing anchor, a
 /// value sum that is not the actions' or does not fit the trailer, and,
 /// with keys, a viewing key for another account or an output that opens
-/// under neither key.
+/// under neither key. [`PlanError::UserAddressRefused`] for an output whose
+/// ZIP 374 `user_address` is not a Zcash address, is for another network,
+/// does not contain the receiver the output pays, or cannot be checked
+/// because the network is unknown, with or without keys; and, with keys that
+/// list other accounts, [`PlanError::DeclaredAccountIsSpent`] for an output
+/// that opens under a listed account which is the account being spent.
 pub fn build_plan_with_keys(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
@@ -1857,8 +1882,9 @@ fn convert_bundle(
     // The Ironwood lead byte is fixed by the section rather than read from
     // either.
     let note_plaintext_version = match section {
-        // `parse_orchard_output_metadata` accepts only the 115-byte packet, so
-        // an Orchard action must not carry the byte at all.
+        // `parse_orchard_output_metadata` reads the extension block straight
+        // after `rcv`, so a version byte there would be read as an extension
+        // tag and refused: an Orchard action must not carry the byte at all.
         Section::Orchard => None,
         // The `pczt` parser hardcodes `BundleVersion::ironwood_v3()` for this
         // pool, whose note version is V3 by construction, so the lead byte is
@@ -2095,8 +2121,11 @@ fn convert_bundle(
         // trial; this pass classifies by the older order and records the
         // zero-valued outputs it counted, which `validate_plan` takes back out
         // for such an app (`DeviceBounds::zero_valued_outputs_reviewed`).
-        // `opens_as_change` is the first trial, with the same key on the same
-        // bytes. A nonzero output is then displayed without asking (a nonzero
+        // `opens_as_change` is the first trial, with the same key, over the
+        // compact prefix of the ciphertext; the app at the pin authenticates
+        // the whole ciphertext, so a note intact only in its prefix is change
+        // here and refused by the app at the review, with nothing signed (see
+        // `opens_as_change`). A nonzero output is then displayed without asking (a nonzero
         // output that opens under neither key is one the device refuses
         // outright, and counting it is the safe direction); a zero-valued one
         // is displayed iff the external OVK opens it, which is what tells a

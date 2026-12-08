@@ -324,8 +324,16 @@ impl AccountViewingKeys {
     }
 
     /// Whether the device would keep an action's output off the review as
-    /// **change**: its first decryption trial, run here with the same key on
-    /// the same bytes.
+    /// **change**: its first decryption trial, run here with the same key.
+    ///
+    /// The trial here opens the compact prefix of the note ciphertext, as the
+    /// app did up to v3.10.0. At the pin, v3.11.2, the app authenticates the
+    /// whole change ciphertext instead (`decipher_change_with_ivk_tracked`,
+    /// "Change is hidden from the review, so its whole ciphertext is
+    /// authenticated"). The two agree on every well-formed note; a note intact
+    /// only in its compact prefix is change here and refused by that app,
+    /// which holds the refusal back to the review packet and answers it
+    /// `Deny`, so nothing is signed.
     ///
     /// `try_decipher_current_orchard_output` (`src/parser/pczt/orchard.rs` @
     /// `22dc385`, and its Ironwood twin) opens the *compact* note ciphertext

@@ -9550,8 +9550,10 @@ mod destination_account_extension {
     }
 
     /// A zero-valued output pays nothing, so one to a listed account is not
-    /// declared: the app takes it for a dummy from v3.11.1, and refuses a
-    /// declaration on one.
+    /// declared: undeclared, it is a dummy to an app from v3.11.1. Declaring
+    /// only nonzero outputs is this crate's rule; the app checks a declared
+    /// account before any dummy classification and would accept the
+    /// declaration on an output that opens under that account.
     #[test]
     fn a_zero_valued_output_to_a_listed_account_is_not_declared() {
         let fixture = fixture_paying_values(

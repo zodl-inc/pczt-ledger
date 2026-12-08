@@ -501,6 +501,11 @@ pub enum UserAction {
     },
     /// The next APDU carries `P2_PCZT_FINISHED`, which triggers the on-device
     /// review.
+    ///
+    /// From v3.11.1 the app shows `Transaction cannot be verified` here
+    /// instead when it refused a shielded output during the stream, and
+    /// answers `Deny` from that screen as from a rejected review; see
+    /// [`SessionError::UserRejected`].
     ReviewTransaction,
 }
 
@@ -588,6 +593,14 @@ pub enum SessionError {
     /// [`UserAction::CheckAccount`] confirmation, mid-stream and before any
     /// review, and a rejected transaction review: each is the answer to a
     /// stream packet.
+    ///
+    /// From v3.11.1 a `Deny` to the review packet may also be the app's own
+    /// refusal of a shielded output it could not verify: the app holds that
+    /// refusal back to where the review would start (`defer_output_refusal`),
+    /// shows `Transaction cannot be verified` instead of the review, and both
+    /// of that screen's buttons answer `Deny`. The two are the same status
+    /// word on the same packet, so the host cannot tell them apart. Nothing is
+    /// signed in either case.
     UserRejected {
         /// Which command was outstanding.
         stage: Stage,
@@ -688,10 +701,11 @@ pub enum SessionError {
     },
     /// A derivation path the firmware's `check_bip44_compliance` would refuse.
     ///
-    /// Signing paths — transparent inputs and shielded actions — go through
-    /// its `OnlyCoinType` mode (`src/parser/pczt/transparent.rs`,
-    /// `orchard.rs`, `ironwood.rs` and `src/handlers/sign_tx.rs` @ `22dc385`):
-    /// an unhardened or wrong purpose, a coin type other than the session
+    /// Signing paths go through its `TransparentSigning` mode for a
+    /// transparent input (`finish_transparent_input_bip32_derivation` and
+    /// `src/handlers/sign_tx.rs`) and its `Zip32Only` mode for a shielded
+    /// action (`finish_orchard_zip32_derivation` and its Ironwood twin): an
+    /// unhardened or wrong purpose, a coin type other than the session
     /// network's, an unhardened account, or a depth that is neither the
     /// five-component BIP 44 form nor the three-component ZIP 32 one. A
     /// transparent output's derivation goes through
@@ -1673,9 +1687,15 @@ impl LedgerSignSession {
 /// prose rather than linked; this enum is the host-side mirror of the choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathRule {
-    /// A variant indicating that the path should be validated using
-    /// `Bip44CheckMode::OnlyCoinType`, the mode every signing path — a
-    /// transparent input's or a shielded action's — is parsed under.
+    /// A signing path: a transparent input's, which the app parses under
+    /// `Bip44CheckMode::TransparentSigning` (the five-component BIP 44 form
+    /// only), or a shielded action's, which it parses under
+    /// `Bip44CheckMode::Zip32Only` (the three-component ZIP 32 form only).
+    ///
+    /// The rule accepts either form in either place: the purpose, coin type
+    /// and hardened account it checks are what the two modes share. A
+    /// three-component path on a transparent input derives no address key, so
+    /// the key binding in [`check_path_compliance`] refuses it.
     SigningPath,
     /// A variant indicating that the path should be validated using
     /// `Bip44CheckMode::Full { is_change_path: true }`, the mode a transparent
@@ -1766,9 +1786,10 @@ pub(crate) fn path_compliance_error(
 /// Two firmware checks are mirrored here, both of which fire only *after* the
 /// host has streamed (and possibly the user has reviewed) the transaction:
 ///
-/// - `check_bip44_compliance(OnlyCoinType)` — see [`path_compliance_error`] —
-///   which every signing path is put through as it is parsed, answering
-///   `IncorrectData` mid-stream;
+/// - `check_bip44_compliance` under `TransparentSigning` (a transparent
+///   input) or `Zip32Only` (a shielded action) — see
+///   [`path_compliance_error`] — which every signing path is put through as it
+///   is parsed, answering `IncorrectData` mid-stream;
 /// - `check_change_returns_to_signing_account` (`src/tx.rs` @ `22dc385`),
 ///   which compares the account component of every signing path with the
 ///   account the transaction's hidden change returns to, at signing time —

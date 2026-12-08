@@ -482,6 +482,12 @@ pub enum StatusWord {
     Ok,
     /// `0x6985` — `AppSW::Deny`, the user rejected the review or the address.
     ///
+    /// From v3.11.1 it also answers the packet where the review would start
+    /// when the app refused a shielded output it could not verify: the app
+    /// holds that refusal back (`defer_output_refusal`) and shows
+    /// `Transaction cannot be verified`, whose buttons both answer `Deny`
+    /// (`docs/APDU.md`, "Status words").
+    ///
     /// Note the app's own comment: 0x6985 is *user denial* here, and the ISO
     /// "conditions of use not satisfied" meaning moved to the adjacent
     /// [`StatusWord::ConditionsOfUseNotSatisfied`] (`0x6986`).

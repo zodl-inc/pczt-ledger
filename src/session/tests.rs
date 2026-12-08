@@ -311,7 +311,8 @@ fn arb_coin_and_path() -> impl Strategy<Value = (u32, Vec<u32>)> {
     prop_oneof![random, shaped]
 }
 
-/// `check_bip44_compliance` under `OnlyCoinType`, as the firmware states it.
+/// `check_bip44_compliance` under `TransparentSigning` or `Zip32Only`, as the
+/// firmware states them, without telling the two forms' places apart.
 fn signing_path_ok(path: &[u32], coin: u32) -> bool {
     let purpose = match path.len() {
         3 => ZIP32_PURPOSE,

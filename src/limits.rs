@@ -17,7 +17,9 @@
 //! another account of the seed and the NU7 branch; v3.11.0 added the user
 //! address extension; v3.11.1 stopped decrypting zero-valued shielded
 //! outputs, which are dummies to it whatever they hold. v3.11.2, the pin,
-//! changed only the build.
+//! lists only build changes in its release notes, among them a
+//! `ledger_device_sdk` upgrade, and keeps v3.11.1's set (see
+//! [`DeviceBounds::V3_11_1`]).
 //! [`DeviceBounds`] carries one set, [`DeviceBounds::for_caps`] picks the
 //! set for a reported version, and [`validate_records`] takes the set rather
 //! than reading a constant. The two review budgets v3.9.3 added are the one
@@ -225,7 +227,8 @@ pub struct DeviceBounds {
     ///
     /// `claim_retained_shielded_output` (`src/parser/pczt.rs` @ v3.10.0) claims a
     /// slot for every shielded output it keeps, change included, and refuses
-    /// the one past the budget with `NotEnoughMemorySpace`. Before v3.10.0 a
+    /// the one past the budget with `NotEnoughMemorySpace`; from v3.11.1 that
+    /// refusal is held back to the review packet, which it answers `Deny`. Before v3.10.0 a
     /// transaction holds at most one change note, so the displayed budget and
     /// [`DeviceBounds::change_outputs`] bound it on their own. See
     /// [`LimitViolation::TooManyRetainedShieldedOutputs`].
@@ -491,7 +494,15 @@ impl DeviceBounds {
     ///
     /// [`DeviceBounds::V3_10_0`] except that a zero-valued shielded output is a
     /// dummy and never reviewed ([`DeviceBounds::zero_valued_outputs_reviewed`]).
-    /// v3.11.2 changed only the build.
+    ///
+    /// v3.11.2 gets this set too. Its release notes list no record bound,
+    /// review rule or APDU change: it builds with the built-in Rust targets
+    /// instead of custom target specs, pins a nightly toolchain, and upgrades
+    /// `ledger_device_sdk` from 1.44.2 to 1.47.1. At v3.11.2 the bounds in
+    /// `src/consts.rs` are v3.10.0's, and the PCZT parser and the review
+    /// rules of `docs/PCZT_APDU.md` are the ones this set encodes. What the SDK
+    /// upgrade changes inside the SDK, below the app's sources, is not
+    /// something this set can see.
     pub const V3_11_1: DeviceBounds = DeviceBounds {
         transparent_inputs: 32,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
@@ -699,9 +710,11 @@ pub use zcash_protocol::constants::{
 /// value), which every transparent *output* derivation is put through
 /// (`finish_transparent_output_bip32_derivation`,
 /// `src/parser/pczt/transparent.rs`). Signing paths are checked in
-/// `OnlyCoinType` mode and are not bound by it, so a shielded-only transaction
-/// from a higher account is fine; one with transparent change is refused
-/// mid-stream unless it is refused here first.
+/// `Bip44CheckMode::TransparentSigning` (a transparent input's) and
+/// `Bip44CheckMode::Zip32Only` (a shielded action's), neither of which bounds
+/// the account, so a shielded-only transaction from a higher account is fine;
+/// one with transparent change is refused mid-stream unless it is refused
+/// here first.
 pub const MAX_BIP44_ACCOUNT: u32 = MAX_DECLARED_ACCOUNT_INDEX;
 
 /// `MAX_BIP44_ADDRESS_INDEX_RECOMMENDED` — the largest address index a
@@ -1204,7 +1217,10 @@ pub enum LimitViolation {
     /// A transparent change output beside a shielded change note, which an
     /// app from v3.10.0 refuses at the shielded one with `"Transparent and
     /// shielded change outputs detected"` (`push_deciphered_orchard_output` and
-    /// its Ironwood twin), mid-stream.
+    /// its Ironwood twin). v3.10.0 and v3.11.0 refuse it mid-stream, with that
+    /// action's status word; from v3.11.1 the app holds the refusal back to
+    /// where the review would start (`defer_output_refusal`) and answers the
+    /// review packet `Deny` from a `Transaction cannot be verified` screen.
     ///
     /// Counted only with the account's viewing keys, which are what make a
     /// shielded output change.
@@ -1213,8 +1229,12 @@ pub enum LimitViolation {
         shielded: usize,
     },
     /// More displayed outputs and shielded change notes together than the
-    /// connected app's [`DeviceBounds::retained_shielded_outputs`] budget, which
-    /// it refuses with `NotEnoughMemorySpace` (`claim_retained_shielded_output`).
+    /// connected app's [`DeviceBounds::retained_shielded_outputs`] budget.
+    /// v3.10.0 and v3.11.0 refuse the output past it mid-stream with
+    /// `NotEnoughMemorySpace` (`claim_retained_shielded_output`); from v3.11.1
+    /// the app holds the refusal back to where the review would start
+    /// (`defer_output_refusal`) and answers the review packet `Deny` from a
+    /// `Transaction cannot be verified` screen.
     ///
     /// The change half is counted only with the account's viewing keys; without
     /// them `got` is the displayed count alone.
@@ -1816,8 +1836,10 @@ fn check_shielded_bundle(
         }
 
         let note_version_ok = match (section, a.note_plaintext_version) {
-            // `parse_orchard_output_metadata` accepts only the 115-byte
-            // packet, so an Orchard action must not carry the byte.
+            // `parse_orchard_output_metadata` reads the extension block
+            // straight after `rcv`, so a version byte there would be read as
+            // an extension tag and refused: an Orchard action must not carry
+            // the byte.
             (Section::Orchard, v) => v.is_none(),
             // Ironwood accepts 115 (implying 0x03) or 116 with 0x03.
             (Section::Ironwood, None) => true,
