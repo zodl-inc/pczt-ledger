@@ -815,7 +815,12 @@ pub(crate) fn memo_display(memo: &[u8; crate::viewing::MEMO_SIZE]) -> MemoDispla
 /// it stamps, so the PCZT a wallet gets back is attributable. A firmware that
 /// starts checking the field moves the pin; the crate docs list it among the
 /// things a pin move re-checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` withholds which actions are zero-valued change and which are
+/// declared outputs the account's external OVK does not open: each is a list
+/// of actions by index, classified by the account's keys, and the stream
+/// printed beside them shows each action's published `cmx`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Plan {
     /// The records to stream, in wire order.
     pub(crate) stream: StreamPlan,
@@ -991,6 +996,30 @@ pub struct Plan {
     /// A plan built after [`crate::shape`] has run must have this empty; the
     /// session layer asserts that.
     pub(crate) missing_zip32: Vec<(Section, usize)>,
+}
+
+/// The `Debug` form of a field [`Plan`]'s `Debug` withholds.
+const REDACTED: &str = "[redacted]";
+
+impl core::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Plan")
+            .field("stream", &self.stream)
+            .field("global", &self.global)
+            .field("orchard_real_spends", &self.orchard_real_spends)
+            .field("ironwood_real_spends", &self.ironwood_real_spends)
+            .field(
+                "displayed_shielded_outputs",
+                &self.displayed_shielded_outputs,
+            )
+            .field("shielded_change_outputs", &self.shielded_change_outputs)
+            .field("displayed_memos", &self.displayed_memos)
+            .field("zero_valued_displayed", &self.zero_valued_displayed)
+            .field("zero_valued_change", &REDACTED)
+            .field("declared_without_ovk", &REDACTED)
+            .field("missing_zip32", &self.missing_zip32)
+            .finish()
+    }
 }
 
 impl Plan {

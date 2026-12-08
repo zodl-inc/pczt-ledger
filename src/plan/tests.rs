@@ -711,3 +711,31 @@ fn the_fallback_bounds_bracket_every_real_verdict() {
         }
     }
 }
+
+/// `Plan`'s `Debug` form withholds the per-action lists of zero-valued change
+/// and of declared outputs the external OVK does not open: a plan with entries
+/// in both reads as one without, while the other fields still print.
+#[test]
+fn a_plans_debug_withholds_its_per_action_classifications() {
+    let plain = plan_with_shielded_counts(1, 1);
+    let classified = crate::plan::Plan {
+        zero_valued_change: vec![(Section::Orchard, 0)],
+        declared_without_ovk: vec![(Section::Ironwood, 0)],
+        ..plain.clone()
+    };
+    let shown = format!("{classified:?}");
+    assert!(
+        shown.contains("zero_valued_change: \"[redacted]\""),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("declared_without_ovk: \"[redacted]\""),
+        "{shown}"
+    );
+    assert!(!shown.contains("Ironwood"), "{shown}");
+    assert!(
+        shown.contains("shielded_change_outputs: Some(1)"),
+        "{shown}"
+    );
+    assert_eq!(shown, format!("{plain:?}"));
+}

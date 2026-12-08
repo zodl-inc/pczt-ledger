@@ -548,7 +548,8 @@ impl TransparentInputRecord {
 /// One `transparent::Output`.
 ///
 /// `docs/PCZT_APDU.md#pczt_transparent_output`. The `script_pubkey` is the
-/// recipient's address, so `Debug` shows only its length.
+/// recipient's address, so `Debug` shows only its length, and it redacts the
+/// user address extension, whether or not one is attached.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TransparentOutputRecord {
     /// `value u64`, in zatoshis.
@@ -570,10 +571,10 @@ impl core::fmt::Debug for TransparentOutputRecord {
             .field("value", &self.value)
             .field("script_pubkey", &Redacted(self.script_pubkey.len()))
             .field("derivation", &self.derivation)
-            .field(
-                "user_address",
-                &self.user_address.as_ref().map(|r| r.receivers().len()),
-            )
+            // Neither its receivers nor whether there is one: its presence
+            // alone marks the output as a payment to an address the user
+            // entered.
+            .field("user_address", &REDACTED)
             .finish()
     }
 }

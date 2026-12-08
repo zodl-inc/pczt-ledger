@@ -747,6 +747,20 @@ fn transparent_records_redact_keys_and_scripts_in_debug() {
         "the outpoint is one lookup from the address: {shown}"
     );
     assert!(shown.contains("prevout_index: 1"), "{shown}");
+
+    // The user address extension is redacted, and so is whether there is one:
+    // an output with it reads as one without.
+    let plain = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None);
+    let paying = plain
+        .clone()
+        .with_user_address(transparent_user_address())
+        .expect("an external output");
+    let shown = format!("{paying:?}");
+    assert!(shown.contains("user_address: \"[redacted]\""), "{shown}");
+    for leaked in ["UserAddressReceiver", "Some("] {
+        assert!(!shown.contains(leaked), "{leaked} leaked into {shown}");
+    }
+    assert_eq!(shown, format!("{plain:?}"));
 }
 
 /// The value of the transparent output a user address is attached to.
