@@ -31,6 +31,24 @@
 //! no superseded allocation is left behind unwiped, and the receivers are
 //! written into them from the record, through no other buffer. The `*_groups`
 //! builders hand their buffers to the caller, who owns the wiping from there.
+//!
+//! # What packet lengths and pauses show
+//!
+//! The redaction covers bytes, not lengths or timing. An output metadata
+//! packet is 115 bytes (116 on Ironwood with its version byte) plus its
+//! output extension, so its length says whether the action carries one, and
+//! which: a destination-account declaration has a fixed length, and a user
+//! address's length depends on its receivers. A transparent output's
+//! `bip32_derivation` packet likewise grows by its user address. The packet
+//! that carries the first declaration of each destination account waits for
+//! the user to confirm the account on the device
+//! ([`crate::session::UserAction::CheckAccount`]). An observer of the link
+//! that sees packet lengths or reply times, and a log of
+//! [`crate::session::PumpStep`]'s `Debug` form, which shows each packet's
+//! length, can therefore tell, per action in stream order, an output declared
+//! to another of the seed's accounts or carrying a user address from one
+//! carrying neither, though not which account or address. Hiding the lengths
+//! would take padding the wire format does not define.
 
 use alloc::{vec, vec::Vec};
 

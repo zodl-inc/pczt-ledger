@@ -1046,7 +1046,9 @@ impl SignOutcome {
 /// crosses the crate boundary on every iteration of a transport loop — the
 /// natural thing to log. [`Apdu`] and
 /// [`crate::apdu::encode::ShieldedActionRecord`] redact the same bytes for the
-/// same reason.
+/// same reason. The length is shown, and an output metadata packet's length
+/// says whether the output carries an output extension; see
+/// [`crate::apdu::encode`], "What packet lengths and pauses show".
 #[derive(Clone, PartialEq, Eq)]
 pub enum PumpStep {
     /// Send these bytes to the device and hand the reply to
