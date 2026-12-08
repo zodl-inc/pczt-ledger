@@ -7,6 +7,7 @@
 //! `DefaultApduSenderService.test.ts` in `LedgerHQ/device-sdk-ts`.
 
 use proptest::prelude::*;
+use zeroize::Zeroize;
 
 use crate::apdu::encode::*;
 use crate::apdu::*;
@@ -815,6 +816,19 @@ fn receivers_checked_for_a_shielded_output_do_not_attach_to_a_transparent_one() 
     let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None);
     assert_eq!(
         output.with_user_address(shielded),
+        Err(TransparentUserAddressError::NotForTransparentOutput)
+    );
+}
+
+/// A wiped value holds no receiver, which the app refuses beside a
+/// transparent output, so it does not attach.
+#[test]
+fn wiped_receivers_do_not_attach_to_a_transparent_output() {
+    let mut wiped = transparent_user_address();
+    wiped.zeroize();
+    let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None);
+    assert_eq!(
+        output.with_user_address(wiped),
         Err(TransparentUserAddressError::NotForTransparentOutput)
     );
 }

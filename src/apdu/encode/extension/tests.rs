@@ -1,5 +1,7 @@
 use alloc::{vec, vec::Vec};
 
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
 use super::{
     OutputExtension, PaidOutputKind, UserAddressReceiver, UserAddressReceivers,
     UserAddressReceiversError, OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_ACCOUNT_LEN,
@@ -186,4 +188,19 @@ fn debug_does_not_print_the_receivers() {
         "{shown}"
     );
     assert!(shown.contains("UserAddressReceiver(0x02)"), "{shown}");
+}
+
+/// Compiles only for a type that wipes itself when dropped.
+fn assert_wiped_on_drop<T: ZeroizeOnDrop>() {}
+
+/// The receivers wipe themselves when dropped, so a value that is replaced or
+/// discarded leaves no address behind; an explicit wipe empties the value.
+#[test]
+fn user_address_receivers_are_wiped_on_drop_and_by_zeroize() {
+    assert_wiped_on_drop::<UserAddressReceivers>();
+
+    let mut receivers =
+        UserAddressReceivers::new(PaidOutputKind::Transparent, vec![orchard()]).expect("allowed");
+    receivers.zeroize();
+    assert!(receivers.receivers().is_empty());
 }

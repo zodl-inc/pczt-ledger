@@ -586,7 +586,8 @@ pub enum TransparentUserAddressError {
     /// The output is change: the app reads no extension after a derivation.
     ChangeOutput,
     /// The receivers were checked for a shielded output, so they may hold a
-    /// transparent receiver the app refuses beside a transparent output.
+    /// transparent receiver the app refuses beside a transparent output; or
+    /// they were wiped and hold none, which the app refuses there too.
     NotForTransparentOutput,
 }
 
@@ -598,7 +599,7 @@ impl core::fmt::Display for TransparentUserAddressError {
             }
             TransparentUserAddressError::NotForTransparentOutput => write!(
                 f,
-                "the user address receivers were checked for a shielded output"
+                "the user address receivers were checked for a shielded output, or were wiped"
             ),
         }
     }
@@ -628,7 +629,8 @@ impl TransparentOutputRecord {
     ///
     /// [`TransparentUserAddressError::ChangeOutput`] for a change output, and
     /// [`TransparentUserAddressError::NotForTransparentOutput`] for receivers
-    /// built for [`PaidOutputKind::Shielded`].
+    /// built for [`PaidOutputKind::Shielded`], or emptied by
+    /// [`Zeroize`] since they were built.
     pub fn with_user_address(
         self,
         receivers: UserAddressReceivers,
@@ -636,7 +638,10 @@ impl TransparentOutputRecord {
         if self.derivation.is_some() {
             return Err(TransparentUserAddressError::ChangeOutput);
         }
-        if receivers.kind() != PaidOutputKind::Transparent {
+        // An empty value is one `UserAddressReceivers::new` refuses for a
+        // transparent output, and the app refuses on the wire: only a wipe
+        // makes one.
+        if receivers.kind() != PaidOutputKind::Transparent || receivers.receivers().is_empty() {
             return Err(TransparentUserAddressError::NotForTransparentOutput);
         }
         Ok(TransparentOutputRecord {

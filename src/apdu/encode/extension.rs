@@ -30,7 +30,7 @@
 
 use alloc::vec::Vec;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// `PCZT_OUTPUT_EXTENSION_ACCOUNT`: the tag of the destination-account
 /// extension.
@@ -134,8 +134,15 @@ pub enum PaidOutputKind {
 /// The only constructor, [`UserAddressReceivers::new`], enforces those rules,
 /// so a value the app would refuse with `IncorrectData` cannot be built.
 ///
+/// The receivers are an address the user entered, so the value is wiped when
+/// dropped, wherever that happens. [`Zeroize`] wipes it by emptying it, which
+/// leaves a value `new` never builds for a transparent output: a wiped value
+/// is to be dropped, not attached or encoded, and
+/// [`TransparentOutputRecord::with_user_address`](super::TransparentOutputRecord::with_user_address)
+/// refuses it.
+///
 /// `Debug` shows the receivers' typecodes only.
-#[derive(Clone, PartialEq, Eq, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct UserAddressReceivers {
     /// The output kind the value is for.
     pub(crate) kind: PaidOutputKind,

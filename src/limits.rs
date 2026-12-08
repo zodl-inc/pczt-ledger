@@ -2204,6 +2204,10 @@ fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize,
 /// declared output that only the declared account's keys open is then one
 /// such an app cannot review; [`crate::plan::validate_plan`] refuses it
 /// ([`LimitViolation::DeclaredOutputUnreadable`]).
+///
+/// A user address the fit removes is wiped as it is dropped
+/// ([`UserAddressReceivers`](crate::apdu::encode::UserAddressReceivers) wipes
+/// itself on drop).
 pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds: &DeviceBounds) {
     let bounds = bounds.for_app(caps);
     if !bounds.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS) {
