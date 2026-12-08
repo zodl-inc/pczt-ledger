@@ -5781,8 +5781,11 @@ fn a_transparent_input_from_another_account_is_refused_before_streaming() {
 }
 
 /// A path at a depth the app reads no account from is refused as
-/// non-compliant: `check_bip44_compliance(OnlyCoinType)` accepts only the
-/// five-component BIP 44 form and the three-component ZIP 32 one.
+/// non-compliant. The v3.9.2 app these tests target (`caps`) checks a signing
+/// path with `check_bip44_compliance(OnlyCoinType)`, which accepts only the
+/// five-component BIP 44 form and the three-component ZIP 32 one; from
+/// v3.10.0 a transparent input's path goes through `TransparentSigning`,
+/// which accepts the first alone.
 #[test]
 fn a_transparent_input_path_of_the_wrong_depth_is_refused() {
     let fixture = fixture_v5_transparent_to_orchard();
@@ -5819,10 +5822,12 @@ fn a_transparent_input_path_of_the_wrong_depth_is_refused() {
     );
 }
 
-/// The firmware's `check_bip44_compliance(OnlyCoinType)` is mirrored
-/// pre-flight: an unhardened purpose — `m/44/1'/0'/0/0` — is a path the OS
-/// refuses to derive, and the device refuses it with `IncorrectData`
-/// mid-stream, so session construction refuses it up front.
+/// The firmware's `check_bip44_compliance` — under `OnlyCoinType` on the
+/// v3.9.2 app these tests target, and under `TransparentSigning` for a
+/// transparent input from v3.10.0 — is mirrored pre-flight: an unhardened
+/// purpose, `m/44/1'/0'/0/0`, is a path the OS refuses to derive, and the
+/// device refuses it with `IncorrectData` mid-stream, so session
+/// construction refuses it up front.
 #[test]
 fn an_unhardened_purpose_is_refused_before_streaming() {
     let fixture = fixture_v5_transparent_to_orchard();
@@ -6018,9 +6023,10 @@ fn an_output_path_that_derives_another_key_is_refused_before_streaming() {
 }
 
 /// A transparent output's derivation is checked under the firmware's
-/// `Full { is_change_path: true }` mode rather than the `OnlyCoinType` mode
-/// signing paths get: the five-component form, the internal scope, and the
-/// account and address-index bounds. Each shape the device refuses mid-stream
+/// `Full { is_change_path: true }` mode rather than the mode signing paths
+/// get (`OnlyCoinType` on the v3.9.2 app these tests target, and
+/// `TransparentSigning` or `Zip32Only` from v3.10.0): the five-component
+/// form, the internal scope, and the account and address-index bounds. Each shape the device refuses mid-stream
 /// is refused here first — the ones a PCZT can arrive with as
 /// `NonCompliantPath`, the ones the crate would stamp itself at the shaping
 /// parameters.

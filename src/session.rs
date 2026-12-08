@@ -1713,11 +1713,13 @@ impl LedgerSignSession {
 
 /// The mode a derivation path is checked under.
 ///
-/// `check_bip44_compliance` (`src/utils.rs` @ `22dc385`) takes a
-/// `Bip44CheckMode` saying how strict the check is, and which mode a path gets
-/// depends on where in the PCZT it was found. `Bip44CheckMode` is a firmware
-/// type with no counterpart in this crate, so its variants are named here in
-/// prose rather than linked; this enum is the host-side mirror of the choice.
+/// `check_bip44_compliance` (`src/utils.rs`) takes a `Bip44CheckMode` saying
+/// how strict the check is, and which mode a path gets depends on where in the
+/// PCZT it was found. `Bip44CheckMode` is a firmware type with no counterpart
+/// in this crate, so its variants are named here in prose rather than linked;
+/// this enum is the host-side mirror of the choice. The mode names below are
+/// those of the pin, v3.11.2, the same from v3.10.0; at `22dc385` both kinds
+/// of signing path go through a single `OnlyCoinType` mode instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathRule {
     /// A signing path: a transparent input's, which the app parses under
@@ -1747,7 +1749,8 @@ pub(crate) enum PathRule {
 /// Why one derivation path fails the firmware's `check_bip44_compliance` under
 /// `rule`, or `None` if it passes.
 ///
-/// Mirrors `src/utils.rs` @ `22dc385`. Under [`PathRule::SigningPath`]:
+/// Mirrors `src/utils.rs` @ `22dc385`, whose checks the pin runs too once a
+/// mode's shape test has passed. Under [`PathRule::SigningPath`]:
 /// hardened purpose (`44'` for the five-component transparent form, `32'` for
 /// the three-component shielded one), hardened coin type equal to the app
 /// build's, hardened account. Purpose and coin type are compared with the
