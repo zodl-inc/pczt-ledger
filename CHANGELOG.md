@@ -87,7 +87,10 @@ and this library adheres to Rust's notion of
   the app's own refusal of a shielded output it could not verify: the app shows `Transaction cannot
   be verified` where the review would start and answers that packet `Deny`, which the host cannot
   tell from a rejected review. A caller that shows this error as the user's decision should word
-  it so that it also fits a refusal by the device.
+  it so that it also fits a refusal by the device. Its `Display` now says the device answered Deny,
+  because the user declined or the app refused a transaction it could not verify, where it said the
+  user declined. The `Display` of `plan::PlanError::UndecryptableOutput` no longer says the device
+  refuses the output mid-stream.
 - `ceremony::run_session` and `ceremony::sign` take `on_user_action: FnMut(UserAction)`, called
   before each packet that raises a prompt (each account check, then the review), where they took
   `on_review: FnMut()`, called before the review packet only. Migrate `|| notify()` to

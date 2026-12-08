@@ -698,7 +698,7 @@ impl core::fmt::Display for PlanError {
                 f,
                 "{section} {index} is a nonzero output that opens under neither the account's \
                  internal incoming viewing key nor its external outgoing viewing key; the \
-                 device refuses it mid-stream as an output it cannot decrypt"
+                 device refuses it as an output it cannot decrypt"
             ),
             PlanError::ValueOutOfRange {
                 section,

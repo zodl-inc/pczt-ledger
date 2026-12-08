@@ -587,7 +587,8 @@ pub enum SessionError {
         /// value that is not a ZIP 32 account index.
         account: u32,
     },
-    /// The user declined on the device (`0x6985`, `AppSW::Deny`).
+    /// The device answered `Deny` (`0x6985`, `AppSW::Deny`): the user
+    /// declined, or the app refused the transaction itself (see below).
     ///
     /// [`Stage::Streaming`] covers both a rejected
     /// [`UserAction::CheckAccount`] confirmation, mid-stream and before any
@@ -819,7 +820,11 @@ impl core::fmt::Display for SessionError {
                 )
             }
             SessionError::UserRejected { stage } => {
-                write!(f, "the user declined on the device during {stage}")
+                write!(
+                    f,
+                    "the device answered Deny during {stage}: the user declined, or the app \
+                     refused a transaction it could not verify"
+                )
             }
             SessionError::WrongApp { status } => write!(
                 f,
