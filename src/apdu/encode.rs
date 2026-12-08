@@ -25,9 +25,12 @@
 //! published `rk` back to the account's `ak`; `rcv`, which opens the value
 //! commitment; and both `rseed`s, which open the note commitments. It is
 //! wiped when dropped, its `Debug` form redacts those fields along with the
-//! two addresses, and the `*_apdus` builders wipe the intermediate group
-//! buffers they encode from. The `*_groups` builders hand their buffers to the
-//! caller, who owns the wiping from there.
+//! two addresses and the output extension, and the `*_apdus` builders wipe the
+//! intermediate group buffers they encode from. Those buffers are allocated at
+//! their final length before a secret or an extension receiver is written, so
+//! no superseded allocation is left behind unwiped, and the receivers are
+//! written into them from the record, through no other buffer. The `*_groups`
+//! builders hand their buffers to the caller, who owns the wiping from there.
 
 use alloc::{vec, vec::Vec};
 
@@ -760,7 +763,11 @@ pub fn transparent_output_groups(
             None => {
                 write_compact_size(&mut deriv, 0);
                 if let Some(receivers) = &output.user_address {
-                    OutputExtension::UserAddress(receivers.clone()).write(&mut deriv);
+                    // Reserved before the receivers go in, so the buffer that
+                    // holds them never grows and leaves a copy behind; they
+                    // are written from the record, never cloned.
+                    deriv.reserve_exact(receivers.extension_len());
+                    receivers.write_extension(&mut deriv);
                 }
             }
             Some(d) => {
@@ -862,8 +869,9 @@ impl Zip32Derivation {
 /// declared identical ("the same packet types in the same order") apart from
 /// the optional trailing `notePlaintextVersion`.
 ///
-/// Wiped on drop, and `Debug` redacts `alpha`, `rcv`, both `rseed`s and both
-/// addresses; see the module docs.
+/// Wiped on drop, output extension receivers included, and `Debug` redacts
+/// `alpha`, `rcv`, both `rseed`s, both addresses and the output extension;
+/// see the module docs.
 ///
 /// Built only by [`crate::plan::build_plan`] from a parsed PCZT: there is no
 /// public constructor, and the fields that are secrets — `alpha`, `rcv`, both
@@ -942,9 +950,11 @@ impl core::fmt::Debug for ShieldedActionRecord {
         // What is shown is exactly what the chain publishes for this action:
         // `cv_net`, the nullifier, `rk`, `cmx` and the ephemeral key.
         // Everything else is redacted — the secrets that open the notes, the
-        // addresses, the two values (which the chain never publishes), and
+        // addresses, the two values (which the chain never publishes),
         // `spend_rho`, which is the nullifier of the action that created the
-        // spent note and so links this action to that transaction.
+        // spent note and so links this action to that transaction, and the
+        // output extension and kept user address, whose presence alone marks
+        // the output as a payment or a transfer to another account.
         f.debug_struct("ShieldedActionRecord")
             .field("cv_net", &self.cv_net)
             .field("nullifier", &self.nullifier)
@@ -964,8 +974,8 @@ impl core::fmt::Debug for ShieldedActionRecord {
             .field("rseed", &REDACTED)
             .field("rcv", &REDACTED)
             .field("note_plaintext_version", &self.note_plaintext_version)
-            .field("extension", &self.extension)
-            .field("declared_user_address", &self.declared_user_address)
+            .field("extension", &REDACTED)
+            .field("declared_user_address", &REDACTED)
             .finish()
     }
 }
@@ -1216,23 +1226,10 @@ fn shielded_action_groups_declaring(
 
         // 2f. Output metadata — 115 bytes, or 116 with the Ironwood
         //     notePlaintextVersion byte, then the optional extension block.
-        let mut meta = Vec::with_capacity(116);
-        meta.extend_from_slice(&a.recipient);
-        meta.extend_from_slice(&a.value.to_le_bytes());
-        meta.extend_from_slice(&a.rseed);
-        meta.extend_from_slice(&a.rcv);
-        if let Some(v) = a.note_plaintext_version {
-            meta.push(v);
-        }
-        // `parse_output_extensions` reads what follows `rcv` (Orchard) or the
-        // version byte (Ironwood) as the extension block.
-        if let Some(extension) = &a.extension {
-            extension.write(&mut meta);
-        }
         if let Some(OutputExtension::DestinationAccount(account)) = &a.extension {
             declarations.push((groups.len(), *account));
         }
-        groups.push(meta);
+        groups.push(output_metadata(a));
     }
 
     if !actions.is_empty() {
@@ -1242,6 +1239,39 @@ fn shielded_action_groups_declaring(
     }
 
     Ok((groups, declarations))
+}
+
+/// The output metadata packet of one action: `recipient`, `value`, `rseed`,
+/// `rcv`, the Ironwood `notePlaintextVersion` byte when present, then the
+/// extension block.
+///
+/// Allocated at its final length before `rseed` and `rcv` are written, so the
+/// buffer never grows with them in it: a `Vec` that grows frees its old
+/// allocation without wiping it, and only the buffer returned here reaches
+/// the caller's [`Zeroizing`] group list.
+fn output_metadata(a: &ShieldedActionRecord) -> Vec<u8> {
+    let len = a.recipient.len()
+        + core::mem::size_of_val(&a.value)
+        + a.rseed.len()
+        + a.rcv.len()
+        + a.note_plaintext_version
+            .as_ref()
+            .map_or(0, core::mem::size_of_val)
+        + a.extension.as_ref().map_or(0, OutputExtension::encoded_len);
+    let mut meta = Vec::with_capacity(len);
+    meta.extend_from_slice(&a.recipient);
+    meta.extend_from_slice(&a.value.to_le_bytes());
+    meta.extend_from_slice(&a.rseed);
+    meta.extend_from_slice(&a.rcv);
+    if let Some(v) = a.note_plaintext_version {
+        meta.push(v);
+    }
+    // `parse_output_extensions` reads what follows `rcv` (Orchard) or the
+    // version byte (Ironwood) as the extension block.
+    if let Some(extension) = &a.extension {
+        extension.write(&mut meta);
+    }
+    meta
 }
 
 /// The APDUs for a shielded bundle command.

@@ -411,6 +411,103 @@ fn an_ironwood_extension_follows_the_note_plaintext_version_byte() {
     );
 }
 
+/// Filler for the transparent receiver of the largest shielded user address.
+const LARGEST_P2PKH_FILL: u8 = 0x66;
+/// An account index for the redaction test below.
+const REDACTION_DECLARED_ACCOUNT: u32 = 7;
+
+/// The largest user address value beside a shielded output: one transparent
+/// receiver and the Sapling one.
+fn largest_shielded_user_address() -> UserAddressReceivers {
+    UserAddressReceivers::new(
+        PaidOutputKind::Shielded,
+        vec![
+            UserAddressReceiver::P2pkh([LARGEST_P2PKH_FILL; UA_TRANSPARENT_RECEIVER_LEN]),
+            UserAddressReceiver::Sapling([GOLDEN_SAPLING_FILL; UA_SHIELDED_RECEIVER_LEN]),
+        ],
+    )
+    .expect("allowed")
+}
+
+/// The output metadata packet holds `rseed` and `rcv`, so it is allocated at
+/// its final length and never grows: a `Vec` that regrows frees an allocation
+/// holding both without wiping it. Growth at least doubles the capacity, so a
+/// packet whose capacity equals its length was never regrown.
+#[test]
+fn the_output_metadata_packet_never_grows_past_its_allocation() {
+    for note_plaintext_version in [None, Some(NOTE_VERSION_IRONWOOD)] {
+        for extension in [
+            None,
+            Some(OutputExtension::DestinationAccount(
+                MAX_DECLARED_ACCOUNT_INDEX,
+            )),
+            Some(OutputExtension::UserAddress(largest_shielded_user_address())),
+        ] {
+            let mut action = orchard_action_vector();
+            action.note_plaintext_version = note_plaintext_version;
+            action.extension = extension.clone();
+            let meta = super::output_metadata(&action);
+            assert_eq!(
+                meta.capacity(),
+                meta.len(),
+                "{note_plaintext_version:?} {extension:?}"
+            );
+            let groups =
+                shielded_action_groups(&[action], Some(&orchard_trailer_vector())).unwrap();
+            assert_eq!(groups[6], meta);
+            assert_eq!(groups[6].capacity(), groups[6].len());
+        }
+    }
+}
+
+/// The transparent `bip32_derivation` packet is reserved for the user address
+/// before the receivers are written, so it does not regrow with them in it.
+#[test]
+fn the_transparent_user_address_packet_never_grows_with_the_receivers_in_it() {
+    let largest = UserAddressReceivers::new(
+        PaidOutputKind::Transparent,
+        vec![
+            UserAddressReceiver::Sapling([GOLDEN_SAPLING_FILL; UA_SHIELDED_RECEIVER_LEN]),
+            UserAddressReceiver::Orchard([USER_ADDRESS_RECEIVER_FILL; UA_SHIELDED_RECEIVER_LEN]),
+        ],
+    )
+    .expect("allowed");
+    let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None)
+        .with_user_address(largest)
+        .expect("an external output");
+    let groups = transparent_output_groups(&[output]).unwrap();
+    let deriv = &groups[3];
+    assert_eq!(deriv.capacity(), deriv.len());
+}
+
+/// The output extension and the kept user address are redacted in the
+/// record's `Debug` form: the chain publishes neither, and their presence
+/// alone tells a payment from change.
+#[test]
+fn a_shielded_action_record_redacts_its_output_extension_in_debug() {
+    let mut declared = orchard_action_vector();
+    declared.extension = Some(OutputExtension::DestinationAccount(
+        REDACTION_DECLARED_ACCOUNT,
+    ));
+    declared.declared_user_address = Some(largest_shielded_user_address());
+    let shown = format!("{declared:?}");
+    assert!(shown.contains("extension: \"[redacted]\""), "{shown}");
+    assert!(
+        shown.contains("declared_user_address: \"[redacted]\""),
+        "{shown}"
+    );
+    for leaked in ["DestinationAccount", "UserAddress"] {
+        assert!(!shown.contains(leaked), "{leaked} leaked into {shown}");
+    }
+
+    // Presence is not shown either: each record reads as one without.
+    let mut paying = orchard_action_vector();
+    paying.extension = Some(OutputExtension::UserAddress(largest_shielded_user_address()));
+    let plain = format!("{:?}", orchard_action_vector());
+    assert_eq!(shown, plain);
+    assert_eq!(format!("{paying:?}"), plain);
+}
+
 /// The action record's `Debug` form publishes what the chain publishes and
 /// nothing that opens or links it: `alpha`, `rcv`, both `rseed`s, both
 /// addresses and the ciphertexts are redacted.

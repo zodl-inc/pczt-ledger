@@ -45,6 +45,9 @@ pub const OUTPUT_EXTENSION_ACCOUNT_LEN: u8 = 4;
 /// is defined from this one).
 pub const MAX_DECLARED_ACCOUNT_INDEX: u32 = 100;
 
+/// The bytes ahead of an extension entry's value: its `tag u8` and `len u8`.
+const ENTRY_HEADER_LEN: usize = 2;
+
 /// `UA_TYPECODE_P2PKH` (ZIP 316).
 pub const UA_TYPECODE_P2PKH: u8 = 0x00;
 /// `UA_TYPECODE_P2SH` (ZIP 316).
@@ -239,14 +242,31 @@ impl UserAddressReceivers {
         &self.receivers
     }
 
-    /// The encoded value: each receiver as `typecode · bytes`.
-    fn value(&self) -> Vec<u8> {
-        let mut value = Vec::new();
+    /// The length of the encoded value: each receiver as `typecode · bytes`.
+    fn value_len(&self) -> usize {
+        self.receivers
+            .iter()
+            .map(|receiver| core::mem::size_of_val(&receiver.typecode()) + receiver.bytes().len())
+            .sum()
+    }
+
+    /// The number of bytes [`UserAddressReceivers::write_extension`] appends.
+    pub(crate) fn extension_len(&self) -> usize {
+        ENTRY_HEADER_LEN + self.value_len()
+    }
+
+    /// Appends the user address entry, `tag · len · value`, to an output
+    /// metadata packet, writing each receiver straight into `out` so that no
+    /// other buffer ever holds the receiver bytes.
+    pub(crate) fn write_extension(&self, out: &mut Vec<u8>) {
+        out.push(OUTPUT_EXTENSION_USER_ADDRESS);
+        out.push(
+            u8::try_from(self.value_len()).expect("at most two receivers of at most 44 bytes each"),
+        );
         for receiver in &self.receivers {
-            value.push(receiver.typecode());
-            value.extend_from_slice(receiver.bytes());
+            out.push(receiver.typecode());
+            out.extend_from_slice(receiver.bytes());
         }
-        value
     }
 }
 
@@ -286,7 +306,22 @@ impl OutputExtension {
         }
     }
 
+    /// The number of bytes [`OutputExtension::write`] appends: the tag, the
+    /// length byte and the value.
+    pub(crate) fn encoded_len(&self) -> usize {
+        match self {
+            OutputExtension::DestinationAccount(_) => {
+                ENTRY_HEADER_LEN + usize::from(OUTPUT_EXTENSION_ACCOUNT_LEN)
+            }
+            OutputExtension::UserAddress(receivers) => receivers.extension_len(),
+        }
+    }
+
     /// Appends the entry, `tag · len · value`, to an output metadata packet.
+    ///
+    /// A caller that has written secrets into `out` reserves
+    /// [`OutputExtension::encoded_len`] first: a `Vec` that grows here would
+    /// free its old allocation, secrets included, without wiping it.
     pub(crate) fn write(&self, out: &mut Vec<u8>) {
         match self {
             OutputExtension::DestinationAccount(index) => {
@@ -294,15 +329,7 @@ impl OutputExtension {
                 out.push(OUTPUT_EXTENSION_ACCOUNT_LEN);
                 out.extend_from_slice(&index.to_le_bytes());
             }
-            OutputExtension::UserAddress(receivers) => {
-                let value = receivers.value();
-                out.push(OUTPUT_EXTENSION_USER_ADDRESS);
-                out.push(
-                    u8::try_from(value.len())
-                        .expect("at most two receivers of at most 44 bytes each"),
-                );
-                out.extend_from_slice(&value);
-            }
+            OutputExtension::UserAddress(receivers) => receivers.write_extension(out),
         }
     }
 }
