@@ -78,6 +78,10 @@ and this library adheres to Rust's notion of
   `LedgerSignSession::next_deadline` returns `Deadline::UserReview` where it returned
   `Deadline::Normal`, and the reply before it reports `SessionStatus::AwaitingUserAction` where it
   reported `MoreApdus`. A rejection there is `SessionError::UserRejected` in `Stage::Streaming`.
+  `UserAction` gains the `CheckAccount` variant, so an exhaustive `match` on `UserAction` needs an
+  arm for it. A caller that took `pending_user_action().is_some()` or
+  `SessionStatus::AwaitingUserAction` to mean the review is next must now match
+  `UserAction::ReviewTransaction`, since an account check is announced the same way mid-stream.
 - `session::SessionError::UserRejected` in `Stage::Streaming` now also covers, from app v3.11.1,
   the app's own refusal of a shielded output it could not verify: the app shows `Transaction cannot
   be verified` where the review would start and answers that packet `Deny`, which the host cannot
