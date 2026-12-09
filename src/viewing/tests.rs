@@ -1,7 +1,7 @@
 use super::*;
 
 use orchard::keys::SpendingKey;
-use zcash_transparent::keys::AccountPrivKey;
+use zcash_keys::keys::transparent::AccountPrivKey;
 
 /// Neither key type shows anything of its key in `Debug`: a full viewing key
 /// identifies and decrypts every note of the account, and the transparent

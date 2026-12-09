@@ -6,7 +6,7 @@ authors = [
     "John Boyd <john@coldnoise.net>",
 ]
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.91"
 # The MSRV-aware resolver: `cargo update` prefers dependency releases whose
 # `rust-version` this crate's MSRV meets, so a lockfile refresh cannot quietly
 # raise the MSRV.
@@ -36,24 +36,29 @@ rustdoc-args = ["--cfg", "docsrs"]
 # builds, and in a published library it would pin every downstream graph with
 # it.
 #
-# `pczt` 0.10.0-pre.0 and the librustzcash crates below are one pre-release
-# generation that pins itself exactly (`pczt` requires `zcash_protocol`
-# `=0.11.0-pre.0`, and so on), so these requirements name that generation and
-# move together: a `zcash_protocol` or `zcash_transparent` other than the one
-# `pczt` resolves is a second copy whose types do not interconvert with it.
-pczt = { version = "0.10.0-pre.0", default-features = false, features = [
+# The librustzcash crates below are one generation that moves together: a
+# `zcash_protocol` or `zcash_transparent` other than the one `pczt` resolves is
+# a second copy whose types do not interconvert with it. Until that generation
+# is released, `[patch.crates-io]` below supplies it from one librustzcash
+# revision.
+pczt = { version = "0.10", default-features = false, features = [
     "orchard",
     "transparent",
     "signer",
 ] }
-zcash_protocol = { version = "0.11.0-pre.0", default-features = false }
+zcash_protocol = { version = "0.11", default-features = false }
 # Without the proving stack: no `circuit` (halo2) or `multicore` (rayon).
-orchard = { version = "0.16", default-features = false }
-zcash_transparent = { version = "0.11.0-pre.0", default-features = false, features = [
+orchard = { version = "=0.17.0-pre.0", default-features = false }
+zcash_transparent = { version = "0.12", default-features = false, features = [
     "transparent-inputs",
 ] }
-zcash_address = { version = "0.14.0-pre.0", default-features = false }
+zcash_address = { version = "0.14", default-features = false }
 zcash_encoding = { version = "0.5", default-features = false }
+# The transparent account keys (`AccountPubKey`, `NonHardenedChildIndex`, ...)
+# live here since `zcash_transparent` 0.12; only the transparent half is used.
+zcash_keys = { version = "0.17", default-features = false, features = [
+    "transparent-inputs",
+] }
 zip32 = { version = "0.3", default-features = false }
 secp256k1 = { version = "0.33", default-features = false }
 subtle = { version = "2", default-features = false }
@@ -76,6 +81,7 @@ std = [
     "zcash_transparent/std",
     "zcash_address/std",
     "zcash_encoding/std",
+    "zcash_keys/std",
     "zip32/std",
     "secp256k1/std",
     "subtle/std",
@@ -91,17 +97,32 @@ transport-speculos = ["std"]
 
 [dev-dependencies]
 hex = "0.4"
-pczt = { version = "0.10.0-pre.0", default-features = false, features = [
+pczt = { version = "0.10", default-features = false, features = [
     "io-finalizer",
     "spend-finalizer",
     "tx-extractor",
     "zcp-builder",
 ] }
-zcash_primitives = { version = "0.31.0-pre.0", features = ["transparent-inputs"] }
-zcash_transparent = { version = "0.11.0-pre.0", features = ["transparent-inputs"] }
-zcash_protocol = { version = "0.11.0-pre.0", features = ["local-consensus"] }
+zcash_primitives = { version = "0.31", features = ["transparent-inputs"] }
+zcash_transparent = { version = "0.12", features = ["transparent-inputs"] }
+zcash_protocol = { version = "0.11", features = ["local-consensus"] }
 rand = "0.10"
-sapling_crypto = { package = "sapling-crypto", version = "0.9" }
+sapling_crypto = { package = "sapling-crypto", version = "=0.10.0-pre.0" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# The librustzcash generation this crate builds against (`pczt` 0.10,
+# `zcash_transparent` 0.12, `zcash_protocol` 0.11, `orchard` 0.17.0-pre.0) is
+# not yet released to crates.io, so each librustzcash crate in the graph is
+# taken from this one revision of the repository. Remove this block, and the
+# `allow-git` entry in `deny.toml`, once those crates are released and the
+# requirements above resolve from crates.io.
+[patch.crates-io]
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }

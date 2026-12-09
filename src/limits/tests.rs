@@ -288,6 +288,12 @@ fn the_fallback_bounds_bracket_every_real_set() {
         real.iter().all(DeviceBounds::nu7_branch)
     );
     assert!(!most.nu7_branch());
+    assert_eq!(most.nu8_branch(), real.iter().any(DeviceBounds::nu8_branch));
+    assert_eq!(
+        strictest.nu8_branch(),
+        real.iter().all(DeviceBounds::nu8_branch)
+    );
+    assert!(!most.nu8_branch());
 
     for bounds in [most, strictest].iter().chain(real.iter()) {
         assert_eq!(

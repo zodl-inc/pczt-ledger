@@ -1080,7 +1080,7 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     }
 
     // A branch this crate knows and the connected app does not; see
-    // `DeviceBounds::nu7_branch`.
+    // `DeviceBounds::nu7_branch` and `DeviceBounds::nu8_branch`.
     if !device_knows_branch(plan.global.consensus_branch_id, bounds) {
         out.push(LimitViolation::BranchIdUnsupportedByDevice {
             got: u32::from(plan.global.consensus_branch_id),
@@ -1129,6 +1129,7 @@ const fn device_knows_branch(branch: BranchId, bounds: &DeviceBounds) -> bool {
         | BranchId::Nu6_2
         | BranchId::Nu6_3 => true,
         BranchId::Nu7 => bounds.nu7_branch,
+        BranchId::Nu8 => bounds.nu8_branch,
     }
 }
 

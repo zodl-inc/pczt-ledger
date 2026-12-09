@@ -47,7 +47,7 @@ use orchard::{
     pczt::UnsupportedBundleVersion,
 };
 use subtle::ConstantTimeEq;
-use zcash_transparent::keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 
 use crate::apdu::encode::COMPRESSED_PUBKEY_SIZE;
 
