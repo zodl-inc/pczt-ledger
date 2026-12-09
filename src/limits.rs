@@ -178,8 +178,9 @@ pub struct DeviceBounds {
     /// Whether the app accepts the NU8 consensus branch id (`0x42E13092`).
     ///
     /// No known version does: every supported app links `zcash_protocol`
-    /// 0.10.4, which has no `BranchId::Nu8`, so `parse_global`'s
-    /// `BranchId::try_from` refuses the id at the header. This crate's
+    /// 0.10.4 (`Cargo.lock` at `0e048bb`, `22dc385` and `1a0f649`), which has
+    /// no `BranchId::Nu8`, so `parse_global`'s `BranchId::try_from` refuses
+    /// the id at the header. This crate's
     /// `zcash_protocol` 0.11 accepts it, so without this the refusal would
     /// come from the device instead of before the first APDU. See
     /// [`LimitViolation::BranchIdUnsupportedByDevice`].
@@ -842,10 +843,10 @@ pub enum LimitViolation {
     },
     /// `consensus_branch_id` is a branch this crate knows and the connected
     /// app does not: NU7 (`0x77190AD9`) and NU8 (`0x42E13092`), on every known
-    /// version. The app
-    /// refuses it at the header APDU (`BranchId::try_from` in `parse_global`,
-    /// `src/parser/pczt/common.rs`), so nothing would be signed; this pulls
-    /// the refusal before the first APDU. See [`DeviceBounds::nu7_branch`] and [`DeviceBounds::nu8_branch`].
+    /// version. The app refuses it at the header APDU (`BranchId::try_from` in
+    /// `parse_global`, `src/parser/pczt/common.rs`), so nothing would be
+    /// signed; this pulls the refusal before the first APDU. See
+    /// [`DeviceBounds::nu7_branch`] and [`DeviceBounds::nu8_branch`].
     BranchIdUnsupportedByDevice {
         /// The value in the PCZT.
         got: u32,
