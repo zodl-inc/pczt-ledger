@@ -3311,6 +3311,47 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
     );
 }
 
+/// NU8 (`0x42E13092`) is a branch this crate's `zcash_protocol` knows and the
+/// extractor accepts for a v6 transaction, but no known app's header parser
+/// does (`zcash_protocol` 0.10.4 has no `BranchId::Nu8`). The plan builds;
+/// validation against every device bounds set refuses it, and the session
+/// refuses it before any APDU is queued.
+#[test]
+fn an_nu8_branch_id_is_refused_before_the_first_apdu() {
+    let nu8 = u32::from(BranchId::Nu8);
+    assert_eq!(nu8, 0x42E1_3092);
+    let v6 = fixture_v6_ironwood();
+    let retagged = patch_branch_id(v6.bytes.clone(), nu8);
+    let pczt = Pczt::parse(&retagged).expect("parses");
+    let plan = build_plan(&pczt).expect("the extractor's branch check accepts NU8 for v6");
+    for bounds in [
+        DeviceBounds::V3_9_2,
+        DeviceBounds::V3_9_3,
+        DeviceBounds::V3_9_4,
+        DeviceBounds::MOST_RESTRICTIVE,
+        DeviceBounds::MOST_PERMISSIVE,
+    ] {
+        let violations = validate_plan(&plan, &bounds).expect_err("no app knows NU8");
+        assert!(
+            violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu8 }),
+            "{violations:?}"
+        );
+    }
+    let err = LedgerSignSession::new(&retagged, caps(), v6.params(None))
+        .expect_err("the session refuses it before any APDU is queued");
+    assert!(
+        matches!(
+            &err,
+            SessionError::Validation(v) if v.iter().any(|x| matches!(
+                x,
+                LedgerViolation::Limit(LimitViolation::BranchIdUnsupportedByDevice { got })
+                    if *got == nu8
+            ))
+        ),
+        "unexpected error: {err}"
+    );
+}
+
 /// The app has no PCZT Sapling command at all, so a Sapling bundle would be
 /// invisible to both the review and the signature.
 #[test]
