@@ -115,14 +115,15 @@ serde_json = "1"
 # The librustzcash generation this crate builds against (`pczt` 0.10,
 # `zcash_transparent` 0.12, `zcash_protocol` 0.11, `orchard` 0.17.0-pre.0) is
 # not yet released to crates.io, so each librustzcash crate in the graph is
-# taken from this one revision of the repository. Remove this block, and the
+# taken from one revision of zcash/librustzcash `main`, `709c8d91`, which
+# includes the Arti 0.44 move (#3507). Remove this block, and the
 # `allow-git` entry in `deny.toml`, once those crates are released and the
 # requirements above resolve from crates.io.
 [patch.crates-io]
-pczt = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "9fc2d94f8f6911419deb5ed2c23bbf921229f581" }
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "709c8d918dc9e4df71c8700e30178a6c78443aa9" }
