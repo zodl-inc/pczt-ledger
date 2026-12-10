@@ -22,6 +22,19 @@ and this library adheres to Rust's notion of
 - Until those crates are released, they are resolved from one librustzcash
   revision through `[patch.crates-io]`. The patch is removed once they are
   published.
+- Dependencies move to the pre-release generation of the librustzcash crates on
+  `main`: `zcash_protocol` 0.12.0-pre.0, `zcash_transparent` 0.13.0-pre.0,
+  `zcash_address` 0.15.0-pre.0, `zcash_encoding` 0.6.0-pre.0, `zcash_keys`
+  0.18.0-pre.0 and, for the tests, `zcash_primitives` 0.32.0-pre.0, all
+  resolved from one librustzcash revision (`15e2d9cb`) through
+  `[patch.crates-io]`. `zcash_script` moves to 0.7.0-pre.0 through
+  `zcash_transparent`. The public API and the bytes sent to the device are
+  unchanged.
+- A unified address that holds a post-quantum P2SH receiver (typecode `0x04`,
+  Revision 2) now decodes as such in the `zcash_address` types that
+  `pairing::parse_unified_address` returns. That function still accepts only
+  the Revision 0 addresses the device produces, so it rejects such an address
+  as an unsupported revision.
 
 ## [0.1.0-pre.0] - 2026-10-02
 
