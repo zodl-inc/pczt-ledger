@@ -44,3 +44,7 @@ wildcards = "deny"
 # where the signing path's code comes from, and wants a review of its own.
 unknown-registry = "deny"
 unknown-git = "deny"
+# The one git source: the unreleased librustzcash revision that
+# `[patch.crates-io]` in Cargo.toml selects. Present on the feature branch
+# only; remove it together with that patch block.
+allow-git = ["https://github.com/zcash/librustzcash"]

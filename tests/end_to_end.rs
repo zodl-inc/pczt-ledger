@@ -64,6 +64,7 @@ use pczt::{
     Pczt,
 };
 use zcash_address::unified::Encoding;
+use zcash_keys::keys::transparent::{AccountPrivKey, IncomingViewingKey, NonHardenedChildIndex};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding, PcztResult},
     fees::zip317,
@@ -77,7 +78,6 @@ use zcash_protocol::{
 use zcash_transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut},
-    keys::{AccountPrivKey, IncomingViewingKey, NonHardenedChildIndex},
 };
 #[cfg(feature = "std")]
 use zeroize::Zeroizing;
@@ -133,6 +133,7 @@ fn v5_network() -> LocalNetwork {
         nu6_2: Some(BlockHeight::from_u32(9)),
         nu6_3: None,
         nu7: None,
+        nu8: None,
     }
 }
 
@@ -301,7 +302,7 @@ fn change_info_at(index: u32, output_index: usize) -> ChangeInfo {
     let index = NonHardenedChildIndex::from_index(index).expect("a non-hardened index");
     let pubkey = account_pubkey()
         .derive_address_pubkey(
-            zcash_transparent::keys::TransparentKeyScope::INTERNAL,
+            zcash_keys::keys::transparent::TransparentKeyScope::INTERNAL,
             index,
         )
         .expect("the address pubkey derives")
@@ -328,7 +329,7 @@ fn orchard_keys() -> (SpendingKey, FullViewingKey) {
 /// The fixture account's BIP 44 account-level public key, from which every
 /// transparent pubkey the fixtures stamp derives. Both fixture networks share
 /// the testnet coin type, so one key serves them all.
-fn account_pubkey() -> zcash_transparent::keys::AccountPubKey {
+fn account_pubkey() -> zcash_keys::keys::transparent::AccountPubKey {
     AccountPrivKey::from_seed(&v5_network(), &SEED, zip32::AccountId::ZERO)
         .expect("account key derives")
         .to_account_pubkey()
@@ -3310,6 +3311,47 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
     );
 }
 
+/// NU8 (`0x42E13092`) is a branch this crate's `zcash_protocol` knows and the
+/// extractor accepts for a v6 transaction, but no known app's header parser
+/// does (`zcash_protocol` 0.10.4 has no `BranchId::Nu8`). The plan builds;
+/// validation against every device bounds set refuses it, and the session
+/// refuses it before any APDU is queued.
+#[test]
+fn an_nu8_branch_id_is_refused_before_the_first_apdu() {
+    let nu8 = u32::from(BranchId::Nu8);
+    assert_eq!(nu8, 0x42E1_3092);
+    let v6 = fixture_v6_ironwood();
+    let retagged = patch_branch_id(v6.bytes.clone(), nu8);
+    let pczt = Pczt::parse(&retagged).expect("parses");
+    let plan = build_plan(&pczt).expect("the extractor's branch check accepts NU8 for v6");
+    for bounds in [
+        DeviceBounds::V3_9_2,
+        DeviceBounds::V3_9_3,
+        DeviceBounds::V3_9_4,
+        DeviceBounds::MOST_RESTRICTIVE,
+        DeviceBounds::MOST_PERMISSIVE,
+    ] {
+        let violations = validate_plan(&plan, &bounds).expect_err("no app knows NU8");
+        assert!(
+            violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu8 }),
+            "{violations:?}"
+        );
+    }
+    let err = LedgerSignSession::new(&retagged, caps(), v6.params(None))
+        .expect_err("the session refuses it before any APDU is queued");
+    assert!(
+        matches!(
+            &err,
+            SessionError::Validation(v) if v.iter().any(|x| matches!(
+                x,
+                LedgerViolation::Limit(LimitViolation::BranchIdUnsupportedByDevice { got })
+                    if *got == nu8
+            ))
+        ),
+        "unexpected error: {err}"
+    );
+}
+
 /// The app has no PCZT Sapling command at all, so a Sapling bundle would be
 /// invisible to both the review and the signature.
 #[test]
@@ -4811,7 +4853,7 @@ fn a_signed_pczt_finalizes_and_extracts_to_a_transaction() {
 
     // `<push> <sig ‖ sighash_type> <push 33> <pubkey>`.
     let bundle = tx.transparent_bundle().expect("a transparent bundle");
-    let script_sig: &[u8] = &bundle.vin[0].script_sig().0 .0;
+    let script_sig: &[u8] = &bundle.vin()[0].script_sig().0 .0;
     let sig_len = usize::from(script_sig[0]);
     let der = &script_sig[1..sig_len];
     let sighash_type = script_sig[sig_len];
@@ -8172,7 +8214,7 @@ mod pairing_flow {
         pairing::transparent_address_path(
             Network::Test,
             account,
-            zcash_transparent::keys::TransparentKeyScope::EXTERNAL,
+            zcash_keys::keys::transparent::TransparentKeyScope::EXTERNAL,
             index(max),
         )
         .expect("the bound is inclusive");
@@ -8183,7 +8225,7 @@ mod pairing_flow {
             let err = pairing::transparent_address_path(
                 Network::Test,
                 account,
-                zcash_transparent::keys::TransparentKeyScope::EXTERNAL,
+                zcash_keys::keys::transparent::TransparentKeyScope::EXTERNAL,
                 index(over),
             )
             .expect_err("past the device's bound");

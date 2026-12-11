@@ -5,7 +5,7 @@ use crate::session::Network;
 use crate::test_support::{
     orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_derivation, v5_plan,
 };
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{BranchId, NetworkType};
 
 // ---------------------------------------------------------------------------
 // Limits and capabilities
@@ -281,13 +281,18 @@ fn the_fallback_bounds_bracket_every_real_set() {
         strictest.hashed_memo_review(),
         real.iter().all(DeviceBounds::hashed_memo_review)
     );
-    // Likewise a branch: NU7 is known to no real app, so to neither set.
-    assert_eq!(most.nu7_branch(), real.iter().any(DeviceBounds::nu7_branch));
-    assert_eq!(
-        strictest.nu7_branch(),
-        real.iter().all(DeviceBounds::nu7_branch)
-    );
-    assert!(!most.nu7_branch());
+    // Likewise a branch: NU7 and NU8 are known to no real app, so to neither
+    // set.
+    for branch in [BranchId::Nu7, BranchId::Nu8] {
+        let accepted = |b: &DeviceBounds| b.branch_support(branch) == BranchSupport::Accepted;
+        assert_eq!(accepted(&most), real.iter().any(accepted), "{branch:?}");
+        assert_eq!(
+            accepted(&strictest),
+            real.iter().all(accepted),
+            "{branch:?}"
+        );
+        assert!(!accepted(&most), "{branch:?}");
+    }
 
     for bounds in [most, strictest].iter().chain(real.iter()) {
         assert_eq!(
@@ -303,6 +308,49 @@ fn the_fallback_bounds_bracket_every_real_set() {
     // `src/parser/pczt.rs` @ `22dc385`).
     assert_eq!(MAX_DISPLAYED_SHIELDED_OUTPUTS, 4);
     assert_eq!(MAX_RETAINED_MEMO_BYTES, 1024);
+}
+
+/// Every branch before NU7 is accepted at the header on every bounds set, and
+/// NU7 and NU8 are refused there on every one: no supported app links a
+/// `zcash_protocol` that knows either.
+#[test]
+fn branch_support_on_every_known_set() {
+    let sets = [
+        DeviceBounds::V3_9_2,
+        DeviceBounds::V3_9_3,
+        DeviceBounds::V3_9_4,
+        DeviceBounds::MOST_RESTRICTIVE,
+        DeviceBounds::MOST_PERMISSIVE,
+    ];
+    let known = [
+        BranchId::Sprout,
+        BranchId::Overwinter,
+        BranchId::Sapling,
+        BranchId::Blossom,
+        BranchId::Heartwood,
+        BranchId::Canopy,
+        BranchId::Nu5,
+        BranchId::Nu6,
+        BranchId::Nu6_1,
+        BranchId::Nu6_2,
+        BranchId::Nu6_3,
+    ];
+    for bounds in sets {
+        for branch in known {
+            assert_eq!(
+                bounds.branch_support(branch),
+                BranchSupport::Accepted,
+                "{branch:?}"
+            );
+        }
+        for branch in [BranchId::Nu7, BranchId::Nu8] {
+            assert_eq!(
+                bounds.branch_support(branch),
+                BranchSupport::RefusedAtHeader,
+                "{branch:?}"
+            );
+        }
+    }
 }
 
 #[test]

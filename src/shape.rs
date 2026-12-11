@@ -36,7 +36,7 @@ use alloc::{
 };
 
 use pczt::{roles::updater::Updater, Pczt};
-use zcash_transparent::keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 use zip32::AccountId;
 
 use crate::apdu::encode::TxFormat;
