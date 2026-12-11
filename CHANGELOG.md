@@ -23,10 +23,10 @@ and this library adheres to Rust's notion of
   revision through `[patch.crates-io]`. The patch is removed once they are
   published.
 - Dependencies move to the pre-release generation of the librustzcash crates on
-  `main`: `zcash_protocol` 0.12.0-pre.0, `zcash_transparent` 0.13.0-pre.0,
+  `main`: `zcash_protocol` 0.12.0-pre.1, `zcash_transparent` 0.13.0-pre.0,
   `zcash_address` 0.15.0-pre.0, `zcash_encoding` 0.6.0-pre.0, `zcash_keys`
   0.18.0-pre.0 and, for the tests, `zcash_primitives` 0.32.0-pre.0, all
-  resolved from one librustzcash revision (`15e2d9cb`) through
+  resolved from one librustzcash revision (`5cb957bc`) through
   `[patch.crates-io]`. `zcash_script` moves to 0.7.0-pre.0 through
   `zcash_transparent`. The public API and the bytes sent to the device are
   unchanged.
