@@ -8,12 +8,19 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Added
-- `pczt_ledger::limits::DeviceBounds::nu8_branch`. `false` on every known app
-  version, so a PCZT on the NU8 consensus branch is refused before the first
-  APDU with `LimitViolation::BranchIdUnsupportedByDevice`.
+- `pczt_ledger::limits::BranchSupport`.
+- `pczt_ledger::limits::DeviceBounds::branch_support`.
 
 ### Changed
 - MSRV: 1.88 -> 1.91.
+- `pczt_ledger::limits::DeviceBounds::nu7_branch() -> bool` is replaced by
+  `DeviceBounds::branch_support(BranchId::Nu7) -> BranchSupport`: `true` is
+  `BranchSupport::Accepted` and `false` is `BranchSupport::RefusedAtHeader`.
+- A PCZT on the NU8 consensus branch (`0x42E13092`) now builds a plan and is
+  refused before the first APDU with
+  `LimitViolation::BranchIdUnsupportedByDevice`; it used to be refused with
+  `PlanError::UnknownBranchId`. `DeviceBounds::branch_support(BranchId::Nu8)`
+  is `BranchSupport::RefusedAtHeader` on every known app version.
 - Dependencies move to the next librustzcash generation: `pczt` 0.10.0-pre.0 ->
   0.10, `zcash_protocol` 0.11.0-pre.0 -> 0.11, `zcash_transparent`
   0.11.0-pre.0 -> 0.12, `zcash_address` 0.14.0-pre.0 -> 0.14, `orchard` 0.16 ->

@@ -41,7 +41,7 @@ use crate::apdu::encode::{
     TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD, PCZT_VERSION_V5,
     PCZT_VERSION_V6, SIGHASH_ALL,
 };
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{BranchId, NetworkType};
 
 /// `MAX_PCZT_TRANSPARENT_OUTPUTS_NUMBER` — unchanged across every supported
 /// app version; also carried in [`DeviceBounds`] for uniformity.
@@ -69,6 +69,18 @@ pub const MAX_CHANGE_OUTPUTS: usize = 1;
 /// `MEMO_HASH_DISPLAY_LEN` — what a memo rendered as its hash retains: 64
 /// hex characters (`src/parser/pczt.rs` @ `22dc385`).
 pub const MEMO_HASH_DISPLAY_LEN: usize = 64;
+
+/// Whether a connected app's header parser accepts a consensus branch id; see
+/// [`DeviceBounds::branch_support`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchSupport {
+    /// `parse_global` accepts the id.
+    Accepted,
+    /// `parse_global`'s `BranchId::try_from` refuses the id, so the app refuses
+    /// the PCZT at the header APDU; see
+    /// [`LimitViolation::BranchIdUnsupportedByDevice`].
+    RefusedAtHeader,
+}
 
 /// The record bounds one app version enforces.
 ///
@@ -164,27 +176,29 @@ pub struct DeviceBounds {
     /// reports, and splits into no more notes than it allows. See
     /// [`LimitViolation::TooManyChangeOutputs`] for the check.
     pub(crate) change_outputs: usize,
-    /// Whether the app accepts the NU7 consensus branch id (`0x77190AD9`).
+    /// How the app's header parser treats the NU7 consensus branch id
+    /// (`0x77190AD9`); read through [`DeviceBounds::branch_support`].
     ///
-    /// No known version does. Every supported app links `zcash_protocol`
-    /// 0.10.4 (`Cargo.lock` at `0e048bb`, `22dc385` and `1a0f649`), where
-    /// `BranchId::Nu7` exists only under `cfg(zcash_unstable = "nu7")`, which
-    /// the app's build does not set, so `parse_global`'s `BranchId::try_from`
-    /// refuses the id at the header. This crate's `zcash_protocol` 0.11
-    /// accepts it unconditionally, so without this the refusal would come from
-    /// the device instead of before the first APDU. See
+    /// [`BranchSupport::RefusedAtHeader`] on every known version. Every
+    /// supported app links `zcash_protocol` 0.10.4 (`Cargo.lock` at `0e048bb`,
+    /// `22dc385` and `1a0f649`), where `BranchId::Nu7` exists only under
+    /// `cfg(zcash_unstable = "nu7")`, which the app's build does not set, so
+    /// `parse_global`'s `BranchId::try_from` refuses the id at the header. This
+    /// crate's `zcash_protocol` accepts it unconditionally, so without this the
+    /// refusal would come from the device instead of before the first APDU. See
     /// [`LimitViolation::BranchIdUnsupportedByDevice`].
-    pub(crate) nu7_branch: bool,
-    /// Whether the app accepts the NU8 consensus branch id (`0x42E13092`).
+    pub(crate) nu7_branch: BranchSupport,
+    /// How the app's header parser treats the NU8 consensus branch id
+    /// (`0x42E13092`); read through [`DeviceBounds::branch_support`].
     ///
-    /// No known version does: every supported app links `zcash_protocol`
-    /// 0.10.4 (`Cargo.lock` at `0e048bb`, `22dc385` and `1a0f649`), which has
-    /// no `BranchId::Nu8`, so `parse_global`'s `BranchId::try_from` refuses
-    /// the id at the header. This crate's
-    /// `zcash_protocol` 0.11 accepts it, so without this the refusal would
+    /// [`BranchSupport::RefusedAtHeader`] on every known version: every
+    /// supported app links `zcash_protocol` 0.10.4 (`Cargo.lock` at `0e048bb`,
+    /// `22dc385` and `1a0f649`), which has no `BranchId::Nu8`, so
+    /// `parse_global`'s `BranchId::try_from` refuses the id at the header. This
+    /// crate's `zcash_protocol` accepts it, so without this the refusal would
     /// come from the device instead of before the first APDU. See
     /// [`LimitViolation::BranchIdUnsupportedByDevice`].
-    pub(crate) nu8_branch: bool,
+    pub(crate) nu8_branch: BranchSupport,
 }
 
 impl DeviceBounds {
@@ -233,16 +247,34 @@ impl DeviceBounds {
         self.change_outputs
     }
 
-    /// Whether the app accepts the NU7 consensus branch id; `false` on every
-    /// known version. See [`LimitViolation::BranchIdUnsupportedByDevice`].
-    pub const fn nu7_branch(&self) -> bool {
-        self.nu7_branch
-    }
-
-    /// Whether the app accepts the NU8 consensus branch id; `false` on every
-    /// known version. See [`LimitViolation::BranchIdUnsupportedByDevice`].
-    pub const fn nu8_branch(&self) -> bool {
-        self.nu8_branch
+    /// Whether the app's header parser accepts the consensus branch id
+    /// `branch`.
+    ///
+    /// [`BranchSupport::RefusedAtHeader`] for NU7 and NU8 on every known
+    /// version, [`BranchSupport::Accepted`] for every earlier branch. This
+    /// answers for the header parser only: the extractor also requires NU5 or
+    /// later, and NU6.3 or later for a v6 transaction, which
+    /// [`crate::plan::check_branch_id`] applies. See
+    /// [`LimitViolation::BranchIdUnsupportedByDevice`].
+    pub const fn branch_support(&self, branch: BranchId) -> BranchSupport {
+        // Spelled out per branch, without a catch-all, so that a branch a newer
+        // `zcash_protocol` adds is a compile error here until someone decides
+        // whether the app knows it.
+        match branch {
+            BranchId::Sprout
+            | BranchId::Overwinter
+            | BranchId::Sapling
+            | BranchId::Blossom
+            | BranchId::Heartwood
+            | BranchId::Canopy
+            | BranchId::Nu5
+            | BranchId::Nu6
+            | BranchId::Nu6_1
+            | BranchId::Nu6_2
+            | BranchId::Nu6_3 => BranchSupport::Accepted,
+            BranchId::Nu7 => self.nu7_branch,
+            BranchId::Nu8 => self.nu8_branch,
+        }
     }
 
     /// v3.6.0 through v3.9.2: ten of everything (`src/consts.rs` @
@@ -266,8 +298,8 @@ impl DeviceBounds {
         retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
         hashed_memo_review: false,
         change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
-        nu8_branch: false,
+        nu7_branch: BranchSupport::RefusedAtHeader,
+        nu8_branch: BranchSupport::RefusedAtHeader,
     };
 
     /// v3.9.3.
@@ -290,8 +322,8 @@ impl DeviceBounds {
         retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
         hashed_memo_review: false,
         change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
-        nu8_branch: false,
+        nu7_branch: BranchSupport::RefusedAtHeader,
+        nu8_branch: BranchSupport::RefusedAtHeader,
     };
 
     /// v3.9.4, the firmware pin.
@@ -310,8 +342,8 @@ impl DeviceBounds {
         retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
         hashed_memo_review: true,
         change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
-        nu8_branch: false,
+        nu7_branch: BranchSupport::RefusedAtHeader,
+        nu8_branch: BranchSupport::RefusedAtHeader,
     };
 
     /// The strictest set any supported app is held to.
@@ -340,8 +372,8 @@ impl DeviceBounds {
         retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
         hashed_memo_review: false,
         change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
-        nu8_branch: false,
+        nu7_branch: BranchSupport::RefusedAtHeader,
+        nu8_branch: BranchSupport::RefusedAtHeader,
     };
 
     /// The most permissive set any supported app is held to.
@@ -367,8 +399,8 @@ impl DeviceBounds {
         retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
         hashed_memo_review: true,
         change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
-        nu8_branch: false,
+        nu7_branch: BranchSupport::RefusedAtHeader,
+        nu8_branch: BranchSupport::RefusedAtHeader,
     };
 
     /// The bounds a reported app version enforces, or `None` for a version
@@ -846,7 +878,7 @@ pub enum LimitViolation {
     /// version. The app refuses it at the header APDU (`BranchId::try_from` in
     /// `parse_global`, `src/parser/pczt/common.rs`), so nothing would be
     /// signed; this pulls the refusal before the first APDU. See
-    /// [`DeviceBounds::nu7_branch`] and [`DeviceBounds::nu8_branch`].
+    /// [`DeviceBounds::branch_support`].
     BranchIdUnsupportedByDevice {
         /// The value in the PCZT.
         got: u32,

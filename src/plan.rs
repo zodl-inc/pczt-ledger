@@ -47,7 +47,7 @@ use crate::apdu::encode::{
     NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
-    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Section,
+    hash160, p2pkh_hash, validate_records, BranchSupport, DeviceBounds, LimitViolation, Section,
     MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
 
@@ -1080,8 +1080,8 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     }
 
     // A branch this crate knows and the connected app does not; see
-    // `DeviceBounds::nu7_branch` and `DeviceBounds::nu8_branch`.
-    if !device_knows_branch(plan.global.consensus_branch_id, bounds) {
+    // `DeviceBounds::branch_support`. Anything but `Accepted` is refused.
+    if bounds.branch_support(plan.global.consensus_branch_id) != BranchSupport::Accepted {
         out.push(LimitViolation::BranchIdUnsupportedByDevice {
             got: u32::from(plan.global.consensus_branch_id),
         });
@@ -1107,29 +1107,6 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         Ok(())
     } else {
         Err(out)
-    }
-}
-
-/// Whether the connected app's header parser accepts `branch`.
-///
-/// Spelled out per branch, without a catch-all, so that a branch a newer
-/// `zcash_protocol` adds is a compile error here until someone decides
-/// whether the app knows it.
-const fn device_knows_branch(branch: BranchId, bounds: &DeviceBounds) -> bool {
-    match branch {
-        BranchId::Sprout
-        | BranchId::Overwinter
-        | BranchId::Sapling
-        | BranchId::Blossom
-        | BranchId::Heartwood
-        | BranchId::Canopy
-        | BranchId::Nu5
-        | BranchId::Nu6
-        | BranchId::Nu6_1
-        | BranchId::Nu6_2
-        | BranchId::Nu6_3 => true,
-        BranchId::Nu7 => bounds.nu7_branch,
-        BranchId::Nu8 => bounds.nu8_branch,
     }
 }
 
