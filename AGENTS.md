@@ -154,7 +154,11 @@ not a refactor; it is a redesign, and needs maintainer sign-off first.
    without one refuses such a device before the first APDU
    (`SessionError::UnknownDeviceVersion`). The session's first command is a
    `GET_FIRMWARE_VERSION` whose reply must derive the caps the session was
-   built against, so the authoritative check cannot be skipped.
+   built against, so the authoritative check cannot be skipped. One
+   exception: acceptance of a consensus branch id is derived from the version
+   (`DeviceCaps`), above the pin too, because an app that dropped an active
+   network upgrade's branch id could sign nothing; every other bound still
+   follows the explicit-choice rule.
 
 ## Code Conventions
 

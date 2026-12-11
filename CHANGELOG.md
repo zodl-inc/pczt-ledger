@@ -14,7 +14,8 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::limits::{MAX_RETAINED_SHIELDED_OUTPUTS, MAX_SPLIT_CHANGE_OUTPUTS,
   MAX_TRANSPARENT_CHANGE_OUTPUTS, MAX_DECLARED_ACCOUNTS}`
 - `pczt_ledger::limits::DeviceBounds::{V3_10_0, V3_11_1, V3_12_0}`
-- `pczt_ledger::limits::{MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS, MIN_VERSION_NU8}`
+- `pczt_ledger::limits::{MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS, MIN_VERSION_NU7, MIN_VERSION_NU8}`
+- `pczt_ledger::limits::DeviceCaps::{nu7_branch, nu8_branch}`
 - `pczt_ledger::limits::DeviceBounds::{retained_shielded_outputs, declared_accounts,
   user_address_extension, zero_valued_outputs_reviewed, zero_valued_outputs_fill_review,
   split_change}`
@@ -80,7 +81,14 @@ and this library adheres to Rust's notion of
 - A PCZT on the NU8 consensus branch is refused before the first APDU with
   `LimitViolation::BranchIdUnsupportedByDevice` for an app before v3.12.0 and under
   `DeviceBounds::MOST_RESTRICTIVE`, and accepted by a v3.12.0 app and under
-  `DeviceBounds::MOST_PERMISSIVE`.
+  `DeviceBounds::MOST_PERMISSIVE`, by `validate_plan` and `validate_for_ledger`, which read the
+  bounds alone.
+- A session (`LedgerSignSession::new`, `preflight`) decides the NU7 and NU8 branches from the
+  connected app's version (`DeviceCaps::nu7_branch` from v3.10.0, `DeviceCaps::nu8_branch` from
+  v3.12.0) in place of the bounds set's `nu7_branch` and `nu8_branch`. For a version without a set
+  of its own, held to `SessionParams::with_unknown_version_bounds`, NU7 and NU8 are now accepted
+  above the pin under `MOST_RESTRICTIVE`, where they were refused, and refused below v3.10.0 and
+  v3.12.0 respectively under `MOST_PERMISSIVE`, where they were accepted.
 - `DeviceBounds::MOST_PERMISSIVE` now splits change (`change_outputs` 5) under the retained-output
   budget (`retained_shielded_outputs` 6), accepts NU7 and NU8, declares up to four accounts, sends
   a user address beside a declaration, and does not count zero-valued outputs against its budgets,

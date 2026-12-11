@@ -986,6 +986,13 @@ fn an_unread_extension_is_refused_by_name() {
 /// A version above the pin, for which no bounds set is chosen.
 const ABOVE_PIN: (u8, u8, u8) = (3, 12, 1);
 
+/// The next minor line above the pin, for which no bounds set is chosen.
+const NEXT_MINOR_ABOVE_PIN: (u8, u8, u8) = (3, 13, 0);
+
+/// An unreleased version between v3.11.3 and the first that accepts NU8, for
+/// which no bounds set is chosen.
+const UNRELEASED_BEFORE_NU8: (u8, u8, u8) = (3, 11, 4);
+
 /// An app above the pin reads both tags by its caps, and is sent what the
 /// caller's choice of set lets through: nothing under the strictest set, not
 /// even the declared output's user address in place of its declaration, and
@@ -1044,6 +1051,8 @@ fn bounds_are_held_to_the_extensions_the_app_reads() {
             declared_accounts: permissive.declared_accounts(),
             user_address_extension: permissive.user_address_extension(),
             account_with_user_address: permissive.account_with_user_address(),
+            nu7_branch: permissive.nu7_branch(),
+            nu8_branch: permissive.nu8_branch(),
             ..held
         },
         permissive
@@ -1065,6 +1074,65 @@ fn bounds_are_held_to_the_extensions_the_app_reads() {
         assert_eq!(
             held.delivers_account_with_user_address(),
             caps.account_with_user_address()
+        );
+    }
+}
+
+/// Each consensus branch the app accepts is a threshold on its version: NU7
+/// from v3.10.0, NU8 from v3.12.0, and both above the pin.
+#[test]
+fn branch_acceptance_follows_the_version() {
+    let accepts = |v: (u8, u8, u8)| {
+        let caps = DeviceCaps::from_version(v.0, v.1, v.2);
+        (caps.nu7_branch(), caps.nu8_branch())
+    };
+    assert_eq!(accepts((3, 9, 4)), (false, false));
+    assert_eq!(accepts(UNRELEASED_BEFORE_DECLARATIONS), (false, false));
+    assert_eq!(accepts(MIN_VERSION_NU7), (true, false));
+    assert_eq!(
+        accepts(MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS),
+        (true, false)
+    );
+    assert_eq!(accepts(UNRELEASED_BEFORE_NU8), (true, false));
+    assert_eq!(accepts(MIN_VERSION_NU8), (true, true));
+    assert_eq!(accepts(ABOVE_PIN), (true, true));
+    assert_eq!(accepts(NEXT_MINOR_ABOVE_PIN), (true, true));
+}
+
+/// Held to an app's caps, every set takes the caps' branch answer, widening
+/// [`DeviceBounds::MOST_RESTRICTIVE`] for an app above the pin and narrowing
+/// [`DeviceBounds::MOST_PERMISSIVE`] for an unreleased one below v3.12.0; a
+/// released version's own set already agrees with its caps.
+#[test]
+fn bounds_are_held_to_the_branches_the_app_accepts() {
+    for version in [
+        UNRELEASED_BEFORE_DECLARATIONS,
+        UNRELEASED_BEFORE_NU8,
+        ABOVE_PIN,
+        NEXT_MINOR_ABOVE_PIN,
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        assert_eq!(caps.bounds(), None, "{version:?}");
+        for set in [
+            DeviceBounds::MOST_RESTRICTIVE,
+            DeviceBounds::MOST_PERMISSIVE,
+        ] {
+            let held = set.for_app(&caps);
+            assert_eq!(held.nu7_branch(), caps.nu7_branch(), "{version:?}");
+            assert_eq!(held.nu8_branch(), caps.nu8_branch(), "{version:?}");
+        }
+    }
+    for (major, minor, patch) in RELEASED {
+        let caps = DeviceCaps::from_version(major, minor, patch);
+        let own = caps.bounds().expect("a released version");
+        assert_eq!(own.nu7_branch(), caps.nu7_branch(), "{:?}", caps.version());
+        assert_eq!(own.nu8_branch(), caps.nu8_branch(), "{:?}", caps.version());
+        let held = own.for_app(&caps);
+        assert_eq!(
+            (held.nu7_branch(), held.nu8_branch()),
+            (own.nu7_branch(), own.nu8_branch()),
+            "{:?}",
+            caps.version()
         );
     }
 }

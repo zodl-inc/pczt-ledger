@@ -167,8 +167,8 @@ pub enum PlanError {
     /// extractor refuses it in the return path (`UnknownConsensusBranchId`).
     /// An app before v3.10.0 also refuses NU7, and one before v3.12.0 NU8,
     /// which this crate's `zcash_protocol` knows
-    /// ([`crate::limits::DeviceBounds::nu7_branch`],
-    /// [`crate::limits::DeviceBounds::nu8_branch`]); that refusal is
+    /// ([`crate::limits::DeviceCaps::nu7_branch`],
+    /// [`crate::limits::DeviceCaps::nu8_branch`]); that refusal is
     /// [`crate::limits::LimitViolation::BranchIdUnsupportedByDevice`].
     UnknownBranchId {
         /// The value in the PCZT.
@@ -1355,7 +1355,8 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     }
 
     // A branch this crate knows and the connected app does not; see
-    // `DeviceBounds::nu7_branch` and `DeviceBounds::nu8_branch`.
+    // `DeviceBounds::nu7_branch` and `DeviceBounds::nu8_branch`, which a
+    // session's bounds take from the app's caps (`DeviceBounds::for_app`).
     if !device_knows_branch(plan.global.consensus_branch_id, bounds) {
         out.push(LimitViolation::BranchIdUnsupportedByDevice {
             got: u32::from(plan.global.consensus_branch_id),

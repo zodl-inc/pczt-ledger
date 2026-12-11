@@ -95,7 +95,10 @@ use pczt_ledger::{
         p2, Ins, StatusWord,
     },
     apply::{apply_device_signatures, normalize_ledger_der, ApplyError, DeviceSignatures},
-    limits::{DeviceBounds, DeviceCaps, LimitViolation, Section},
+    limits::{
+        DeviceBounds, DeviceCaps, LimitViolation, Section, MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS,
+        MIN_VERSION_NU8,
+    },
     pairing::{self, VkStep},
     plan::{build_plan, build_plan_with_keys, validate_plan, PlanError},
     session::{
@@ -3487,6 +3490,80 @@ fn an_nu8_branch_id_is_refused_before_the_first_apdu_below_v3_12_0() {
         v6.params(None),
     )
     .expect("a v3.12.0 app accepts NU8");
+}
+
+/// NU8 acceptance follows the app version, not the bounds set a caller chose
+/// for a version the crate has no set for: an unreleased v3.11.4 is refused
+/// NU8 before the first APDU even under `MOST_PERMISSIVE`, and an app above
+/// the pin streams and signs it even under `MOST_RESTRICTIVE`. Every released
+/// version before v3.12.0 is refused, and v3.12.0 itself takes it.
+#[test]
+fn nu8_acceptance_follows_the_app_version_whatever_the_fallback() {
+    /// An unreleased version between v3.11.3 and v3.12.0.
+    const UNRELEASED_BEFORE_NU8: (u8, u8, u8) = (3, 11, 4);
+    /// A patch release above the pin.
+    const ABOVE_PIN: (u8, u8, u8) = (3, 12, 1);
+    /// The next minor line above the pin.
+    const NEXT_MINOR_ABOVE_PIN: (u8, u8, u8) = (3, 13, 0);
+    /// The released versions that predate NU8, from the first that streams
+    /// a V6 transaction.
+    const RELEASED_BEFORE_NU8: [(u8, u8, u8); 7] = [
+        (3, 9, 2),
+        (3, 9, 3),
+        (3, 9, 4),
+        (3, 10, 0),
+        (3, 11, 0),
+        (3, 11, 1),
+        (3, 11, 2),
+    ];
+
+    let nu8 = u32::from(BranchId::Nu8);
+    let v6 = fixture_v6_ironwood();
+    let retagged = patch_branch_id(v6.bytes.clone(), nu8);
+    let caps_of = |v: (u8, u8, u8)| DeviceCaps::from_version(v.0, v.1, v.2);
+    let refuses = |version: (u8, u8, u8), fallback: Option<DeviceBounds>| {
+        let params = v6.params(None).with_unknown_version_bounds(fallback);
+        let err = LedgerSignSession::new(&retagged, caps_of(version), params)
+            .expect_err("the session refuses NU8 before any APDU is queued");
+        assert!(
+            matches!(
+                &err,
+                SessionError::Validation(v) if v.iter().any(|x| matches!(
+                    x,
+                    LedgerViolation::Limit(LimitViolation::BranchIdUnsupportedByDevice { got })
+                        if *got == nu8
+                ))
+            ),
+            "{version:?}: unexpected error: {err}"
+        );
+    };
+    let streams = |version: (u8, u8, u8), fallback: Option<DeviceBounds>| {
+        let params = v6.params(None).with_unknown_version_bounds(fallback);
+        let mut session = LedgerSignSession::new(&retagged, caps_of(version), params)
+            .unwrap_or_else(|e| panic!("{version:?}: {e}"));
+        let mut device = FakeDevice::new();
+        device.version = version;
+        canned_signatures(&v6, &session.shaped_pczt().clone(), &mut device, false);
+        run_session(&mut session, &mut device).unwrap_or_else(|e| panic!("{version:?}: {e}"));
+        assert_eq!(session.stage(), Stage::Complete, "{version:?}");
+        session
+            .finish()
+            .unwrap_or_else(|e| panic!("{version:?}: {e}"));
+    };
+
+    for fallback in [
+        DeviceBounds::MOST_RESTRICTIVE,
+        DeviceBounds::MOST_PERMISSIVE,
+    ] {
+        refuses(UNRELEASED_BEFORE_NU8, Some(fallback));
+        streams(ABOVE_PIN, Some(fallback));
+        streams(NEXT_MINOR_ABOVE_PIN, Some(fallback));
+    }
+    for version in RELEASED_BEFORE_NU8 {
+        refuses(version, None);
+    }
+    refuses(MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS, None);
+    streams(MIN_VERSION_NU8, None);
 }
 
 /// The app has no PCZT Sapling command at all, so a Sapling bundle would be
