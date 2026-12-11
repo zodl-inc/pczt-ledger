@@ -1443,7 +1443,14 @@ impl LedgerSignSession {
     /// the next command until its reply has been absorbed. A UI that polls it
     /// while that exchange is in flight keeps showing "check your device",
     /// which is what it should show.
+    ///
+    /// `None` once the session has ended ([`Stage::Complete`] or
+    /// [`Stage::Failed`]): no command is outstanding or to come, so no prompt
+    /// is either, including one the user just declined.
     pub fn pending_user_action(&self) -> Option<UserAction> {
+        if matches!(self.stage, Stage::Complete | Stage::Failed) {
+            return None;
+        }
         match self.steps.get(self.cursor)?.kind {
             // The app asks while it parses the packet, before any review the
             // same packet could trigger.

@@ -112,6 +112,12 @@ and this library adheres to Rust's notion of
   version the crate has been checked against, where it called every such version newer than any
   version checked.
 
+### Fixed
+- `session::LedgerSignSession::pending_user_action` now returns `None` once the session has ended
+  (`Stage::Complete` or `Stage::Failed`), where after a `Deny` it kept returning the declined
+  `UserAction::ReviewTransaction` or `UserAction::CheckAccount`; `next_deadline` follows it, so a
+  session that failed before the review now answers `Deadline::Normal`.
+
 ## [0.1.0-pre.0] - 2026-10-02
 
 Initial release.

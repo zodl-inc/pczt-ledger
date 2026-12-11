@@ -2711,6 +2711,28 @@ fn drive_until_ins(session: &mut LedgerSignSession, device: &mut FakeDevice, ins
     }
 }
 
+/// Pumps the session until it hands out the command for exchange `index`,
+/// answering everything before it; that command is left outstanding and
+/// returned.
+fn drive_to_exchange(
+    session: &mut LedgerSignSession,
+    device: &mut FakeDevice,
+    index: usize,
+) -> Vec<u8> {
+    loop {
+        let PumpStep::Send(capdu) = session.next_step() else {
+            panic!("the session ended before exchange {index}");
+        };
+        if device.seen == index {
+            return capdu;
+        }
+        let rapdu = device.exchange(&capdu);
+        session
+            .process_response(&rapdu)
+            .expect("the exchanges before the target succeed");
+    }
+}
+
 /// Drives a session to completion against a scripted device.
 fn run_session(
     session: &mut LedgerSignSession,
@@ -5086,6 +5108,39 @@ fn user_rejection_kills_the_session_and_is_restartable() {
     // A dead session hands out nothing more, and never re-offers the same APDU.
     assert_eq!(session.next_step(), PumpStep::Done);
     assert!(session.finish().is_err());
+}
+
+/// The review prompt is pending while its packet is outstanding and gone once
+/// the user's `Deny` has ended the session; the deadline stays the review
+/// one, since the review packet went out.
+#[test]
+fn a_rejected_review_leaves_no_prompt_pending() {
+    let fixture = fixture_v5_orchard_spend();
+    let mut session = LedgerSignSession::new(
+        &fixture.bytes,
+        caps(),
+        fixture.params(fixture.change_info()),
+    )
+    .expect("session");
+    let mut device = FakeDevice::new();
+    canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
+    let review = review_exchange_index(&session);
+    device.fail_at = Some((review, StatusWord::Deny.to_u16()));
+
+    let capdu = drive_to_exchange(&mut session, &mut device, review);
+    assert_eq!(
+        session.pending_user_action(),
+        Some(UserAction::ReviewTransaction)
+    );
+    let rapdu = device.exchange(&capdu);
+    session
+        .process_response(&rapdu)
+        .expect_err("the user declined");
+
+    assert_eq!(session.stage(), Stage::Failed);
+    assert_eq!(session.pending_user_action(), None);
+    assert_eq!(session.next_deadline(), Deadline::UserReview);
+    assert_eq!(session.next_step(), PumpStep::Done);
 }
 
 /// A `BadState` reply is fatal: the device tore down its transaction context,
@@ -10041,6 +10096,47 @@ mod destination_account_extension {
         assert!(session.is_restartable());
         assert!(!device.wire().finished, "the review never started");
         assert_eq!(device.seen, check + 1, "nothing goes out after the refusal");
+    }
+
+    /// The account check stays pending across a `0x6901` resend of its packet
+    /// and is gone once the user's `Deny` has ended the session, before the
+    /// review: no prompt and no review deadline remain.
+    #[test]
+    fn a_rejected_account_check_leaves_no_prompt_pending() {
+        let (fixture, check) = one_declaration();
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = pinned_device();
+        device.fail_at = Some((check, StatusWord::Deny.to_u16()));
+        let prompt = Some(UserAction::CheckAccount {
+            account: account_id(OTHER_ACCOUNT),
+        });
+
+        drive_to_exchange(&mut session, &mut device, check);
+        assert_eq!(session.pending_user_action(), prompt);
+        assert_eq!(
+            session.process_response(&StatusWord::CmdNotAccepted.to_u16().to_be_bytes()),
+            Ok(SessionStatus::RetrySameApdu)
+        );
+        assert_eq!(session.pending_user_action(), prompt);
+        assert_eq!(session.next_deadline(), Deadline::UserReview);
+
+        let PumpStep::Send(capdu) = session.next_step() else {
+            panic!("the refused packet is handed out again");
+        };
+        let rapdu = device.exchange(&capdu);
+        session
+            .process_response(&rapdu)
+            .expect_err("the user declined the check");
+
+        assert_eq!(session.stage(), Stage::Failed);
+        assert_eq!(session.pending_user_action(), None);
+        assert_eq!(session.next_deadline(), Deadline::Normal);
+        assert_eq!(session.next_step(), PumpStep::Done);
     }
 
     /// Without a declaration on the wire — no keys for the account, or an app
