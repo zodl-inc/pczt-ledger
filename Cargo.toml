@@ -38,9 +38,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 #
 # The librustzcash crates below are one generation that moves together: a
 # `zcash_protocol` or `zcash_transparent` other than the one `pczt` resolves is
-# a second copy whose types do not interconvert with it. Until that generation
-# is released, `[patch.crates-io]` below supplies it from one librustzcash
-# revision.
+# a second copy whose types do not interconvert with it. Until a `pczt` built
+# on that generation is released, `[patch.crates-io]` below supplies the whole
+# generation from one librustzcash revision.
 pczt = { version = "0.10", default-features = false, features = [
     "orchard",
     "transparent",
@@ -112,12 +112,17 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# The librustzcash generation this crate builds against (`pczt` 0.10,
-# `zcash_transparent` 0.13.0-pre.0, `zcash_protocol` 0.12.0-pre.1, `orchard`
-# 0.17.0-pre.0) is not yet released to crates.io, so each librustzcash crate in
-# the graph is taken from one revision of zcash/librustzcash `main`,
-# `5cb957bc`. Remove this block, and the `allow-git` entry in `deny.toml`, once
-# those crates are released and the requirements above resolve from crates.io.
+# The librustzcash generation this crate builds against has no `pczt` on
+# crates.io yet: the published `pczt` 0.10.0 is built on `zcash_protocol` 0.11
+# and `orchard` 0.16. A `pczt` from git brings its sibling crates from git too
+# (`Cargo.lock` takes `equihash` and `f4jumble` from the revision with no patch
+# entry), so every librustzcash crate in the graph is taken from one revision
+# of zcash/librustzcash `main`, `5cb957bc`, to keep one copy of each (see the
+# note above `pczt`). Remove this block, and the `allow-git` entry in
+# `deny.toml`, once a `pczt` built on this generation is on crates.io and the
+# requirements above resolve to it. `orchard` 0.17.0-pre.0 and
+# `sapling-crypto` 0.10.0-pre.0 are crates.io pre-releases, pinned with `=`;
+# they move to their releases along with the rest.
 [patch.crates-io]
 pczt = { git = "https://github.com/zcash/librustzcash", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
 zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "5cb957bc6fef32b598d94a0736d990c6788935c6" }
