@@ -28,6 +28,26 @@ fn the_account_keys_redact_themselves_in_debug() {
     );
 }
 
+/// A note's `Debug` shows neither which of the declared account's keys
+/// opened it nor its memo: notes of either scope format alike.
+#[test]
+fn an_other_account_note_redacts_its_scope_and_memo_in_debug() {
+    let note = |scope| OtherAccountNote {
+        scope,
+        memo: [OTHER_ACCOUNT_MEMO_FILL; MEMO_SIZE],
+    };
+    let internal = format!("{:?}", note(Scope::Internal));
+    let external = format!("{:?}", note(Scope::External));
+    assert_eq!(internal, external);
+    assert_eq!(
+        internal,
+        "OtherAccountNote { scope: \"[redacted]\", memo: \"[redacted]\" }"
+    );
+}
+
+/// A memo byte no `Debug` may show.
+const OTHER_ACCOUNT_MEMO_FILL: u8 = 0x5A;
+
 #[test]
 fn an_account_above_the_device_bound_cannot_be_declared() {
     let fvk = orchard::keys::FullViewingKey::from(

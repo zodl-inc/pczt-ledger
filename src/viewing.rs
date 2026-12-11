@@ -174,10 +174,13 @@ pub struct OtherAccount {
 /// external.
 const DECLARED_ACCOUNT_SCOPES: [Scope; 2] = [Scope::Internal, Scope::External];
 
+/// What `Debug` shows in place of a value it must not reveal.
+const REDACTED: &str = "[redacted]";
+
 /// A note one of the seed's other accounts opens: which of the account's
 /// incoming viewing keys opened it, and its memo. See [`OtherAccount::opens`].
 ///
-/// `Debug` shows the scope only.
+/// `Debug` shows neither the scope nor the memo.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OtherAccountNote {
     /// The scope of the incoming viewing key that opened the note.
@@ -189,8 +192,8 @@ pub struct OtherAccountNote {
 impl core::fmt::Debug for OtherAccountNote {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OtherAccountNote")
-            .field("scope", &self.scope)
-            .field("memo", &"[redacted]")
+            .field("scope", &REDACTED)
+            .field("memo", &REDACTED)
             .finish()
     }
 }
