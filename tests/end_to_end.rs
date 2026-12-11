@@ -9975,6 +9975,160 @@ mod destination_account_extension {
         }
     }
 
+    /// V6, transparent input → one Ironwood output to the first address of
+    /// `scope` of [`OTHER_ACCOUNT`], encrypted under the source account's OVK,
+    /// carrying a `user_address` of the paid receiver and a Sapling one.
+    fn ironwood_fixture_paying_scope(scope: Scope) -> Fixture {
+        let params = v6_network();
+        let t = transparent_keys(&params);
+        let (sk, _) = orchard_keys();
+        let mut builder = Builder::new(
+            params,
+            TARGET_HEIGHT.into(),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: None,
+                ironwood_anchor: Some(orchard::Anchor::empty_tree()),
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        builder
+            .add_transparent_p2pkh_input(
+                t.pubkey,
+                OutPoint::new([1u8; 32], 1),
+                TxOut::new(
+                    Zatoshis::const_from_u64(INPUT_VALUE),
+                    t.address.script().into(),
+                ),
+            )
+            .expect("transparent input");
+        builder
+            .add_ironwood_output::<zip317::FeeRule>(
+                source_ovk(),
+                other_fvk(OTHER_ACCOUNT).address_at(0u32, scope),
+                Zatoshis::const_from_u64(ONE_RECIPIENT_VALUE),
+                MemoBytes::empty(),
+            )
+            .expect("ironwood output");
+        let parts = builder
+            .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+            .expect("build_for_pczt");
+        let fixture = Fixture {
+            bytes: finish_fixture(parts, Some(t.pubkey.serialize())),
+            orchard_ask: SpendAuthorizingKey::from(&sk),
+            transparent_sk: Some(t.sk),
+            change_pubkey: t.change_pubkey.serialize(),
+            change_output_index: None,
+        };
+
+        let pczt = fixture.pczt();
+        let index = ironwood_paying_action(&fixture);
+        let paid = pczt.ironwood().actions()[index]
+            .output()
+            .recipient()
+            .expect("the builder records the recipient");
+        let address = UnifiedAddress::try_from_items(
+            Revision::R0,
+            vec![
+                Uitem::Data(Receiver::Orchard(paid)),
+                Uitem::Data(Receiver::Sapling(SAPLING)),
+            ],
+        )
+        .expect("a valid unified address")
+        .encode(&NetworkType::Test);
+        Fixture {
+            bytes: Updater::new(pczt)
+                .update_ironwood_with(|mut updater| {
+                    updater.update_action_with(index, |mut action| {
+                        action.set_output_user_address(address);
+                        Ok(())
+                    })
+                })
+                .expect("updater")
+                .finish()
+                .serialize()
+                .expect("serializes"),
+            ..fixture
+        }
+    }
+
+    fn ironwood_paying_action(fixture: &Fixture) -> usize {
+        fixture
+            .pczt()
+            .ironwood()
+            .actions()
+            .iter()
+            .position(|a| a.output().value().is_some_and(|v| v != 0))
+            .expect("one action pays the recipient")
+    }
+
+    /// A real Ironwood note to another account, from the scope the account's
+    /// keys open it under, through the extensions the session selects, to the
+    /// wire of the pinned app: an external-scope note is sent its declaration
+    /// and then its user address, an internal-scope one its declaration
+    /// alone.
+    #[test]
+    fn an_ironwood_note_is_sent_the_extensions_its_scope_allows() {
+        let user_address = WireExtension {
+            tag: OUTPUT_EXTENSION_USER_ADDRESS,
+            value: [&[UA_TYPECODE_SAPLING][..], &SAPLING[..]].concat(),
+        };
+        for (scope, expected) in [
+            (Scope::External, vec![declaration(), user_address]),
+            (Scope::Internal, vec![declaration()]),
+        ] {
+            let fixture = ironwood_fixture_paying_scope(scope);
+            let index = ironwood_paying_action(&fixture);
+
+            let other = other_account(OTHER_ACCOUNT);
+            let mut opened = None;
+            Verifier::new(fixture.pczt())
+                .with_ironwood::<(), _>(|bundle| {
+                    opened = other
+                        .opens(&bundle.actions()[index], *bundle.bundle_version())
+                        .expect("the Ironwood pool has a note encryption domain");
+                    Ok(())
+                })
+                .expect("the Ironwood bundle verifies");
+            assert_eq!(
+                opened.expect("the account opens its own note").scope(),
+                scope
+            );
+
+            let mut session = new_session(
+                &fixture,
+                PINNED_APP,
+                keys_with(vec![other_account(OTHER_ACCOUNT)]),
+            )
+            .unwrap_or_else(|e| panic!("{scope:?}: {e}"));
+            let record = &session
+                .plan()
+                .stream()
+                .ironwood_actions()
+                .expect("a V6 plan streams the Ironwood pool")[index];
+            assert_eq!(
+                record.extension(),
+                Some(&OutputExtension::DestinationAccount(OTHER_ACCOUNT)),
+                "{scope:?}"
+            );
+            assert_eq!(
+                record.paired_user_address().is_some(),
+                scope == Scope::External,
+                "{scope:?}"
+            );
+
+            let mut device = FakeDevice::new();
+            device.version = PINNED_APP;
+            drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+            assert_eq!(
+                device.wire().ironwood_actions[index].extensions,
+                expected,
+                "{scope:?}"
+            );
+        }
+    }
+
     /// A zero-valued output pays nothing, so one to a listed account is not
     /// declared: undeclared, it is a dummy to an app from v3.11.1. Declaring
     /// only nonzero outputs is this crate's rule; the app checks a declared
