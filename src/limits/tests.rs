@@ -1259,24 +1259,36 @@ fn bounds_are_held_to_the_extensions_the_app_reads() {
 }
 
 /// Each consensus branch the app accepts is a threshold on its version: NU7
-/// from v3.10.0, NU8 from v3.12.0, and both above the pin.
+/// from v3.10.0, NU8 from v3.12.0, and both above the pin; every earlier branch
+/// on every version.
 #[test]
 fn branch_acceptance_follows_the_version() {
     let accepts = |v: (u8, u8, u8)| {
         let caps = DeviceCaps::from_version(v.0, v.1, v.2);
-        (caps.nu7_branch(), caps.nu8_branch())
+        assert_eq!(
+            caps.branch_support(BranchId::Nu6_3),
+            BranchSupport::Accepted,
+            "{v:?}"
+        );
+        (
+            caps.branch_support(BranchId::Nu7),
+            caps.branch_support(BranchId::Nu8),
+        )
     };
-    assert_eq!(accepts((3, 9, 4)), (false, false));
-    assert_eq!(accepts(UNRELEASED_BEFORE_DECLARATIONS), (false, false));
-    assert_eq!(accepts(MIN_VERSION_NU7), (true, false));
-    assert_eq!(
-        accepts(MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS),
-        (true, false)
+    let neither = (
+        BranchSupport::RefusedAtHeader,
+        BranchSupport::RefusedAtHeader,
     );
-    assert_eq!(accepts(UNRELEASED_BEFORE_NU8), (true, false));
-    assert_eq!(accepts(MIN_VERSION_NU8), (true, true));
-    assert_eq!(accepts(ABOVE_PIN), (true, true));
-    assert_eq!(accepts(NEXT_MINOR_ABOVE_PIN), (true, true));
+    let nu7_only = (BranchSupport::Accepted, BranchSupport::RefusedAtHeader);
+    let both = (BranchSupport::Accepted, BranchSupport::Accepted);
+    assert_eq!(accepts(MIN_VERSION_MEMO_HASH_FIX), neither);
+    assert_eq!(accepts(UNRELEASED_BEFORE_DECLARATIONS), neither);
+    assert_eq!(accepts(MIN_VERSION_NU7), nu7_only);
+    assert_eq!(accepts(MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS), nu7_only);
+    assert_eq!(accepts(UNRELEASED_BEFORE_NU8), nu7_only);
+    assert_eq!(accepts(MIN_VERSION_NU8), both);
+    assert_eq!(accepts(ABOVE_PIN), both);
+    assert_eq!(accepts(NEXT_MINOR_ABOVE_PIN), both);
 }
 
 /// Held to an app's caps, every set takes the caps' branch answer, widening
@@ -1285,9 +1297,7 @@ fn branch_acceptance_follows_the_version() {
 /// released version's own set already agrees with its caps.
 #[test]
 fn bounds_are_held_to_the_branches_the_app_accepts() {
-    let accepts = |bounds: &DeviceBounds, branch: BranchId| {
-        bounds.branch_support(branch) == BranchSupport::Accepted
-    };
+    let branches = [BranchId::Nu6_3, BranchId::Nu7, BranchId::Nu8];
     for version in [
         UNRELEASED_BEFORE_DECLARATIONS,
         UNRELEASED_BEFORE_NU8,
@@ -1301,46 +1311,33 @@ fn bounds_are_held_to_the_branches_the_app_accepts() {
             DeviceBounds::MOST_PERMISSIVE,
         ] {
             let held = set.for_app(&caps);
-            assert_eq!(
-                accepts(&held, BranchId::Nu7),
-                caps.nu7_branch(),
-                "{version:?}"
-            );
-            assert_eq!(
-                accepts(&held, BranchId::Nu8),
-                caps.nu8_branch(),
-                "{version:?}"
-            );
+            for branch in branches {
+                assert_eq!(
+                    held.branch_support(branch),
+                    caps.branch_support(branch),
+                    "{version:?} {branch:?}"
+                );
+            }
         }
     }
     for (major, minor, patch) in RELEASED {
         let caps = DeviceCaps::from_version(major, minor, patch);
         let own = caps.bounds().expect("a released version");
-        assert_eq!(
-            accepts(&own, BranchId::Nu7),
-            caps.nu7_branch(),
-            "{:?}",
-            caps.version()
-        );
-        assert_eq!(
-            accepts(&own, BranchId::Nu8),
-            caps.nu8_branch(),
-            "{:?}",
-            caps.version()
-        );
         let held = own.for_app(&caps);
-        assert_eq!(
-            (
-                held.branch_support(BranchId::Nu7),
-                held.branch_support(BranchId::Nu8)
-            ),
-            (
-                own.branch_support(BranchId::Nu7),
-                own.branch_support(BranchId::Nu8)
-            ),
-            "{:?}",
-            caps.version()
-        );
+        for branch in branches {
+            assert_eq!(
+                own.branch_support(branch),
+                caps.branch_support(branch),
+                "{:?} {branch:?}",
+                caps.version()
+            );
+            assert_eq!(
+                held.branch_support(branch),
+                own.branch_support(branch),
+                "{:?} {branch:?}",
+                caps.version()
+            );
+        }
     }
 }
 

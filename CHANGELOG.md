@@ -16,7 +16,7 @@ and this library adheres to Rust's notion of
   MAX_TRANSPARENT_CHANGE_OUTPUTS, MAX_DECLARED_ACCOUNTS}`
 - `pczt_ledger::limits::DeviceBounds::{V3_10_0, V3_11_1, V3_12_0}`
 - `pczt_ledger::limits::{MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS, MIN_VERSION_NU7, MIN_VERSION_NU8}`
-- `pczt_ledger::limits::DeviceCaps::{nu7_branch, nu8_branch}`
+- `pczt_ledger::limits::DeviceCaps::branch_support`
 - `pczt_ledger::limits::LimitViolation::OrchardPoolClosedToDeposits`
 - `pczt_ledger::limits::DeviceBounds::{retained_shielded_outputs, declared_accounts,
   user_address_extension, zero_valued_outputs_reviewed, zero_valued_outputs_fill_review,
@@ -101,8 +101,8 @@ and this library adheres to Rust's notion of
   `BranchSupport::Accepted` on `DeviceBounds::V3_12_0` and `MOST_PERMISSIVE` and
   `BranchSupport::RefusedAtHeader` on every other set.
 - A session (`LedgerSignSession::new`, `preflight`) decides the NU7 and NU8 branches from the
-  connected app's version (`DeviceCaps::nu7_branch` from v3.10.0, `DeviceCaps::nu8_branch` from
-  v3.12.0) in place of the bounds set's `DeviceBounds::branch_support`. For a version without a set
+  connected app's version (`DeviceCaps::branch_support`: NU7 from `MIN_VERSION_NU7`, v3.10.0, and
+  NU8 from `MIN_VERSION_NU8`, v3.12.0) in place of the bounds set's `DeviceBounds::branch_support`. For a version without a set
   of its own, held to `SessionParams::with_unknown_version_bounds`, NU7 and NU8 are now accepted
   above the pin under `MOST_RESTRICTIVE`, where they were refused, and refused below v3.10.0 and
   v3.12.0 respectively under `MOST_PERMISSIVE`, where they were accepted.

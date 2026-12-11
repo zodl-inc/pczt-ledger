@@ -39,9 +39,8 @@
 //! own set: an app that lowers a bound below every known set refuses,
 //! mid-stream, a plan either of them passes. The consensus branches an app
 //! accepts are the one exception: a session reads them off the version
-//! ([`DeviceCaps::nu7_branch`], [`DeviceCaps::nu8_branch`]) whichever set
-//! holds it, since an app that dropped an active network upgrade's branch id
-//! could sign nothing.
+//! ([`DeviceCaps::branch_support`]) whichever set holds it, since an app that
+//! dropped an active network upgrade's branch id could sign nothing.
 //!
 //! This module validates a [`StreamPlan`] — counts, script shapes, field
 //! widths, version coherence. The *PCZT-level* checks (that the records agree
@@ -246,7 +245,7 @@ pub struct DeviceBounds {
     /// [`LimitViolation::BranchIdUnsupportedByDevice`].
     ///
     /// Held to an app's caps, this is the caps' answer
-    /// ([`DeviceCaps::nu7_branch`]), whatever the set says.
+    /// ([`DeviceCaps::branch_support`]), whatever the set says.
     pub(crate) nu7_branch: BranchSupport,
     /// How the app's header parser treats the NU8 consensus branch id
     /// (`0x42E13092`); read through [`DeviceBounds::branch_support`].
@@ -260,7 +259,7 @@ pub struct DeviceBounds {
     /// [`LimitViolation::BranchIdUnsupportedByDevice`].
     ///
     /// Held to an app's caps, this is the caps' answer
-    /// ([`DeviceCaps::nu8_branch`]), whatever the set says.
+    /// ([`DeviceCaps::branch_support`]), whatever the set says.
     pub(crate) nu8_branch: BranchSupport,
     /// `MAX_PCZT_SHIELDED_RETAINED_OUTPUTS_NUMBER`: the displayed shielded
     /// outputs and hidden change notes one transaction may hold for its review
@@ -394,29 +393,12 @@ impl DeviceBounds {
     /// [`LimitViolation::BranchIdUnsupportedByDevice`].
     ///
     /// A device-independent answer for NU7 and NU8: a session holds the set to
-    /// the connected app's caps instead ([`DeviceCaps::nu7_branch`],
-    /// [`DeviceCaps::nu8_branch`]), so [`DeviceBounds::MOST_RESTRICTIVE`] does
-    /// not refuse a branch to an app version that accepts it, nor
-    /// [`DeviceBounds::MOST_PERMISSIVE`] admit one for an app that does not.
+    /// the connected app's caps instead ([`DeviceCaps::branch_support`]), so
+    /// [`DeviceBounds::MOST_RESTRICTIVE`] does not refuse a branch to an app
+    /// version that accepts it, nor [`DeviceBounds::MOST_PERMISSIVE`] admit
+    /// one for an app that does not.
     pub const fn branch_support(&self, branch: BranchId) -> BranchSupport {
-        // Spelled out per branch, without a catch-all, so that a branch a newer
-        // `zcash_protocol` adds is a compile error here until someone decides
-        // whether the app knows it.
-        match branch {
-            BranchId::Sprout
-            | BranchId::Overwinter
-            | BranchId::Sapling
-            | BranchId::Blossom
-            | BranchId::Heartwood
-            | BranchId::Canopy
-            | BranchId::Nu5
-            | BranchId::Nu6
-            | BranchId::Nu6_1
-            | BranchId::Nu6_2
-            | BranchId::Nu6_3 => BranchSupport::Accepted,
-            BranchId::Nu7 => self.nu7_branch,
-            BranchId::Nu8 => self.nu8_branch,
-        }
+        header_branch_support(branch, self.nu7_branch, self.nu8_branch)
     }
 
     /// `MAX_PCZT_SHIELDED_RETAINED_OUTPUTS_NUMBER`, or `None` for an app
@@ -694,8 +676,8 @@ impl DeviceBounds {
     /// [`DeviceBounds::MOST_PERMISSIVE`]. Such an app is sent no output
     /// extension under it: it declares no account and sends no user address,
     /// alone or beside a declaration. A session holds it to the consensus
-    /// branches the app's version accepts ([`DeviceCaps::nu7_branch`],
-    /// [`DeviceCaps::nu8_branch`]), not to this set's.
+    /// branches the app's version accepts ([`DeviceCaps::branch_support`]), not
+    /// to this set's.
     pub const MOST_RESTRICTIVE: DeviceBounds = DeviceBounds {
         transparent_inputs: 10,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
@@ -735,8 +717,7 @@ impl DeviceBounds {
     /// [`DeviceBounds::MOST_RESTRICTIVE`], which is the conservative one of the
     /// two. Such an app is sent every output extension its caps read, and a
     /// session holds it to the consensus branches its version accepts
-    /// ([`DeviceCaps::nu7_branch`], [`DeviceCaps::nu8_branch`]), not to this
-    /// set's.
+    /// ([`DeviceCaps::branch_support`]), not to this set's.
     pub const MOST_PERMISSIVE: DeviceBounds = DeviceBounds {
         transparent_inputs: 32,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
@@ -813,23 +794,15 @@ impl DeviceBounds {
     /// accounts to it narrowed as not.
     ///
     /// The consensus branches the app accepts are the caps' answer
-    /// ([`DeviceCaps::nu7_branch`], [`DeviceCaps::nu8_branch`]) in place of
-    /// the set's, widening as well as narrowing: a later app that dropped an
-    /// active network upgrade's branch id could sign nothing on that network.
+    /// ([`DeviceCaps::branch_support`]) in place of the set's, widening as well
+    /// as narrowing: a later app that dropped an active network upgrade's
+    /// branch id could sign nothing on that network.
     /// A released version's own set agrees with its caps.
     #[must_use]
     pub(crate) const fn for_app(self, caps: &DeviceCaps) -> DeviceBounds {
         DeviceBounds {
-            nu7_branch: if caps.nu7_branch {
-                BranchSupport::Accepted
-            } else {
-                BranchSupport::RefusedAtHeader
-            },
-            nu8_branch: if caps.nu8_branch {
-                BranchSupport::Accepted
-            } else {
-                BranchSupport::RefusedAtHeader
-            },
+            nu7_branch: caps.nu7_branch,
+            nu8_branch: caps.nu8_branch,
             declared_accounts: if caps.account_extension {
                 self.declared_accounts
             } else {
@@ -861,6 +834,44 @@ impl DeviceBounds {
         self.account_with_user_address
             && self.delivers_extension(OUTPUT_EXTENSION_ACCOUNT)
             && self.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS)
+    }
+}
+
+/// How a header parser that accepts NU7 as `nu7` and NU8 as `nu8` treats
+/// `branch`: every branch before NU7 is accepted by every supported app.
+///
+/// Spelled out per branch, without a catch-all, so that a branch a newer
+/// `zcash_protocol` adds is a compile error here until someone decides whether
+/// the app knows it.
+const fn header_branch_support(
+    branch: BranchId,
+    nu7: BranchSupport,
+    nu8: BranchSupport,
+) -> BranchSupport {
+    match branch {
+        BranchId::Sprout
+        | BranchId::Overwinter
+        | BranchId::Sapling
+        | BranchId::Blossom
+        | BranchId::Heartwood
+        | BranchId::Canopy
+        | BranchId::Nu5
+        | BranchId::Nu6
+        | BranchId::Nu6_1
+        | BranchId::Nu6_2
+        | BranchId::Nu6_3 => BranchSupport::Accepted,
+        BranchId::Nu7 => nu7,
+        BranchId::Nu8 => nu8,
+    }
+}
+
+/// [`BranchSupport::Accepted`] for an app at `version` when the branch is
+/// accepted from `min`, [`BranchSupport::RefusedAtHeader`] otherwise.
+const fn support_from(version: (u8, u8, u8), min: (u8, u8, u8)) -> BranchSupport {
+    if version_at_least(version, min) {
+        BranchSupport::Accepted
+    } else {
+        BranchSupport::RefusedAtHeader
     }
 }
 
@@ -1032,7 +1043,7 @@ pub const MIN_VERSION_MEMO_HASH_FIX: (u8, u8, u8) = (3, 9, 4);
 /// `0x01`) and the NU7 branch.
 pub const MIN_VERSION_SPLIT_CHANGE: (u8, u8, u8) = (3, 10, 0);
 /// First app version whose `parse_global` accepts the NU7 consensus branch id
-/// (`0x77190AD9`); see [`DeviceCaps::nu7_branch`].
+/// (`0x77190AD9`); see [`DeviceCaps::branch_support`].
 pub const MIN_VERSION_NU7: (u8, u8, u8) = (3, 10, 0);
 /// First app version with the user address output extension (tag `0x02`),
 /// and with the warning screen shown before the review when a displayed
@@ -1050,7 +1061,7 @@ const BUILD_ONLY_RELEASE: (u8, u8, u8) = (3, 11, 2);
 /// that names accounts on its screens by their ordinal (`1st Account`).
 pub const MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS: (u8, u8, u8) = (3, 11, 3);
 /// First app version whose `parse_global` accepts the NU8 consensus branch id
-/// (`0x42E13092`); see [`DeviceCaps::nu8_branch`].
+/// (`0x42E13092`); see [`DeviceCaps::branch_support`].
 pub const MIN_VERSION_NU8: (u8, u8, u8) = (3, 12, 0);
 /// The firmware pin: the newest app version this crate was checked against
 /// (`LedgerHQ/app-zcash` `docs/PCZT_APDU.md` and `src/` at the v3.12.0 tags).
@@ -1083,10 +1094,12 @@ pub struct DeviceCaps {
     pub(crate) user_address_extension: bool,
     /// Whether the app accepts tags `0x01` and `0x02` together on one output.
     pub(crate) account_with_user_address: bool,
-    /// Whether the app accepts the NU7 consensus branch id.
-    pub(crate) nu7_branch: bool,
-    /// Whether the app accepts the NU8 consensus branch id.
-    pub(crate) nu8_branch: bool,
+    /// How the app's header parser treats the NU7 consensus branch id:
+    /// [`BranchSupport::Accepted`] from [`MIN_VERSION_NU7`].
+    pub(crate) nu7_branch: BranchSupport,
+    /// How the app's header parser treats the NU8 consensus branch id:
+    /// [`BranchSupport::Accepted`] from [`MIN_VERSION_NU8`].
+    pub(crate) nu8_branch: BranchSupport,
 }
 
 impl DeviceCaps {
@@ -1100,8 +1113,8 @@ impl DeviceCaps {
             account_extension: v >= MIN_VERSION_SPLIT_CHANGE,
             user_address_extension: v >= MIN_VERSION_USER_ADDRESS,
             account_with_user_address: v >= MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS,
-            nu7_branch: v >= MIN_VERSION_NU7,
-            nu8_branch: v >= MIN_VERSION_NU8,
+            nu7_branch: support_from(v, MIN_VERSION_NU7),
+            nu8_branch: support_from(v, MIN_VERSION_NU8),
         }
     }
 
@@ -1156,26 +1169,16 @@ impl DeviceCaps {
         self.account_with_user_address
     }
 
-    /// Whether the app accepts the NU7 consensus branch id, from
-    /// [`MIN_VERSION_NU7`].
+    /// Whether the app's header parser accepts the consensus branch id
+    /// `branch`: [`BranchSupport::Accepted`] for every branch before NU7, for
+    /// NU7 from [`MIN_VERSION_NU7`] and for NU8 from [`MIN_VERSION_NU8`].
     ///
     /// Derived from the version alone, and the answer a session holds every
-    /// bounds set to ([`DeviceBounds::branch_support`]), including for a version
-    /// above [`FIRMWARE_PIN`]: an app that dropped an active network upgrade's
-    /// branch id could sign nothing on that network.
-    pub const fn nu7_branch(&self) -> bool {
-        self.nu7_branch
-    }
-
-    /// Whether the app accepts the NU8 consensus branch id, from
-    /// [`MIN_VERSION_NU8`].
-    ///
-    /// Derived from the version alone, and the answer a session holds every
-    /// bounds set to ([`DeviceBounds::branch_support`]), including for a version
-    /// above [`FIRMWARE_PIN`]: an app that dropped an active network upgrade's
-    /// branch id could sign nothing on that network.
-    pub const fn nu8_branch(&self) -> bool {
-        self.nu8_branch
+    /// bounds set to ([`DeviceBounds::branch_support`]), including for a
+    /// version above [`FIRMWARE_PIN`]: an app that dropped an active network
+    /// upgrade's branch id could sign nothing on that network.
+    pub const fn branch_support(&self, branch: BranchId) -> BranchSupport {
+        header_branch_support(branch, self.nu7_branch, self.nu8_branch)
     }
 
     /// The record bounds this app version enforces, or `None` for a version
@@ -1479,9 +1482,8 @@ pub enum LimitViolation {
     /// header APDU (`BranchId::try_from` in `parse_global`,
     /// `src/parser/pczt/common.rs`), so nothing would be signed; this pulls
     /// the refusal before the first APDU. A session reads the app's version
-    /// for it ([`DeviceCaps::nu7_branch`], [`DeviceCaps::nu8_branch`]);
-    /// validation without a device reads the bounds
-    /// ([`DeviceBounds::branch_support`]).
+    /// for it ([`DeviceCaps::branch_support`]); validation without a device
+    /// reads the bounds ([`DeviceBounds::branch_support`]).
     BranchIdUnsupportedByDevice {
         /// The value in the PCZT.
         got: u32,
