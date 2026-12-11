@@ -901,6 +901,19 @@ impl Zip32Derivation {
     }
 }
 
+/// The scope of the declared account's incoming viewing key that opened a
+/// declared output.
+///
+/// Held as `Option<DeclaredScope>`, whose wipe overwrites the whole value and
+/// leaves `None`, the undeclared state; the scope has no bytes of its own
+/// left to clear, so this type's [`Zeroize`] does nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeclaredScope(pub(crate) Scope);
+
+impl Zeroize for DeclaredScope {
+    fn zeroize(&mut self) {}
+}
+
 /// One shielded action, Orchard or Ironwood.
 ///
 /// `docs/PCZT_APDU.md#pczt_orchard_action`; the Ironwood per-action layout is
@@ -976,10 +989,9 @@ pub struct ShieldedActionRecord {
     pub(crate) extension: Option<OutputExtension>,
     /// The scope of the declared account's key that opened the output, on an
     /// output whose [`ShieldedActionRecord::extension`] declares it to
-    /// another account; `None` on every other output. Never written to the
-    /// wire.
-    #[zeroize(skip)]
-    pub(crate) declared_scope: Option<Scope>,
+    /// another account; `None` on every other output, and after a wipe. Never
+    /// written to the wire.
+    pub(crate) declared_scope: Option<DeclaredScope>,
     /// The checked user address of an output whose [`ShieldedActionRecord::extension`]
     /// declares it to an external address of another account. Not written to
     /// the wire as it stands: [`crate::limits::fit_extensions_to_device`]

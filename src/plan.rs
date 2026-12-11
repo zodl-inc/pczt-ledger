@@ -49,8 +49,8 @@ use zcash_protocol::{
 use zcash_transparent::address::TransparentAddress;
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord, StreamPlan,
-    TransparentDerivation, TransparentInputRecord, TransparentOutputRecord,
+    BundleTrailerRecord, DeclaredScope, DerivationPath, OutputExtension, ShieldedActionRecord,
+    StreamPlan, TransparentDerivation, TransparentInputRecord, TransparentOutputRecord,
     TransparentUserAddressError, TxFormat, Zip32Derivation, NOTE_VERSION_IRONWOOD,
     ORCHARD_RAW_ADDRESS_SIZE, OUTPUT_EXTENSION_ACCOUNT, SEED_FINGERPRINT_SIZE,
 };
@@ -2284,7 +2284,7 @@ fn convert_bundle(
             out.displayed_memos
                 .push((section, index, memo_display(note.memo())));
             extension = Some(OutputExtension::DestinationAccount(index_of));
-            declared_scope = Some(note.scope());
+            declared_scope = Some(DeclaredScope(note.scope()));
             // The declaration goes first. Its user address is kept beside it,
             // for `fit_extensions_to_device` to send after it to an app that
             // accepts both, or in its place to one the declaration does not

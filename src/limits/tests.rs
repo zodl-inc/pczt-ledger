@@ -986,7 +986,7 @@ fn plan_with_both_extensions() -> StreamPlan {
     let mut plan = v5_plan();
     plan.orchard_actions[0].extension =
         Some(OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT));
-    plan.orchard_actions[0].declared_scope = Some(Scope::External);
+    plan.orchard_actions[0].declared_scope = Some(DeclaredScope(Scope::External));
     plan.orchard_actions[0].declared_user_address = Some(declared_user_address());
     let receivers = UserAddressReceivers::new(
         PaidOutputKind::Transparent,
@@ -1298,7 +1298,7 @@ fn a_paired_user_address_follows_the_bounds_it_is_fitted_to() {
 fn an_internal_declared_output_is_sent_no_paired_user_address() {
     let caps = DeviceCaps::from_version(FIRMWARE_PIN.0, FIRMWARE_PIN.1, FIRMWARE_PIN.2);
     let mut plan = plan_with_both_extensions();
-    plan.orchard_actions[0].declared_scope = Some(Scope::Internal);
+    plan.orchard_actions[0].declared_scope = Some(DeclaredScope(Scope::Internal));
     fit_extensions_to_device(&mut plan, &caps, &DeviceBounds::V3_12_0);
     assert!(!paired(&plan));
     assert_eq!(
@@ -1312,7 +1312,7 @@ fn plan_with_a_pair(scope: Option<Scope>) -> StreamPlan {
     let mut plan = v5_plan();
     plan.orchard_actions[0].extension =
         Some(OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT));
-    plan.orchard_actions[0].declared_scope = scope;
+    plan.orchard_actions[0].declared_scope = scope.map(DeclaredScope);
     plan.orchard_actions[0].paired_user_address = Some(declared_user_address());
     plan
 }

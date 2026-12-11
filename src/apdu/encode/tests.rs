@@ -557,7 +557,7 @@ fn a_shielded_action_record_redacts_its_output_extension_in_debug() {
     paired.extension = Some(OutputExtension::DestinationAccount(
         REDACTION_DECLARED_ACCOUNT,
     ));
-    paired.declared_scope = Some(orchard::keys::Scope::External);
+    paired.declared_scope = Some(DeclaredScope(orchard::keys::Scope::External));
     paired.paired_user_address = Some(largest_shielded_user_address());
     let shown_paired = format!("{paired:?}");
     assert!(
@@ -890,6 +890,34 @@ fn receivers_checked_for_a_shielded_output_do_not_attach_to_a_transparent_one() 
         output.with_user_address(shielded),
         Err(TransparentUserAddressError::NotForTransparentOutput)
     );
+}
+
+/// A wiped action record is undeclared: the wipe clears the opening scope
+/// with the declaration and both user addresses. The drop-time wipe runs the
+/// same per-field wipe over the same fields, `declared_scope` among them.
+#[test]
+fn a_wiped_action_record_forgets_its_declared_scope() {
+    for scope in [
+        orchard::keys::Scope::Internal,
+        orchard::keys::Scope::External,
+    ] {
+        let mut record = orchard_action_vector();
+        record.extension = Some(OutputExtension::DestinationAccount(
+            REDACTION_DECLARED_ACCOUNT,
+        ));
+        record.declared_scope = Some(DeclaredScope(scope));
+        record.paired_user_address = Some(largest_shielded_user_address());
+
+        record.zeroize();
+        assert!(record.declared_scope.is_none(), "{scope:?}");
+        assert_eq!(record.extension, None, "{scope:?}");
+        assert_eq!(record.paired_user_address, None, "{scope:?}");
+
+        // What the drop-time wipe applies to the field on its own.
+        let mut field = Some(DeclaredScope(scope));
+        field.zeroize();
+        assert!(field.is_none(), "{scope:?}");
+    }
 }
 
 /// A wiped value holds no receiver, which the app refuses beside a

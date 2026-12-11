@@ -53,10 +53,11 @@ use orchard::keys::Scope;
 use zcash_protocol::consensus::{BranchId, NetworkType};
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, OutputExtension, PaidOutputKind, ShieldedActionRecord, StreamPlan,
-    TransparentInputRecord, TransparentOutputRecord, TxFormat, MAX_DECLARED_ACCOUNT_INDEX,
-    MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD, OUTPUT_EXTENSION_ACCOUNT,
-    OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6, SIGHASH_ALL,
+    BundleTrailerRecord, DeclaredScope, OutputExtension, PaidOutputKind, ShieldedActionRecord,
+    StreamPlan, TransparentInputRecord, TransparentOutputRecord, TxFormat,
+    MAX_DECLARED_ACCOUNT_INDEX, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD,
+    OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6,
+    SIGHASH_ALL,
 };
 
 /// `MAX_PCZT_TRANSPARENT_OUTPUTS_NUMBER` — unchanged across every supported
@@ -2288,7 +2289,7 @@ fn check_shielded_bundle(
                 (&a.extension, a.declared_scope),
                 (
                     Some(OutputExtension::DestinationAccount(_)),
-                    Some(Scope::External)
+                    Some(DeclaredScope(Scope::External))
                 )
             );
             if !external_declaration {
@@ -2690,7 +2691,7 @@ pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds
                 (&action.extension, action.declared_scope),
                 (
                     Some(OutputExtension::DestinationAccount(_)),
-                    Some(Scope::External)
+                    Some(DeclaredScope(Scope::External))
                 )
             );
             if pair && declared_external {
