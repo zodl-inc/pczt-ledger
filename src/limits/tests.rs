@@ -50,8 +50,14 @@ fn every_released_version_maps_to_its_set() {
     assert_eq!(set((3, 10, 0)), Some(DeviceBounds::V3_10_0));
     assert_eq!(set((3, 11, 0)), Some(DeviceBounds::V3_10_0));
     assert_eq!(set((3, 11, 1)), Some(DeviceBounds::V3_11_1));
-    assert_eq!(set(FIRMWARE_PIN), Some(DeviceBounds::V3_11_1));
-    for unknown in [(3, 9, 5), (3, 10, 1), (3, 11, 3), (3, 12, 0), (4, 0, 0)] {
+    assert_eq!(set(BUILD_ONLY_RELEASE), Some(DeviceBounds::V3_11_1));
+    assert_eq!(
+        set(MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS),
+        Some(DeviceBounds::V3_11_1)
+    );
+    assert_eq!(set(MIN_VERSION_NU8), Some(DeviceBounds::V3_12_0));
+    assert_eq!(set(FIRMWARE_PIN), Some(DeviceBounds::V3_12_0));
+    for unknown in [(3, 9, 5), (3, 10, 1), (3, 11, 4), ABOVE_PIN, (4, 0, 0)] {
         assert_eq!(set(unknown), None, "{unknown:?}");
     }
 }
@@ -288,6 +294,7 @@ fn the_fallback_bounds_bracket_every_real_set() {
         DeviceBounds::V3_9_4,
         DeviceBounds::V3_10_0,
         DeviceBounds::V3_11_1,
+        DeviceBounds::V3_12_0,
     ];
     let most = DeviceBounds::MOST_PERMISSIVE;
     let strictest = DeviceBounds::MOST_RESTRICTIVE;
@@ -948,7 +955,7 @@ fn an_unread_extension_is_refused_by_name() {
 }
 
 /// A version above the pin, for which no bounds set is chosen.
-const ABOVE_PIN: (u8, u8, u8) = (3, 12, 0);
+const ABOVE_PIN: (u8, u8, u8) = (3, 12, 1);
 
 /// An app above the pin reads both tags by its caps, and is sent what the
 /// caller's choice of set lets through: nothing under the strictest set, not
@@ -977,7 +984,7 @@ fn an_app_above_the_pin_is_sent_the_extensions_the_chosen_set_allows() {
 const UNRELEASED_BEFORE_DECLARATIONS: (u8, u8, u8) = (3, 9, 5);
 
 /// Every released version, by the version it reports.
-const RELEASED: [(u8, u8, u8); 8] = [
+const RELEASED: [(u8, u8, u8); 10] = [
     MIN_VERSION_PCZT,
     (3, 9, 2),
     MIN_VERSION_RAISED_BOUNDS,
@@ -985,7 +992,9 @@ const RELEASED: [(u8, u8, u8); 8] = [
     MIN_VERSION_SPLIT_CHANGE,
     MIN_VERSION_USER_ADDRESS,
     MIN_VERSION_ZERO_VALUE_DUMMIES,
-    FIRMWARE_PIN,
+    BUILD_ONLY_RELEASE,
+    MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS,
+    MIN_VERSION_NU8,
 ];
 
 /// A set held to what an app reads delivers no extension the app does not

@@ -3399,44 +3399,63 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
 }
 
 /// NU8 (`0x42E13092`) is a branch this crate's `zcash_protocol` knows and the
-/// extractor accepts for a v6 transaction, but no known app's header parser
-/// does (`zcash_protocol` 0.10.4 has no `BranchId::Nu8`). The plan builds;
-/// validation against every device bounds set refuses it, and the session
-/// refuses it before any APDU is queued.
+/// extractor accepts for a v6 transaction. No app before v3.12.0 parses it at
+/// the header (their `zcash_protocol` has no `BranchId::Nu8`): validation
+/// against such an app's bounds refuses it, and so does a session with such
+/// an app, before any APDU is queued. A v3.12.0 app accepts it.
 #[test]
-fn an_nu8_branch_id_is_refused_before_the_first_apdu() {
+fn an_nu8_branch_id_is_refused_before_the_first_apdu_below_v3_12_0() {
     let nu8 = u32::from(BranchId::Nu8);
     assert_eq!(nu8, 0x42E1_3092);
     let v6 = fixture_v6_ironwood();
     let retagged = patch_branch_id(v6.bytes.clone(), nu8);
     let pczt = Pczt::parse(&retagged).expect("parses");
     let plan = build_plan(&pczt).expect("the extractor's branch check accepts NU8 for v6");
+    let refused = |violations: &[LimitViolation]| {
+        violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu8 })
+    };
     for bounds in [
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
         DeviceBounds::V3_9_4,
+        DeviceBounds::V3_10_0,
+        DeviceBounds::V3_11_1,
         DeviceBounds::MOST_RESTRICTIVE,
-        DeviceBounds::MOST_PERMISSIVE,
     ] {
-        let violations = validate_plan(&plan, &bounds).expect_err("no app knows NU8");
-        assert!(
-            violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu8 }),
-            "{violations:?}"
-        );
+        let violations = validate_plan(&plan, &bounds).expect_err("this app does not know NU8");
+        assert!(refused(&violations), "{violations:?}");
     }
-    let err = LedgerSignSession::new(&retagged, caps(), v6.params(None))
-        .expect_err("the session refuses it before any APDU is queued");
-    assert!(
-        matches!(
-            &err,
-            SessionError::Validation(v) if v.iter().any(|x| matches!(
-                x,
-                LedgerViolation::Limit(LimitViolation::BranchIdUnsupportedByDevice { got })
-                    if *got == nu8
-            ))
-        ),
-        "unexpected error: {err}"
-    );
+    for bounds in [DeviceBounds::V3_12_0, DeviceBounds::MOST_PERMISSIVE] {
+        let violations = validate_plan(&plan, &bounds).err().unwrap_or_default();
+        assert!(!refused(&violations), "{violations:?}");
+    }
+
+    let session_refuses = |caps: DeviceCaps| {
+        let err = LedgerSignSession::new(&retagged, caps, v6.params(None))
+            .expect_err("the session refuses it before any APDU is queued");
+        assert!(
+            matches!(
+                &err,
+                SessionError::Validation(v) if v.iter().any(|x| matches!(
+                    x,
+                    LedgerViolation::Limit(LimitViolation::BranchIdUnsupportedByDevice { got })
+                        if *got == nu8
+                ))
+            ),
+            "unexpected error: {err}"
+        );
+    };
+    session_refuses(caps());
+    session_refuses(DeviceCaps::from_version(3, 11, 2));
+    session_refuses(DeviceCaps::from_version(3, 11, 3));
+
+    // The pinned app takes it: the session builds.
+    LedgerSignSession::new(
+        &retagged,
+        DeviceCaps::from_version(3, 12, 0),
+        v6.params(None),
+    )
+    .expect("a v3.12.0 app accepts NU8");
 }
 
 /// The app has no PCZT Sapling command at all, so a Sapling bundle would be
@@ -3640,11 +3659,19 @@ fn device_bounds_are_derived_from_the_reported_version() {
         DeviceCaps::from_version(3, 11, 2).bounds(),
         Some(DeviceBounds::V3_11_1)
     );
+    assert_eq!(
+        DeviceCaps::from_version(3, 11, 3).bounds(),
+        Some(DeviceBounds::V3_11_1)
+    );
+    assert_eq!(
+        DeviceCaps::from_version(3, 12, 0).bounds(),
+        Some(DeviceBounds::V3_12_0)
+    );
     // A version this crate has not been checked against — unreleased between
     // two known ones, or above the pin — is not assumed to keep the raised
     // bounds, and it is not assumed into the strictest set either. The caller
     // makes that choice.
-    for v in [(3, 9, 5), (3, 10, 1), (3, 11, 3), (4, 0, 0)] {
+    for v in [(3, 9, 5), (3, 10, 1), (3, 11, 4), (3, 12, 1), (4, 0, 0)] {
         assert_eq!(
             DeviceCaps::from_version(v.0, v.1, v.2).bounds(),
             None,
@@ -8755,7 +8782,7 @@ mod user_address_extension {
     /// Filler for an Orchard receiver the output does not pay.
     const NOT_PAID_ORCHARD: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x55; UA_SHIELDED_RECEIVER_LEN];
     /// The pinned app, which reads the user address extension.
-    const USER_ADDRESS_APP: (u8, u8, u8) = (3, 11, 2);
+    const USER_ADDRESS_APP: (u8, u8, u8) = (3, 12, 0);
     /// An app that reads the destination-account extension only.
     const ACCOUNT_ONLY_APP: (u8, u8, u8) = (3, 10, 0);
     /// An app that reads no output extension.
@@ -9219,7 +9246,7 @@ mod transparent_user_address_extension {
     /// Filler for the Orchard receiver of the address the user entered.
     const ORCHARD: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x55; UA_SHIELDED_RECEIVER_LEN];
     /// The pinned app, which reads the user address extension.
-    const USER_ADDRESS_APP: (u8, u8, u8) = (3, 11, 2);
+    const USER_ADDRESS_APP: (u8, u8, u8) = (3, 12, 0);
     /// The transparent output the fixture pays.
     const PAID_OUTPUT: usize = 0;
     /// `OP_TRUE`: a script that pays no address.
@@ -9361,13 +9388,13 @@ mod destination_account_extension {
     /// An account of another seed, which no listed account opens.
     const UNLISTED_ACCOUNT: u32 = 9;
     /// The pinned app, which reads both output extensions.
-    const PINNED_APP: (u8, u8, u8) = (3, 11, 2);
+    const PINNED_APP: (u8, u8, u8) = (3, 12, 0);
     /// The first app that reads the destination-account extension.
     const ACCOUNT_APP: (u8, u8, u8) = (3, 10, 0);
     /// An app that reads no output extension.
     const NO_EXTENSION_APP: (u8, u8, u8) = (3, 9, 4);
     /// A version above the pin, which no bounds set is chosen for.
-    const UNKNOWN_APP: (u8, u8, u8) = (3, 12, 0);
+    const UNKNOWN_APP: (u8, u8, u8) = (3, 12, 1);
     /// An unreleased version before the destination-account extension, which
     /// no bounds set is chosen for either.
     const UNRELEASED_BEFORE_DECLARATIONS_APP: (u8, u8, u8) = (3, 9, 5);

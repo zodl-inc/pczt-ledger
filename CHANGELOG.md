@@ -8,14 +8,13 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Added
-- `pczt_ledger::limits::DeviceBounds::nu8_branch`. `false` on every known app
-  version, so a PCZT on the NU8 consensus branch is refused before the first
-  APDU with `LimitViolation::BranchIdUnsupportedByDevice`.
+- `pczt_ledger::limits::DeviceBounds::nu8_branch`
 - `pczt_ledger::limits::{FIRMWARE_PIN, MIN_VERSION_SPLIT_CHANGE, MIN_VERSION_USER_ADDRESS,
   MIN_VERSION_ZERO_VALUE_DUMMIES}`
 - `pczt_ledger::limits::{MAX_RETAINED_SHIELDED_OUTPUTS, MAX_SPLIT_CHANGE_OUTPUTS,
   MAX_TRANSPARENT_CHANGE_OUTPUTS, MAX_DECLARED_ACCOUNTS}`
-- `pczt_ledger::limits::DeviceBounds::{V3_10_0, V3_11_1}`
+- `pczt_ledger::limits::DeviceBounds::{V3_10_0, V3_11_1, V3_12_0}`
+- `pczt_ledger::limits::{MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS, MIN_VERSION_NU8}`
 - `pczt_ledger::limits::DeviceBounds::{retained_shielded_outputs, declared_accounts,
   user_address_extension, zero_valued_outputs_reviewed, zero_valued_outputs_fill_review,
   split_change}`
@@ -68,12 +67,18 @@ and this library adheres to Rust's notion of
   `pairing::parse_unified_address` returns. That function still accepts only
   the Revision 0 addresses the device produces, so it rejects such an address
   as an unsupported revision.
-- The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.11.2. `DeviceBounds::for_caps`
-  now returns `V3_10_0` for v3.10.0 and v3.11.0 and `V3_11_1` for v3.11.1 and v3.11.2, where it
-  returned `None` before; v3.9.5, v3.10.1 and anything above v3.11.2 still return `None`.
+- The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.12.0. `DeviceBounds::for_caps`
+  now returns `V3_10_0` for v3.10.0 and v3.11.0, `V3_11_1` for v3.11.1, v3.11.2 and v3.11.3, and
+  `V3_12_0` for v3.12.0, where it returned `None` before; v3.9.5, v3.10.1 and anything above
+  v3.12.0 still return `None`.
+- A PCZT on the NU8 consensus branch is refused before the first APDU with
+  `LimitViolation::BranchIdUnsupportedByDevice` for an app before v3.12.0 and under
+  `DeviceBounds::MOST_RESTRICTIVE`, and accepted by a v3.12.0 app and under
+  `DeviceBounds::MOST_PERMISSIVE`.
 - `DeviceBounds::MOST_PERMISSIVE` now splits change (`change_outputs` 5) under the retained-output
-  budget (`retained_shielded_outputs` 6), accepts NU7, declares up to four accounts and does not
-  count zero-valued outputs against its budgets, but does count them as outputs on the review.
+  budget (`retained_shielded_outputs` 6), accepts NU7 and NU8, declares up to four accounts and
+  does not count zero-valued outputs against its budgets, but does count them as outputs on the
+  review.
   `DeviceBounds::MOST_RESTRICTIVE` gains the retained-output budget, and `validate_plan` under it no
   longer counts a zero-valued output as an output on the review when it refuses an empty review
   (`NoReviewableOutputs`) or reveals change (`TooManyRevealedChangeOutputs`).

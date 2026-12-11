@@ -16,10 +16,11 @@
 //! budget, change split across several shielded notes, transfers declared to
 //! another account of the seed and the NU7 branch; v3.11.0 added the user
 //! address extension; v3.11.1 stopped decrypting zero-valued shielded
-//! outputs, which are dummies to it whatever they hold. v3.11.2, the pin,
-//! lists only build changes in its release notes, among them a
-//! `ledger_device_sdk` upgrade, and keeps v3.11.1's set (see
-//! [`DeviceBounds::V3_11_1`]).
+//! outputs, which are dummies to it whatever they hold. v3.11.2 lists only
+//! build changes in its release notes, among them a `ledger_device_sdk`
+//! upgrade, and v3.11.3 changes the review but no bound, so both keep
+//! v3.11.1's set (see [`DeviceBounds::V3_11_1`]). v3.12.0, the pin, accepts
+//! the NU8 branch ([`DeviceBounds::V3_12_0`]).
 //! [`DeviceBounds`] carries one set, [`DeviceBounds::for_caps`] picks the
 //! set for a reported version, and [`validate_records`] takes the set rather
 //! than reading a constant. The two review budgets v3.9.3 added are the one
@@ -225,12 +226,12 @@ pub struct DeviceBounds {
     pub(crate) nu7_branch: bool,
     /// Whether the app accepts the NU8 consensus branch id (`0x42E13092`).
     ///
-    /// No known version does: every supported app links `zcash_protocol`
-    /// 0.10.4 (`Cargo.lock` at `0e048bb`, `22dc385` and `1a0f649`), which has
-    /// no `BranchId::Nu8`, so `parse_global`'s `BranchId::try_from` refuses
-    /// the id at the header. This crate's
-    /// `zcash_protocol` 0.11 accepts it, so without this the refusal would
-    /// come from the device instead of before the first APDU. See
+    /// Not before v3.12.0. Those apps link a `zcash_protocol` without
+    /// `BranchId::Nu8` (0.11.0 in `Cargo.lock` through v3.11.3), so
+    /// `parse_global`'s `BranchId::try_from` refuses the id at the header.
+    /// This crate's `zcash_protocol` defines it, so without this the refusal
+    /// would come from the device instead of before the first APDU. v3.12.0
+    /// accepts it ("Accept the NU8 consensus branch id"). See
     /// [`LimitViolation::BranchIdUnsupportedByDevice`].
     pub(crate) nu8_branch: bool,
     /// `MAX_PCZT_SHIELDED_RETAINED_OUTPUTS_NUMBER`: the displayed shielded
@@ -350,8 +351,8 @@ impl DeviceBounds {
         self.nu7_branch
     }
 
-    /// Whether the app accepts the NU8 consensus branch id; `false` on every
-    /// known version. See [`LimitViolation::BranchIdUnsupportedByDevice`].
+    /// Whether the app accepts the NU8 consensus branch id; `true` from
+    /// v3.12.0. See [`LimitViolation::BranchIdUnsupportedByDevice`].
     pub const fn nu8_branch(&self) -> bool {
         self.nu8_branch
     }
@@ -487,7 +488,7 @@ impl DeviceBounds {
     /// v3.10.0 and v3.11.0.
     ///
     /// v3.9.4's record bounds and review budgets, unchanged in `src/consts.rs`
-    /// through v3.11.2. What moved is the change and review model: shielded
+    /// through v3.12.0. What moved is the change and review model: shielded
     /// change may be split across [`MAX_SPLIT_CHANGE_OUTPUTS`] notes under the
     /// new [`MAX_RETAINED_SHIELDED_OUTPUTS`] budget, an output may be declared to
     /// one of [`MAX_DECLARED_ACCOUNTS`] other accounts of the seed, and the
@@ -512,10 +513,15 @@ impl DeviceBounds {
         split_change: true,
     };
 
-    /// v3.11.1 and v3.11.2, the firmware pin.
+    /// v3.11.1, v3.11.2 and v3.11.3.
     ///
     /// [`DeviceBounds::V3_10_0`] except that a zero-valued shielded output is a
     /// dummy and never reviewed ([`DeviceBounds::zero_valued_outputs_reviewed`]).
+    ///
+    /// v3.11.3 gets this set too: it changes what the review shows (accounts
+    /// named by ordinal, change and internal addresses shown by account, each
+    /// output's pool) and lets one output carry both output extensions, but
+    /// leaves `src/consts.rs` and every count this set holds as they were.
     ///
     /// v3.11.2 gets this set too. Its release notes list no record bound,
     /// review rule or APDU change: it builds with the built-in Rust targets
@@ -536,6 +542,32 @@ impl DeviceBounds {
         change_outputs: MAX_SPLIT_CHANGE_OUTPUTS,
         nu7_branch: true,
         nu8_branch: false,
+        retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
+        declared_accounts: MAX_DECLARED_ACCOUNTS,
+        user_address_extension: true,
+        zero_valued_outputs_reviewed: false,
+        zero_valued_outputs_fill_review: false,
+        split_change: true,
+    };
+
+    /// v3.12.0, the firmware pin.
+    ///
+    /// [`DeviceBounds::V3_11_1`] except that the NU8 branch is accepted
+    /// ([`DeviceBounds::nu8_branch`]). v3.12.0's only change to the app's
+    /// sources over v3.11.3 is NU8: `parse_global` accepts its branch id, and
+    /// `orchard_pool_closed_to_deposits` keeps value from entering the Orchard
+    /// pool under it as under NU7. `src/consts.rs` is unchanged.
+    pub const V3_12_0: DeviceBounds = DeviceBounds {
+        transparent_inputs: 32,
+        transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
+        orchard_actions: 32,
+        ironwood_actions: 32,
+        displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
+        retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
+        hashed_memo_review: true,
+        change_outputs: MAX_SPLIT_CHANGE_OUTPUTS,
+        nu7_branch: true,
+        nu8_branch: true,
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: MAX_DECLARED_ACCOUNTS,
         user_address_extension: true,
@@ -610,7 +642,7 @@ impl DeviceBounds {
         hashed_memo_review: true,
         change_outputs: MAX_SPLIT_CHANGE_OUTPUTS,
         nu7_branch: true,
-        nu8_branch: false,
+        nu8_branch: true,
         retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
         declared_accounts: MAX_DECLARED_ACCOUNTS,
         user_address_extension: true,
@@ -624,8 +656,8 @@ impl DeviceBounds {
     ///
     /// Each released version from v3.9.3 gets its set by exact match: v3.9.3
     /// [`DeviceBounds::V3_9_3`], v3.9.4 [`DeviceBounds::V3_9_4`], v3.10.0 and
-    /// v3.11.0 [`DeviceBounds::V3_10_0`], v3.11.1 and v3.11.2
-    /// [`DeviceBounds::V3_11_1`]. Anything below v3.9.3 — v3.6.0 through
+    /// v3.11.0 [`DeviceBounds::V3_10_0`], v3.11.1, v3.11.2 and v3.11.3
+    /// [`DeviceBounds::V3_11_1`], v3.12.0 [`DeviceBounds::V3_12_0`]. Anything below v3.9.3 — v3.6.0 through
     /// v3.9.2, the versions that share `0e048bb`'s constants — gets
     /// [`DeviceBounds::V3_9_2`]; any other version from v3.9.3 up, unreleased or
     /// above [`FIRMWARE_PIN`], answers `None`. A newer app is *not* assumed to be at least as
@@ -641,7 +673,10 @@ impl DeviceBounds {
     /// signing session takes that choice.
     #[must_use]
     pub const fn for_caps(caps: &DeviceCaps) -> Option<DeviceBounds> {
-        if version_equals(caps.version, FIRMWARE_PIN)
+        if version_equals(caps.version, MIN_VERSION_NU8) {
+            Some(DeviceBounds::V3_12_0)
+        } else if version_equals(caps.version, MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS)
+            || version_equals(caps.version, BUILD_ONLY_RELEASE)
             || version_equals(caps.version, MIN_VERSION_ZERO_VALUE_DUMMIES)
         {
             Some(DeviceBounds::V3_11_1)
@@ -867,9 +902,19 @@ pub const MIN_VERSION_USER_ADDRESS: (u8, u8, u8) = (3, 11, 0);
 /// and that answers `Deny` from a `Transaction cannot be verified` screen when
 /// a shielded output fails its checks.
 pub const MIN_VERSION_ZERO_VALUE_DUMMIES: (u8, u8, u8) = (3, 11, 1);
+/// v3.11.2, a release whose notes list build changes only; it keeps
+/// v3.11.1's bounds ([`DeviceBounds::V3_11_1`]).
+const BUILD_ONLY_RELEASE: (u8, u8, u8) = (3, 11, 2);
+/// First app version that accepts the destination-account and user address
+/// output extensions together on one output (`parse_output_extensions`), and
+/// that names accounts on its screens by their ordinal (`1st Account`).
+pub const MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS: (u8, u8, u8) = (3, 11, 3);
+/// First app version that accepts the NU8 consensus branch id; see
+/// [`DeviceBounds::nu8_branch`].
+pub const MIN_VERSION_NU8: (u8, u8, u8) = (3, 12, 0);
 /// The firmware pin: the newest app version this crate was checked against
-/// (`LedgerHQ/app-zcash` `docs/PCZT_APDU.md` and `src/` at the v3.11.2 tags).
-pub const FIRMWARE_PIN: (u8, u8, u8) = (3, 11, 2);
+/// (`LedgerHQ/app-zcash` `docs/PCZT_APDU.md` and `src/` at the v3.12.0 tags).
+pub const FIRMWARE_PIN: (u8, u8, u8) = (3, 12, 0);
 
 /// What a connected device can do, derived from its reported app version.
 ///
@@ -1248,7 +1293,7 @@ pub enum LimitViolation {
     },
     /// `consensus_branch_id` is a branch this crate knows and the connected
     /// app does not: NU7 (`0x77190AD9`), on an app before v3.10.0, and NU8
-    /// (`0x42E13092`), on every known version. The app refuses it at the
+    /// (`0x42E13092`), on an app before v3.12.0. The app refuses it at the
     /// header APDU (`BranchId::try_from` in `parse_global`,
     /// `src/parser/pczt/common.rs`), so nothing would be signed; this pulls
     /// the refusal before the first APDU. See [`DeviceBounds::nu7_branch`]
