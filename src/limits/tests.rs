@@ -3,7 +3,7 @@ use crate::apdu::*;
 use crate::limits::*;
 use crate::session::Network;
 use orchard::keys::Scope;
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{BranchId, NetworkType};
 use zeroize::Zeroize;
 
 use crate::test_support::{
@@ -862,6 +862,95 @@ fn a_negative_fee_is_rejected() {
     assert!(negative_fee(&errs), "{errs:?}");
     plan.transparent_inputs[0].value = 10_000_000;
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_3), Ok(()));
+}
+
+/// What enters the Orchard pool in the deposit tests, all of it from one
+/// transparent input, so the fee is zero.
+const ORCHARD_DEPOSIT: i64 = 10_000_000;
+
+/// A V6 plan whose Orchard bundle takes `orchard_value_sum` from a transparent
+/// input of `transparent_in`, under `branch`.
+fn orchard_balance_plan(
+    branch: BranchId,
+    orchard_value_sum: i64,
+    transparent_in: u64,
+) -> StreamPlan {
+    let mut plan = v6_plan();
+    plan.header.consensus_branch_id = u32::from(branch);
+    plan.orchard_trailer.as_mut().expect("a trailer").value_sum = orchard_value_sum;
+    plan.transparent_inputs = vec![TransparentInputRecord {
+        value: transparent_in,
+        ..transparent_input_record()
+    }];
+    plan
+}
+
+fn closed_to_deposits(errs: &[LimitViolation]) -> bool {
+    errs.iter()
+        .any(|e| matches!(e, LimitViolation::OrchardPoolClosedToDeposits { .. }))
+}
+
+/// `finish_orchard_value_sum_sign` refuses a negative Orchard `value_sum`
+/// under the branches `orchard_pool_closed_to_deposits` names — NU6.3, NU7
+/// and NU8 — however the rest of the transaction pays for it.
+#[test]
+fn a_deposit_into_orchard_is_refused_where_the_branch_closes_the_pool() {
+    let deposit = ORCHARD_DEPOSIT.unsigned_abs();
+    for branch in [BranchId::Nu6_3, BranchId::Nu7, BranchId::Nu8] {
+        let plan = orchard_balance_plan(branch, -ORCHARD_DEPOSIT, deposit);
+        let errs = validate_records(&plan, &DeviceBounds::MOST_PERMISSIVE).unwrap_err();
+        assert_eq!(
+            errs,
+            vec![LimitViolation::OrchardPoolClosedToDeposits { branch }],
+            "{branch:?}"
+        );
+        assert!(!errs[0].to_string().is_empty());
+
+        // Zero and a withdrawal are what the pool still takes.
+        for value_sum in [0, ORCHARD_DEPOSIT] {
+            let plan = orchard_balance_plan(branch, value_sum, 0);
+            assert_eq!(
+                validate_records(&plan, &DeviceBounds::MOST_PERMISSIVE),
+                Ok(()),
+                "{branch:?} {value_sum}"
+            );
+        }
+    }
+}
+
+/// The same deposit under a branch before NU6.3 is not refused, and a
+/// negative Ironwood balance is not refused under any branch.
+#[test]
+fn a_deposit_is_refused_only_into_orchard_and_only_where_closed() {
+    let deposit = ORCHARD_DEPOSIT.unsigned_abs();
+    for branch in [
+        BranchId::Nu5,
+        BranchId::Nu6,
+        BranchId::Nu6_1,
+        BranchId::Nu6_2,
+    ] {
+        let plan = orchard_balance_plan(branch, -ORCHARD_DEPOSIT, deposit);
+        let errs = validate_records(&plan, &DeviceBounds::MOST_PERMISSIVE)
+            .err()
+            .unwrap_or_default();
+        assert!(!closed_to_deposits(&errs), "{branch:?}: {errs:?}");
+    }
+
+    for branch in [BranchId::Nu6_3, BranchId::Nu7, BranchId::Nu8] {
+        let mut plan = orchard_balance_plan(branch, 0, deposit);
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+        plan.ironwood_actions = Some(vec![action]);
+        plan.ironwood_trailer = Some(BundleTrailerRecord {
+            value_sum: -ORCHARD_DEPOSIT,
+            ..orchard_trailer_vector()
+        });
+        assert_eq!(
+            validate_records(&plan, &DeviceBounds::MOST_PERMISSIVE),
+            Ok(()),
+            "{branch:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

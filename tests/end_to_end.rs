@@ -3566,6 +3566,102 @@ fn nu8_acceptance_follows_the_app_version_whatever_the_fallback() {
     streams(MIN_VERSION_NU8, None);
 }
 
+/// The Orchard note [`fixture_v6_orchard_deposit`] spends.
+const DEPOSIT_FIXTURE_SPENT: u64 = 100_000;
+/// The transparent input that funds the deposit and the fee.
+const DEPOSIT_FIXTURE_TRANSPARENT_IN: u64 = 1_000_000;
+/// The ZIP 317 fee: one transparent input and one Orchard action.
+const DEPOSIT_FIXTURE_FEE: u64 = 10_000;
+
+/// V5, a real Orchard spend and a transparent input → one Orchard output to
+/// the spent note's own address, worth more than the note, in a single
+/// unpadded action: value entering the Orchard pool. Retagged to a branch from
+/// NU6.3, the action still pays the receiver of the note it spends, so the
+/// cross-address restriction admits it and only the deposit rule does not.
+fn fixture_v5_orchard_deposit() -> Fixture {
+    let params = v5_network();
+    let t = transparent_keys(&params);
+    let (sk, fvk) = orchard_keys();
+    let (note, merkle_path, anchor) = synthetic_note(&fvk, DEPOSIT_FIXTURE_SPENT, NoteVersion::V2);
+
+    let mut builder = Builder::new(
+        params,
+        TARGET_HEIGHT.into(),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: Some(anchor),
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding {
+                bundle_required: true,
+                pad_to_minimum: Some(1),
+            },
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    );
+    builder
+        .add_transparent_p2pkh_input(
+            t.pubkey,
+            OutPoint::new([1u8; 32], 1),
+            TxOut::new(
+                Zatoshis::const_from_u64(DEPOSIT_FIXTURE_TRANSPARENT_IN),
+                t.address.script().into(),
+            ),
+        )
+        .expect("transparent input");
+    builder
+        .add_orchard_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path)
+        .expect("orchard spend");
+    builder
+        .add_orchard_output::<zip317::FeeRule>(
+            Some(fvk.to_ovk(Scope::External)),
+            fvk.address_at(0u32, Scope::External),
+            Zatoshis::const_from_u64(
+                DEPOSIT_FIXTURE_SPENT + DEPOSIT_FIXTURE_TRANSPARENT_IN - DEPOSIT_FIXTURE_FEE,
+            ),
+            MemoBytes::empty(),
+        )
+        .expect("orchard output");
+
+    let parts = builder
+        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .expect("build_for_pczt");
+
+    Fixture {
+        bytes: finish_fixture(parts, Some(t.pubkey.serialize())),
+        orchard_ask: SpendAuthorizingKey::from(&sk),
+        transparent_sk: Some(t.sk),
+        change_pubkey: t.change_pubkey.serialize(),
+        change_output_index: None,
+    }
+}
+
+/// Value entering the Orchard pool is refused before the first APDU under
+/// every branch that closes the pool to deposits — NU6.3, NU7 and NU8 — with
+/// an app that accepts the branch; the same deposit under its own pre-NU6.3
+/// branch is a transaction the session takes.
+#[test]
+fn a_deposit_into_orchard_is_refused_before_the_first_apdu_where_closed() {
+    let fixture = fixture_v5_orchard_deposit();
+    let pinned = DeviceCaps::from_version(MIN_VERSION_NU8.0, MIN_VERSION_NU8.1, MIN_VERSION_NU8.2);
+    for branch in [BranchId::Nu6_3, BranchId::Nu7, BranchId::Nu8] {
+        let retagged = patch_branch_id(fixture.bytes.clone(), u32::from(branch));
+        let err = LedgerSignSession::new(&retagged, pinned, fixture.params(None))
+            .expect_err("the session refuses the deposit before any APDU is queued");
+        assert!(
+            matches!(
+                &err,
+                SessionError::Validation(v) if v.contains(&LedgerViolation::Limit(
+                    LimitViolation::OrchardPoolClosedToDeposits { branch }
+                ))
+            ),
+            "{branch:?}: unexpected error: {err}"
+        );
+    }
+
+    LedgerSignSession::new(&fixture.bytes, pinned, fixture.params(None))
+        .expect("a deposit before NU6.3 is accepted");
+}
+
 /// The app has no PCZT Sapling command at all, so a Sapling bundle would be
 /// invisible to both the review and the signature.
 #[test]

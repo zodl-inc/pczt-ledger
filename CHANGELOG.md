@@ -16,6 +16,7 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::limits::DeviceBounds::{V3_10_0, V3_11_1, V3_12_0}`
 - `pczt_ledger::limits::{MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS, MIN_VERSION_NU7, MIN_VERSION_NU8}`
 - `pczt_ledger::limits::DeviceCaps::{nu7_branch, nu8_branch}`
+- `pczt_ledger::limits::LimitViolation::OrchardPoolClosedToDeposits`
 - `pczt_ledger::limits::DeviceBounds::{retained_shielded_outputs, declared_accounts,
   user_address_extension, zero_valued_outputs_reviewed, zero_valued_outputs_fill_review,
   split_change}`
@@ -89,6 +90,10 @@ and this library adheres to Rust's notion of
   of its own, held to `SessionParams::with_unknown_version_bounds`, NU7 and NU8 are now accepted
   above the pin under `MOST_RESTRICTIVE`, where they were refused, and refused below v3.10.0 and
   v3.12.0 respectively under `MOST_PERMISSIVE`, where they were accepted.
+- `limits::validate_records`, and so `plan::validate_plan`, `session::validate_for_ledger` and a
+  session, now refuse an Orchard bundle whose `value_sum` is negative under the NU6.3, NU7 or NU8
+  consensus branch (`LimitViolation::OrchardPoolClosedToDeposits`), where it was accepted and
+  refused by the device mid-stream.
 - `DeviceBounds::MOST_PERMISSIVE` now splits change (`change_outputs` 5) under the retained-output
   budget (`retained_shielded_outputs` 6), accepts NU7 and NU8, declares up to four accounts, sends
   a user address beside a declaration, and does not count zero-valued outputs against its budgets,

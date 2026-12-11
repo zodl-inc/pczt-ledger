@@ -50,7 +50,7 @@
 use alloc::vec::Vec;
 
 use orchard::keys::Scope;
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{BranchId, NetworkType};
 
 use crate::apdu::encode::{
     BundleTrailerRecord, OutputExtension, PaidOutputKind, ShieldedActionRecord, StreamPlan,
@@ -1605,6 +1605,21 @@ pub enum LimitViolation {
     /// burnt, but after the whole transaction has been streamed. Every term
     /// is in the plan, so it is refused here first.
     NegativeFee,
+    /// The Orchard bundle's `value_sum` is negative — its outputs exceed its
+    /// spends, so value enters the Orchard pool — under a consensus branch
+    /// that closes the pool to deposits: NU6.3 and later ([ZIP 258]).
+    ///
+    /// `finish_orchard_value_sum_sign` (`src/parser/pczt/orchard.rs`) refuses
+    /// it at the Orchard trailer, under the branches
+    /// `orchard_pool_closed_to_deposits` names, after the transaction's
+    /// transparent and Orchard records have been streamed; the transaction
+    /// could not be mined either. The Ironwood pool has no such rule.
+    ///
+    /// [ZIP 258]: https://zips.z.cash/zip-0258
+    OrchardPoolClosedToDeposits {
+        /// The transaction's consensus branch.
+        branch: BranchId,
+    },
     /// The device would have no output to put on the review: no transparent
     /// output, and no shielded output that opens under the account's external
     /// OVK or internal IVK — every shielded output a padding dummy, so the
@@ -1971,6 +1986,14 @@ impl core::fmt::Display for LimitViolation {
                  than its transparent outputs, so its fee is negative, which the device refuses \
                  at the review"
             ),
+            LimitViolation::OrchardPoolClosedToDeposits { branch } => write!(
+                f,
+                "the Orchard outputs are worth more than the Orchard spends, so value would enter \
+                 the Orchard pool, which consensus branch {:#010x} closes to deposits; the device \
+                 refuses it mid-stream and the network would not mine it. Send the value to the \
+                 Ironwood pool instead",
+                u32::from(*branch)
+            ),
             LimitViolation::NoReviewableOutputs => write!(
                 f,
                 "the transaction has no output the device could review: no transparent output, \
@@ -2298,8 +2321,9 @@ fn check_shielded_bundle(
 /// bounds, the script, sighash and derivation checks on each transparent
 /// record, the ciphertext and note-version checks on each shielded action, the
 /// output extension checks on both, the
-/// trailer rule, the header's version, encoding and coin type, and the sign of
-/// the fee.
+/// trailer rule, the header's version, encoding and coin type, the sign of
+/// the fee, and the sign of the Orchard balance where the branch closes the
+/// pool to deposits ([`LimitViolation::OrchardPoolClosedToDeposits`]).
 pub fn validate_records(
     plan: &StreamPlan,
     bounds: &DeviceBounds,
@@ -2433,10 +2457,47 @@ pub fn validate_records(
         out.push(LimitViolation::NegativeFee);
     }
 
+    // `finish_orchard_value_sum_sign` refuses value entering the Orchard pool
+    // under a branch that closes it, at the trailer it reads; an unknown
+    // branch is refused by the header check instead.
+    if let (Some(trailer), Ok(branch)) = (
+        orchard_trailer,
+        BranchId::try_from(plan.header.consensus_branch_id),
+    ) {
+        if trailer.value_sum < 0 && orchard_pool_closed_to_deposits(branch) {
+            out.push(LimitViolation::OrchardPoolClosedToDeposits { branch });
+        }
+    }
+
     if out.is_empty() {
         Ok(())
     } else {
         Err(out)
+    }
+}
+
+/// Whether value may not enter the Orchard pool under `branch`: from NU6.3
+/// ([ZIP 258]), as `orchard_pool_closed_to_deposits`
+/// (`src/parser/pczt/orchard.rs`) decides it.
+///
+/// Spelled out per branch, without a catch-all, so that a branch a newer
+/// `zcash_protocol` adds is a compile error here until someone decides
+/// whether the pool is closed under it.
+///
+/// [ZIP 258]: https://zips.z.cash/zip-0258
+const fn orchard_pool_closed_to_deposits(branch: BranchId) -> bool {
+    match branch {
+        BranchId::Sprout
+        | BranchId::Overwinter
+        | BranchId::Sapling
+        | BranchId::Blossom
+        | BranchId::Heartwood
+        | BranchId::Canopy
+        | BranchId::Nu5
+        | BranchId::Nu6
+        | BranchId::Nu6_1
+        | BranchId::Nu6_2 => false,
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 => true,
     }
 }
 
