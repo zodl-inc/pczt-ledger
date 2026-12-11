@@ -7,6 +7,7 @@
 //! `DefaultApduSenderService.test.ts` in `LedgerHQ/device-sdk-ts`.
 
 use proptest::prelude::*;
+use zeroize::Zeroize;
 
 use crate::apdu::encode::*;
 use crate::apdu::*;
@@ -278,6 +279,71 @@ fn golden_orchard_command_packet_sequence() {
     assert!(apdus.iter().all(|a| a.ins() == 0x56));
 }
 
+/// Every packet that declares a destination account is reported at its
+/// position in the whole stream, across both bundles, and only those: the
+/// session marks the account check on exactly that packet.
+#[test]
+fn the_stream_reports_each_packet_that_declares_an_account() {
+    /// The account the first Orchard action declares.
+    const ORCHARD_DECLARED_ACCOUNT: u32 = 3;
+    /// The account the Ironwood action declares.
+    const IRONWOOD_DECLARED_ACCOUNT: u32 = 7;
+
+    let mut declaring = orchard_action_vector();
+    declaring.extension = Some(OutputExtension::DestinationAccount(
+        ORCHARD_DECLARED_ACCOUNT,
+    ));
+    let mut ironwood = orchard_action_vector();
+    ironwood.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+    ironwood.extension = Some(OutputExtension::DestinationAccount(
+        IRONWOOD_DECLARED_ACCOUNT,
+    ));
+    let plan = StreamPlan::new(
+        header_vector(),
+        Vec::new(),
+        Vec::new(),
+        vec![declaring, orchard_action_vector()],
+        Some(orchard_trailer_vector()),
+        Some(vec![ironwood]),
+        Some(orchard_trailer_vector()),
+    );
+
+    let (apdus, declarations) = plan.to_apdus_declaring().unwrap();
+    assert_eq!(apdus, plan.to_apdus().unwrap());
+    assert_eq!(
+        declarations.iter().map(|d| d.account).collect::<Vec<_>>(),
+        vec![ORCHARD_DECLARED_ACCOUNT, IRONWOOD_DECLARED_ACCOUNT]
+    );
+    for declaration in &declarations {
+        let mut entry = vec![OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_ACCOUNT_LEN];
+        entry.extend_from_slice(&declaration.account.to_le_bytes());
+        assert!(
+            apdus[declaration.packet].data().ends_with(&entry),
+            "{declaration:?}"
+        );
+    }
+    assert_eq!(
+        apdus[declarations[0].packet].ins(),
+        Ins::PcztOrchardAction.code()
+    );
+    assert_eq!(
+        apdus[declarations[1].packet].ins(),
+        Ins::PcztIronwoodAction.code()
+    );
+
+    // A plan that declares nothing reports nothing.
+    let plain = StreamPlan::new(
+        header_vector(),
+        Vec::new(),
+        Vec::new(),
+        vec![orchard_action_vector()],
+        Some(orchard_trailer_vector()),
+        None,
+        None,
+    );
+    assert!(plain.to_apdus_declaring().unwrap().1.is_empty());
+}
+
 #[test]
 fn empty_orchard_bundle_is_a_single_count_packet() {
     // "This command is still sent when a transaction has no Orchard actions.
@@ -294,6 +360,153 @@ fn ironwood_note_plaintext_version_makes_metadata_116_bytes() {
     let groups = shielded_action_groups(&[action], Some(&orchard_trailer_vector())).unwrap();
     assert_eq!(groups[6].len(), 116);
     assert_eq!(*groups[6].last().unwrap(), 0x03);
+}
+
+/// The account an Ironwood action is declared to in the golden tail below.
+const GOLDEN_DECLARED_ACCOUNT: u32 = 3;
+/// Filler for the Sapling receiver in the golden user address tail below.
+const GOLDEN_SAPLING_FILL: u8 = 0x33;
+
+/// On an Ironwood action the extension block follows the
+/// `notePlaintextVersion` byte: `parse_ironwood_output_metadata` reads the
+/// version byte from a packet longer than 115 bytes, then hands the rest to
+/// `parse_output_extensions` as `tag u8 · len u8 · value[len]`.
+#[test]
+fn an_ironwood_extension_follows_the_note_plaintext_version_byte() {
+    let plain = {
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+        shielded_action_groups(&[action], Some(&orchard_trailer_vector())).unwrap()[6].clone()
+    };
+    let metadata = |extension: OutputExtension| {
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+        action.extension = Some(extension);
+        shielded_action_groups(&[action], Some(&orchard_trailer_vector())).unwrap()[6].clone()
+    };
+    // The version byte is the 116th; the tail starts with it.
+    let tail_at = plain.len() - 1;
+
+    // Tag 0x01: version 0x03, tag 0x01, length 4, the account index LE.
+    let declared = metadata(OutputExtension::DestinationAccount(GOLDEN_DECLARED_ACCOUNT));
+    assert_eq!(declared[..tail_at], plain[..tail_at]);
+    assert_eq!(
+        declared[tail_at..],
+        [0x03, 0x01, 0x04, 0x03, 0x00, 0x00, 0x00]
+    );
+
+    // Tag 0x02: version 0x03, tag 0x02, length 44, then the Sapling receiver
+    // as typecode 0x02 and its 43 bytes.
+    let receivers = UserAddressReceivers::new(
+        PaidOutputKind::Shielded,
+        vec![UserAddressReceiver::Sapling(
+            [GOLDEN_SAPLING_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed");
+    let user_address = metadata(OutputExtension::UserAddress(receivers));
+    assert_eq!(user_address[..tail_at], plain[..tail_at]);
+    assert_eq!(
+        user_address[tail_at..],
+        [&[0x03, 0x02, 0x2C, 0x02][..], &[0x33; 43][..]].concat()
+    );
+}
+
+/// Filler for the transparent receiver of the largest shielded user address.
+const LARGEST_P2PKH_FILL: u8 = 0x66;
+/// An account index for the redaction test below.
+const REDACTION_DECLARED_ACCOUNT: u32 = 7;
+
+/// The largest user address value beside a shielded output: one transparent
+/// receiver and the Sapling one.
+fn largest_shielded_user_address() -> UserAddressReceivers {
+    UserAddressReceivers::new(
+        PaidOutputKind::Shielded,
+        vec![
+            UserAddressReceiver::P2pkh([LARGEST_P2PKH_FILL; UA_TRANSPARENT_RECEIVER_LEN]),
+            UserAddressReceiver::Sapling([GOLDEN_SAPLING_FILL; UA_SHIELDED_RECEIVER_LEN]),
+        ],
+    )
+    .expect("allowed")
+}
+
+/// The output metadata packet holds `rseed` and `rcv`, so it is allocated at
+/// its final length and never grows: a `Vec` that regrows frees an allocation
+/// holding both without wiping it. Growth at least doubles the capacity, so a
+/// packet whose capacity equals its length was never regrown.
+#[test]
+fn the_output_metadata_packet_never_grows_past_its_allocation() {
+    for note_plaintext_version in [None, Some(NOTE_VERSION_IRONWOOD)] {
+        for extension in [
+            None,
+            Some(OutputExtension::DestinationAccount(
+                MAX_DECLARED_ACCOUNT_INDEX,
+            )),
+            Some(OutputExtension::UserAddress(largest_shielded_user_address())),
+        ] {
+            let mut action = orchard_action_vector();
+            action.note_plaintext_version = note_plaintext_version;
+            action.extension = extension.clone();
+            let meta = super::output_metadata(&action);
+            assert_eq!(
+                meta.capacity(),
+                meta.len(),
+                "{note_plaintext_version:?} {extension:?}"
+            );
+            let groups =
+                shielded_action_groups(&[action], Some(&orchard_trailer_vector())).unwrap();
+            assert_eq!(groups[6], meta);
+            assert_eq!(groups[6].capacity(), groups[6].len());
+        }
+    }
+}
+
+/// The transparent `bip32_derivation` packet is reserved for the user address
+/// before the receivers are written, so it does not regrow with them in it.
+#[test]
+fn the_transparent_user_address_packet_never_grows_with_the_receivers_in_it() {
+    let largest = UserAddressReceivers::new(
+        PaidOutputKind::Transparent,
+        vec![
+            UserAddressReceiver::Sapling([GOLDEN_SAPLING_FILL; UA_SHIELDED_RECEIVER_LEN]),
+            UserAddressReceiver::Orchard([USER_ADDRESS_RECEIVER_FILL; UA_SHIELDED_RECEIVER_LEN]),
+        ],
+    )
+    .expect("allowed");
+    let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None)
+        .with_user_address(largest)
+        .expect("an external output");
+    let groups = transparent_output_groups(&[output]).unwrap();
+    let deriv = &groups[3];
+    assert_eq!(deriv.capacity(), deriv.len());
+}
+
+/// The output extension and the kept user address are redacted in the
+/// record's `Debug` form: the chain publishes neither, and their presence
+/// alone tells a payment from change.
+#[test]
+fn a_shielded_action_record_redacts_its_output_extension_in_debug() {
+    let mut declared = orchard_action_vector();
+    declared.extension = Some(OutputExtension::DestinationAccount(
+        REDACTION_DECLARED_ACCOUNT,
+    ));
+    declared.declared_user_address = Some(largest_shielded_user_address());
+    let shown = format!("{declared:?}");
+    assert!(shown.contains("extension: \"[redacted]\""), "{shown}");
+    assert!(
+        shown.contains("declared_user_address: \"[redacted]\""),
+        "{shown}"
+    );
+    for leaked in ["DestinationAccount", "UserAddress"] {
+        assert!(!shown.contains(leaked), "{leaked} leaked into {shown}");
+    }
+
+    // Presence is not shown either: each record reads as one without.
+    let mut paying = orchard_action_vector();
+    paying.extension = Some(OutputExtension::UserAddress(largest_shielded_user_address()));
+    let plain = format!("{:?}", orchard_action_vector());
+    assert_eq!(shown, plain);
+    assert_eq!(format!("{paying:?}"), plain);
 }
 
 /// The action record's `Debug` form publishes what the chain publishes and
@@ -427,6 +640,7 @@ fn transparent_input_with_explicit_sequence_is_four_bytes_longer() {
 #[test]
 fn transparent_output_without_derivation_ends_in_a_zero_count() {
     let output = TransparentOutputRecord {
+        user_address: None,
         value: 42,
         script_pubkey: p2pkh_script(),
         derivation: None,
@@ -443,6 +657,7 @@ fn transparent_output_without_derivation_ends_in_a_zero_count() {
 #[test]
 fn transparent_output_with_change_derivation() {
     let output = TransparentOutputRecord {
+        user_address: None,
         value: 42,
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_derivation()),
@@ -533,6 +748,89 @@ fn transparent_records_redact_keys_and_scripts_in_debug() {
         "the outpoint is one lookup from the address: {shown}"
     );
     assert!(shown.contains("prevout_index: 1"), "{shown}");
+
+    // The user address extension is redacted, and so is whether there is one:
+    // an output with it reads as one without.
+    let plain = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None);
+    let paying = plain
+        .clone()
+        .with_user_address(transparent_user_address())
+        .expect("an external output");
+    let shown = format!("{paying:?}");
+    assert!(shown.contains("user_address: \"[redacted]\""), "{shown}");
+    for leaked in ["UserAddressReceiver", "Some("] {
+        assert!(!shown.contains(leaked), "{leaked} leaked into {shown}");
+    }
+    assert_eq!(shown, format!("{plain:?}"));
+}
+
+/// The value of the transparent output a user address is attached to.
+const USER_ADDRESS_OUTPUT_VALUE: u64 = 1;
+/// Filler for a receiver of the address the user entered.
+const USER_ADDRESS_RECEIVER_FILL: u8 = 0x55;
+
+/// The receivers of a unified address beside a paid transparent receiver.
+fn transparent_user_address() -> UserAddressReceivers {
+    UserAddressReceivers::new(
+        PaidOutputKind::Transparent,
+        vec![UserAddressReceiver::Orchard(
+            [USER_ADDRESS_RECEIVER_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed")
+}
+
+#[test]
+fn a_user_address_attaches_to_an_external_transparent_output() {
+    let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None)
+        .with_user_address(transparent_user_address())
+        .expect("an external output");
+    assert_eq!(output.user_address(), Some(&transparent_user_address()));
+}
+
+/// The app reads no extension after a derivation, which marks change.
+#[test]
+fn a_change_output_takes_no_user_address() {
+    let change = TransparentOutputRecord::new(
+        USER_ADDRESS_OUTPUT_VALUE,
+        p2pkh_script(),
+        Some(transparent_derivation()),
+    );
+    assert_eq!(
+        change.with_user_address(transparent_user_address()),
+        Err(TransparentUserAddressError::ChangeOutput)
+    );
+}
+
+/// Receivers checked for a shielded output may hold a transparent receiver,
+/// which the app refuses beside a transparent output.
+#[test]
+fn receivers_checked_for_a_shielded_output_do_not_attach_to_a_transparent_one() {
+    let shielded = UserAddressReceivers::new(
+        PaidOutputKind::Shielded,
+        vec![UserAddressReceiver::Sapling(
+            [USER_ADDRESS_RECEIVER_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed beside a shielded output");
+    let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None);
+    assert_eq!(
+        output.with_user_address(shielded),
+        Err(TransparentUserAddressError::NotForTransparentOutput)
+    );
+}
+
+/// A wiped value holds no receiver, which the app refuses beside a
+/// transparent output, so it does not attach.
+#[test]
+fn wiped_receivers_do_not_attach_to_a_transparent_output() {
+    let mut wiped = transparent_user_address();
+    wiped.zeroize();
+    let output = TransparentOutputRecord::new(USER_ADDRESS_OUTPUT_VALUE, p2pkh_script(), None);
+    assert_eq!(
+        output.with_user_address(wiped),
+        Err(TransparentUserAddressError::NotForTransparentOutput)
+    );
 }
 
 // ---------------------------------------------------------------------------

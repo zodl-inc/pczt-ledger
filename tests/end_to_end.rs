@@ -47,7 +47,7 @@
 //! content is covered instead by the tests over `StreamPlan` and
 //! `pczt_ledger::limits`, whose checks are written from the same firmware.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use orchard::{
     bundle::BundleVersion,
@@ -90,9 +90,9 @@ use pczt_ledger::{
         },
         encode::{
             BundleTrailerRecord, StreamPlan, TransparentInputRecord, TransparentOutputRecord,
-            TxFormat, SIGHASH_ALL,
+            TxFormat, OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_USER_ADDRESS, SIGHASH_ALL,
         },
-        Ins, StatusWord,
+        p2, Ins, StatusWord,
     },
     apply::{apply_device_signatures, normalize_ledger_der, ApplyError, DeviceSignatures},
     limits::{DeviceBounds, DeviceCaps, LimitViolation, Section},
@@ -1152,6 +1152,31 @@ fn fixture_v5_seed_orchard_and_transparent_change(transparent_change: u64) -> Fi
     seed_orchard_change_fixture(1, Some(transparent_change))
 }
 
+/// [`fixture_v5_seed_orchard_and_transparent_change`] with everything the
+/// recipient and the fee leave going to the transparent change output, so the
+/// Orchard change note carries no value.
+fn fixture_v5_seed_zero_valued_change_beside_transparent_change() -> Fixture {
+    let transparent_change =
+        SEED_CHANGE_FIXTURE_SPEND - SEED_CHANGE_FIXTURE_RECIPIENT - seed_change_fee(1, true);
+    seed_orchard_change_fixture(1, Some(transparent_change))
+}
+
+/// The value of the one note [`seed_orchard_change_fixture`] spends.
+const SEED_CHANGE_FIXTURE_SPEND: u64 = 1_000_000;
+
+/// What [`seed_orchard_change_fixture`] pays its external recipient.
+const SEED_CHANGE_FIXTURE_RECIPIENT: u64 = 100_000;
+
+/// The ZIP 317 fee of a [`seed_orchard_change_fixture`] with `change_notes`
+/// Orchard change notes, and a transparent output when `transparent` is set:
+/// one logical action for the recipient, one per change note and one for the
+/// transparent output, never fewer than the grace actions.
+fn seed_change_fee(change_notes: u32, transparent: bool) -> u64 {
+    let logical_actions = u64::from(1 + change_notes) + u64::from(transparent);
+    let grace_actions = u64::try_from(zip317::GRACE_ACTIONS).expect("a small count");
+    zip317::MARGINAL_FEE.into_u64() * logical_actions.max(grace_actions)
+}
+
 fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64>) -> Fixture {
     let params = v5_network();
     let t = transparent_keys(&params);
@@ -1159,7 +1184,8 @@ fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64
         .expect("the fixture seed derives an Orchard spending key");
     let fvk = FullViewingKey::from(&sk);
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) =
+        synthetic_note(&fvk, SEED_CHANGE_FIXTURE_SPEND, NoteVersion::V2);
 
     let mut builder = Builder::new(
         params,
@@ -1179,26 +1205,26 @@ fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64
         .add_orchard_output::<zip317::FeeRule>(
             Some(fvk.to_ovk(Scope::External)),
             fvk.address_at(0u32, Scope::External),
-            Zatoshis::const_from_u64(100_000),
+            Zatoshis::const_from_u64(SEED_CHANGE_FIXTURE_RECIPIENT),
             MemoBytes::empty(),
         )
         .expect("orchard output");
 
-    // 1_000_000 in, 100_000 to the recipient, less the ZIP 317 fee for a bundle
+    // The spend, less the recipient's share and the ZIP 317 fee for a bundle
     // of `1 + change_notes` logical actions (plus one for a transparent
     // output), split evenly across the change notes. Each change note goes to
     // a *different* internal diversifier index, which is what a wallet does
     // and what keeps the test from passing by accident on a single hard-coded
     // address.
-    let logical_actions = u64::from(1 + change_notes) + u64::from(transparent_change.is_some());
-    let fee = 5_000 * logical_actions.max(2);
+    let fee = seed_change_fee(change_notes, transparent_change.is_some());
     let transparent = transparent_change.unwrap_or(0);
     if let Some(amount) = transparent_change {
         builder
             .add_transparent_output(&t.change_address, Zatoshis::const_from_u64(amount))
             .expect("transparent change output");
     }
-    let change_total = 1_000_000 - 100_000 - transparent - fee;
+    let change_total =
+        SEED_CHANGE_FIXTURE_SPEND - SEED_CHANGE_FIXTURE_RECIPIENT - transparent - fee;
     for j in 0..change_notes {
         let mut amount = change_total / u64::from(change_notes);
         if j == 0 {
@@ -1806,6 +1832,15 @@ struct WireTransparentOutput {
     value: u64,
     script_pubkey: Vec<u8>,
     derivation: Option<WireDerivation>,
+    /// The output extension block after an empty derivation.
+    extensions: Vec<WireExtension>,
+}
+
+/// One `tag u8 · len u8 · value[len]` output extension entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WireExtension {
+    tag: u8,
+    value: Vec<u8>,
 }
 
 /// One shielded action as the device reads it, across its six packet groups.
@@ -1831,6 +1866,8 @@ struct WireAction {
     rcv: Vec<u8>,
     /// The Ironwood lead byte, absent on an Orchard action.
     note_plaintext_version: Option<u8>,
+    /// The output extension block that ends the metadata packet.
+    extensions: Vec<WireExtension>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1925,6 +1962,33 @@ impl<'a> Reader<'a> {
             1 => Some(self.u32le()),
             t => panic!("bad Option<u32> tag {t}"),
         }
+    }
+
+    /// `parse_output_extensions`: entries to the end of the packet, each a
+    /// known tag at most once, never both tags on one output.
+    fn extensions(&mut self) -> Vec<WireExtension> {
+        let mut out: Vec<WireExtension> = Vec::new();
+        while self.rem() > 0 {
+            let tag = self.u8();
+            let len = usize::from(self.u8());
+            assert!(
+                tag == OUTPUT_EXTENSION_ACCOUNT || tag == OUTPUT_EXTENSION_USER_ADDRESS,
+                "Unknown PCZT output extension {tag:#04x}"
+            );
+            assert!(
+                out.iter().all(|e| e.tag != tag),
+                "Repeated PCZT output extension"
+            );
+            out.push(WireExtension {
+                tag,
+                value: self.take(len).to_vec(),
+            });
+        }
+        assert!(
+            out.len() <= 1,
+            "an account declaration and a user address together"
+        );
+        out
     }
 
     /// The device requires the packet to end exactly here.
@@ -2264,6 +2328,15 @@ impl Grammar {
                     if count == 1 {
                         assert!(r.rem() > 0, "derivation bytes missing");
                         self.t_out.derivation = Some(r.derivation());
+                    } else {
+                        self.t_out.extensions = r.extensions();
+                        assert!(
+                            self.t_out
+                                .extensions
+                                .iter()
+                                .all(|e| e.tag == OUTPUT_EXTENSION_USER_ADDRESS),
+                            "a transparent output accepts only the user address tag"
+                        );
                     }
                     r.end("the end of the output bip32_derivation packet");
                     self.wire
@@ -2399,6 +2472,7 @@ impl Grammar {
                         assert_eq!(version, 0x03, "NOTE_VERSION_IRONWOOD");
                         self.action.note_plaintext_version = Some(version);
                     }
+                    self.action.extensions = r.extensions();
                     r.end("the end of the output metadata group");
                     let action = std::mem::take(&mut self.action);
                     if iron {
@@ -2634,6 +2708,28 @@ fn drive_until_ins(session: &mut LedgerSignSession, device: &mut FakeDevice, ins
             }
             other => panic!("the session ended before handing out INS {ins:#04x}: {other:?}"),
         }
+    }
+}
+
+/// Pumps the session until it hands out the command for exchange `index`,
+/// answering everything before it; that command is left outstanding and
+/// returned.
+fn drive_to_exchange(
+    session: &mut LedgerSignSession,
+    device: &mut FakeDevice,
+    index: usize,
+) -> Vec<u8> {
+    loop {
+        let PumpStep::Send(capdu) = session.next_step() else {
+            panic!("the session ended before exchange {index}");
+        };
+        if device.seen == index {
+            return capdu;
+        }
+        let rapdu = device.exchange(&capdu);
+        session
+            .process_response(&rapdu)
+            .expect("the exchanges before the target succeed");
     }
 }
 
@@ -3258,10 +3354,10 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
     );
 
     // NU7: a branch this crate's `zcash_protocol` knows and the extractor
-    // accepts for a v6 transaction, but no known app's header parser does
-    // (`zcash_protocol` 0.10.4 without `zcash_unstable = "nu7"`). The plan
-    // builds; validation against the device's bounds refuses it, before any
-    // APDU is queued.
+    // accepts for a v6 transaction, but no app before v3.10.0 parses at the
+    // header (`zcash_protocol` 0.10.4 without `zcash_unstable = "nu7"`). The
+    // plan builds; validation against such a device's bounds refuses it,
+    // before any APDU is queued, and a v3.10.0 or later app's bounds accept it.
     let nu7 = u32::from(BranchId::Nu7);
     assert_eq!(nu7, 0x7719_0AD9);
     let v6 = fixture_v6_ironwood();
@@ -3272,11 +3368,22 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
         DeviceBounds::V3_9_4,
-        DeviceBounds::MOST_PERMISSIVE,
+        DeviceBounds::MOST_RESTRICTIVE,
     ] {
-        let violations = validate_plan(&plan, &bounds).expect_err("no app knows NU7");
+        let violations = validate_plan(&plan, &bounds).expect_err("this app does not know NU7");
         assert!(
             violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu7 }),
+            "{violations:?}"
+        );
+    }
+    for bounds in [
+        DeviceBounds::V3_10_0,
+        DeviceBounds::V3_11_1,
+        DeviceBounds::MOST_PERMISSIVE,
+    ] {
+        let violations = validate_plan(&plan, &bounds).err().unwrap_or_default();
+        assert!(
+            !violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu7 }),
             "{violations:?}"
         );
     }
@@ -3503,10 +3610,19 @@ fn device_bounds_are_derived_from_the_reported_version() {
         DeviceCaps::from_version(3, 9, 4).bounds(),
         Some(DeviceBounds::V3_9_4)
     );
-    // A version above the pin is one this crate has not been checked against:
-    // it is not assumed to keep the raised bounds, and it is not assumed into
-    // the strictest set either. The caller makes that choice.
-    for v in [(3, 9, 5), (3, 10, 0), (4, 0, 0)] {
+    assert_eq!(
+        DeviceCaps::from_version(3, 10, 0).bounds(),
+        Some(DeviceBounds::V3_10_0)
+    );
+    assert_eq!(
+        DeviceCaps::from_version(3, 11, 2).bounds(),
+        Some(DeviceBounds::V3_11_1)
+    );
+    // A version this crate has not been checked against — unreleased between
+    // two known ones, or above the pin — is not assumed to keep the raised
+    // bounds, and it is not assumed into the strictest set either. The caller
+    // makes that choice.
+    for v in [(3, 9, 5), (3, 10, 1), (3, 11, 3), (4, 0, 0)] {
         assert_eq!(
             DeviceCaps::from_version(v.0, v.1, v.2).bounds(),
             None,
@@ -4065,6 +4181,41 @@ fn shielded_and_transparent_change_together_are_refused() {
     }
 }
 
+/// A zero-valued note to the account's internal scope beside a transparent
+/// change output: change to an app up to v3.11.0, which refuses the pair, and
+/// a dummy to one from v3.11.1, which settles it by its note commitment before
+/// any decryption (`recognize_undeclared_orchard_output`) and signs.
+#[test]
+fn a_zero_valued_change_note_is_not_change_from_v3_11_1() {
+    let fixture = fixture_v5_seed_zero_valued_change_beside_transparent_change();
+    let keys = seed_viewing_keys();
+    let plan = build_plan_with_keys(&fixture.pczt(), Some(&keys)).expect("plans");
+    assert_eq!(plan.shielded_change_outputs(), Some(1));
+
+    let err = LedgerSignSession::new(
+        &fixture.bytes,
+        DeviceCaps::from_version(3, 11, 0),
+        fixture.params_with_keys(fixture.change_info(), keys.clone()),
+    )
+    .expect_err("an app that decrypts the note holds it as shielded change");
+    match err {
+        SessionError::Validation(violations) => assert_eq!(
+            violations,
+            vec![LedgerViolation::Limit(
+                LimitViolation::TransparentAndShieldedChange { shielded: 1 }
+            )]
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    LedgerSignSession::new(
+        &fixture.bytes,
+        DeviceCaps::from_version(3, 11, 1),
+        fixture.params_with_keys(fixture.change_info(), keys),
+    )
+    .expect("an app that takes the note for a dummy sees one change output");
+}
+
 /// Two *transparent* change outputs are refused with no viewing key at all.
 ///
 /// The transparent half of the change-output limit needs no key — an output is
@@ -4173,6 +4324,33 @@ fn a_zero_valued_output_under_the_accounts_ovk_claims_a_display_slot() {
             }
         )],
     );
+
+    // The plan names the output an app from v3.11.1 settles as a dummy and
+    // never shows, so the fifth slot is claimed up to v3.11.0 only.
+    let zero_valued = exact
+        .stream()
+        .orchard_actions()
+        .iter()
+        .position(|action| action.value() == 0)
+        .expect("one zero-valued output");
+    assert_eq!(
+        exact.zero_valued_displayed_outputs(),
+        &[(Section::Orchard, zero_valued)]
+    );
+    let violations = validate_for_ledger_with_keys(&memo_only, &DeviceBounds::V3_10_0, Some(&keys))
+        .expect_err("an app up to v3.11.0 shows the zero-valued output");
+    assert_eq!(
+        violations,
+        vec![LedgerViolation::Limit(
+            LimitViolation::TooManyDisplayedShieldedOutputs {
+                got: 5,
+                max: 4,
+                exact: true,
+            }
+        )],
+    );
+    validate_for_ledger_with_keys(&memo_only, &DeviceBounds::V3_11_1, Some(&keys))
+        .expect("an app from v3.11.1 shows the four nonzero outputs alone");
 
     // No OVK: the device cannot open it, the dummy check passes, no slot.
     let unrecoverable = fixture_v5_four_recipients_plus_zero_valued(None).pczt();
@@ -4932,6 +5110,39 @@ fn user_rejection_kills_the_session_and_is_restartable() {
     assert!(session.finish().is_err());
 }
 
+/// The review prompt is pending while its packet is outstanding and gone once
+/// the user's `Deny` has ended the session; the deadline stays the review
+/// one, since the review packet went out.
+#[test]
+fn a_rejected_review_leaves_no_prompt_pending() {
+    let fixture = fixture_v5_orchard_spend();
+    let mut session = LedgerSignSession::new(
+        &fixture.bytes,
+        caps(),
+        fixture.params(fixture.change_info()),
+    )
+    .expect("session");
+    let mut device = FakeDevice::new();
+    canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
+    let review = review_exchange_index(&session);
+    device.fail_at = Some((review, StatusWord::Deny.to_u16()));
+
+    let capdu = drive_to_exchange(&mut session, &mut device, review);
+    assert_eq!(
+        session.pending_user_action(),
+        Some(UserAction::ReviewTransaction)
+    );
+    let rapdu = device.exchange(&capdu);
+    session
+        .process_response(&rapdu)
+        .expect_err("the user declined");
+
+    assert_eq!(session.stage(), Stage::Failed);
+    assert_eq!(session.pending_user_action(), None);
+    assert_eq!(session.next_deadline(), Deadline::UserReview);
+    assert_eq!(session.next_step(), PumpStep::Done);
+}
+
 /// A `BadState` reply is fatal: the device tore down its transaction context,
 /// so the session is dead and the only recovery is a fresh one from
 /// `PCZT_HEADER`.
@@ -5625,8 +5836,11 @@ fn a_transparent_input_from_another_account_is_refused_before_streaming() {
 }
 
 /// A path at a depth the app reads no account from is refused as
-/// non-compliant: `check_bip44_compliance(OnlyCoinType)` accepts only the
-/// five-component BIP 44 form and the three-component ZIP 32 one.
+/// non-compliant. The v3.9.2 app these tests target (`caps`) checks a signing
+/// path with `check_bip44_compliance(OnlyCoinType)`, which accepts only the
+/// five-component BIP 44 form and the three-component ZIP 32 one; from
+/// v3.10.0 a transparent input's path goes through `TransparentSigning`,
+/// which accepts the first alone.
 #[test]
 fn a_transparent_input_path_of_the_wrong_depth_is_refused() {
     let fixture = fixture_v5_transparent_to_orchard();
@@ -5663,10 +5877,12 @@ fn a_transparent_input_path_of_the_wrong_depth_is_refused() {
     );
 }
 
-/// The firmware's `check_bip44_compliance(OnlyCoinType)` is mirrored
-/// pre-flight: an unhardened purpose — `m/44/1'/0'/0/0` — is a path the OS
-/// refuses to derive, and the device refuses it with `IncorrectData`
-/// mid-stream, so session construction refuses it up front.
+/// The firmware's `check_bip44_compliance` — under `OnlyCoinType` on the
+/// v3.9.2 app these tests target, and under `TransparentSigning` for a
+/// transparent input from v3.10.0 — is mirrored pre-flight: an unhardened
+/// purpose, `m/44/1'/0'/0/0`, is a path the OS refuses to derive, and the
+/// device refuses it with `IncorrectData` mid-stream, so session
+/// construction refuses it up front.
 #[test]
 fn an_unhardened_purpose_is_refused_before_streaming() {
     let fixture = fixture_v5_transparent_to_orchard();
@@ -5862,9 +6078,10 @@ fn an_output_path_that_derives_another_key_is_refused_before_streaming() {
 }
 
 /// A transparent output's derivation is checked under the firmware's
-/// `Full { is_change_path: true }` mode rather than the `OnlyCoinType` mode
-/// signing paths get: the five-component form, the internal scope, and the
-/// account and address-index bounds. Each shape the device refuses mid-stream
+/// `Full { is_change_path: true }` mode rather than the mode signing paths
+/// get (`OnlyCoinType` on the v3.9.2 app these tests target, and
+/// `TransparentSigning` or `Zip32Only` from v3.10.0): the five-component
+/// form, the internal scope, and the account and address-index bounds. Each shape the device refuses mid-stream
 /// is refused here first — the ones a PCZT can arrive with as
 /// `NonCompliantPath`, the ones the crate would stamp itself at the shaping
 /// parameters.
@@ -6349,7 +6566,7 @@ fn the_runner_refuses_a_session_with_a_reply_outstanding() {
     let mut transport = FakeTransport::new(device);
     transport.fail_at = Some(2);
 
-    let err = ceremony::run_session(&mut transport, &mut session, || {})
+    let err = ceremony::run_session(&mut transport, &mut session, |_| {})
         .expect_err("the third exchange never crosses the wire");
     assert!(
         matches!(
@@ -6365,7 +6582,7 @@ fn the_runner_refuses_a_session_with_a_reply_outstanding() {
 
     // The retry: nothing goes out, and the answer is not `Ok`.
     let before = transport.exchanges;
-    let err = ceremony::run_session(&mut transport, &mut session, || {})
+    let err = ceremony::run_session(&mut transport, &mut session, |_| {})
         .expect_err("a session with a reply outstanding cannot be resumed");
     assert!(
         matches!(
@@ -6401,7 +6618,7 @@ fn the_runner_reports_a_dead_session_rather_than_success() {
     let mut transport = FakeTransport::new(device);
 
     let mut reviews = 0;
-    let err = ceremony::run_session(&mut transport, &mut session, || reviews += 1)
+    let err = ceremony::run_session(&mut transport, &mut session, |_| reviews += 1)
         .expect_err("the user declined");
     assert!(
         matches!(
@@ -6419,7 +6636,7 @@ fn the_runner_reports_a_dead_session_rather_than_success() {
     assert_eq!(session.stage(), Stage::Failed);
 
     let before = transport.exchanges;
-    let err = ceremony::run_session(&mut transport, &mut session, || reviews += 1)
+    let err = ceremony::run_session(&mut transport, &mut session, |_| reviews += 1)
         .expect_err("a dead session stays dead");
     assert!(
         matches!(
@@ -6556,7 +6773,7 @@ fn the_runner_is_idempotent_once_the_session_is_complete() {
     canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
     let mut transport = FakeTransport::new(device);
 
-    ceremony::run_session(&mut transport, &mut session, || {}).expect("the ceremony completes");
+    ceremony::run_session(&mut transport, &mut session, |_| {}).expect("the ceremony completes");
     assert_eq!(session.stage(), Stage::Complete);
     // The runner passes the session's deadline through: every exchange up
     // to the review packet is bounded, and from it on the wait is the user's.
@@ -6569,7 +6786,7 @@ fn the_runner_is_idempotent_once_the_session_is_complete() {
         .iter()
         .all(|&d| d == Deadline::UserReview));
     let before = transport.exchanges;
-    ceremony::run_session(&mut transport, &mut session, || {}).expect("already complete");
+    ceremony::run_session(&mut transport, &mut session, |_| {}).expect("already complete");
     assert_eq!(transport.exchanges, before);
     session.finish().expect("finish");
 }
@@ -8521,4 +8738,1523 @@ fn garbage_bytes_are_a_parse_error() {
         matches!(err, SessionError::Parse(_)),
         "unexpected error: {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// User address extension
+// ---------------------------------------------------------------------------
+
+mod user_address_extension {
+    use super::*;
+
+    use pczt_ledger::{
+        apdu::encode::{
+            OutputExtension, UserAddressReceiver, UA_SHIELDED_RECEIVER_LEN,
+            UA_TRANSPARENT_RECEIVER_LEN, UA_TYPECODE_P2PKH, UA_TYPECODE_SAPLING,
+        },
+        plan::UserAddressRefusal,
+    };
+    use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
+
+    /// One transparent input, less the ZIP 317 fee for it and two Orchard
+    /// actions (the payment and the padding dummy), paid to one recipient.
+    const ONE_RECIPIENT_VALUE: u64 = 1_145_000;
+    /// Filler for the Sapling receiver of the address the user entered.
+    const SAPLING: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x33; UA_SHIELDED_RECEIVER_LEN];
+    /// Filler for the P2PKH receiver of the address the user entered.
+    const P2PKH: [u8; UA_TRANSPARENT_RECEIVER_LEN] = [0x11; UA_TRANSPARENT_RECEIVER_LEN];
+    /// Filler for an Orchard receiver the output does not pay.
+    const NOT_PAID_ORCHARD: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x55; UA_SHIELDED_RECEIVER_LEN];
+    /// The pinned app, which reads the user address extension.
+    const USER_ADDRESS_APP: (u8, u8, u8) = (3, 11, 2);
+    /// An app that reads the destination-account extension only.
+    const ACCOUNT_ONLY_APP: (u8, u8, u8) = (3, 10, 0);
+    /// An app that reads no output extension.
+    const NO_EXTENSION_APP: (u8, u8, u8) = (3, 9, 4);
+
+    /// The index of the action that pays the recipient, not the dummy.
+    fn paying_action(pczt: &Pczt) -> usize {
+        pczt.orchard()
+            .actions()
+            .iter()
+            .position(|a| a.output().value().is_some_and(|v| v != 0))
+            .expect("one action pays the recipient")
+    }
+
+    fn paid_receiver(pczt: &Pczt, index: usize) -> [u8; UA_SHIELDED_RECEIVER_LEN] {
+        pczt.orchard().actions()[index]
+            .output()
+            .recipient()
+            .expect("the builder records the recipient")
+    }
+
+    fn encoded_ua(receivers: Vec<Receiver>, network: NetworkType) -> String {
+        UnifiedAddress::try_from_items(
+            Revision::R0,
+            receivers.into_iter().map(Uitem::Data).collect(),
+        )
+        .expect("a valid unified address")
+        .encode(&network)
+    }
+
+    /// The one-recipient fixture with a `user_address` stamped on the paying
+    /// action, built from the receiver that action pays.
+    fn stamped(
+        user_address: impl FnOnce([u8; UA_SHIELDED_RECEIVER_LEN]) -> String,
+    ) -> (Fixture, Vec<u8>) {
+        let fixture = orchard_output_fixture(1, None, ONE_RECIPIENT_VALUE);
+        let pczt = fixture.pczt();
+        let index = paying_action(&pczt);
+        let address = user_address(paid_receiver(&pczt, index));
+        let pczt = Updater::new(pczt)
+            .update_orchard_with(|mut updater| {
+                updater.update_action_with(index, |mut action| {
+                    action.set_output_user_address(address);
+                    Ok(())
+                })
+            })
+            .expect("updater")
+            .finish();
+        (fixture, pczt.serialize().expect("serializes"))
+    }
+
+    fn new_session(
+        bytes: &[u8],
+        fixture: &Fixture,
+        version: (u8, u8, u8),
+    ) -> Result<LedgerSignSession, SessionError> {
+        LedgerSignSession::new(
+            bytes,
+            DeviceCaps::from_version(version.0, version.1, version.2),
+            fixture.params_with_keys(None, canned_viewing_keys()),
+        )
+    }
+
+    /// Streams the transaction to a device of `version` up to the first
+    /// signing command, through the firmware's grammar.
+    fn streamed(mut session: LedgerSignSession, version: (u8, u8, u8)) -> FakeDevice {
+        let mut device = FakeDevice::new();
+        device.version = version;
+        // The fixtures spend a transparent coin, which is signed first.
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        device
+    }
+
+    fn refusal(err: &SessionError) -> Option<(usize, UserAddressRefusal)> {
+        match err {
+            SessionError::Validation(v) => v.iter().find_map(|x| match x {
+                LedgerViolation::Plan(PlanError::UserAddressRefused {
+                    section: Section::Orchard,
+                    index,
+                    reason,
+                }) => Some((*index, reason.clone())),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_address_the_user_entered_reaches_an_app_that_shows_it() {
+        let (fixture, bytes) = stamped(|paid| {
+            encoded_ua(
+                vec![
+                    Receiver::Orchard(paid),
+                    Receiver::Sapling(SAPLING),
+                    Receiver::P2pkh(P2PKH),
+                ],
+                NetworkType::Test,
+            )
+        });
+        let session = new_session(&bytes, &fixture, USER_ADDRESS_APP).expect("accepted");
+        let index = paying_action(&Pczt::parse(&bytes).expect("parses"));
+
+        for (i, action) in session.plan().stream().orchard_actions().iter().enumerate() {
+            match action.extension() {
+                Some(OutputExtension::UserAddress(receivers)) => {
+                    assert_eq!(i, index, "only the paying action carries it");
+                    assert_eq!(
+                        receivers.receivers(),
+                        &[
+                            UserAddressReceiver::P2pkh(P2PKH),
+                            UserAddressReceiver::Sapling(SAPLING)
+                        ]
+                    );
+                }
+                None => assert_ne!(i, index, "the paying action carries it"),
+                Some(other) => panic!("unexpected extension {other:?}"),
+            }
+        }
+
+        let device = streamed(session, USER_ADDRESS_APP);
+        let wire = device.wire();
+        let value = [
+            &[UA_TYPECODE_P2PKH][..],
+            &P2PKH[..],
+            &[UA_TYPECODE_SAPLING][..],
+            &SAPLING[..],
+        ]
+        .concat();
+        assert_eq!(
+            wire.orchard_actions[index].extensions,
+            vec![WireExtension {
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                value
+            }]
+        );
+        let carried: usize = wire
+            .orchard_actions
+            .iter()
+            .map(|a| a.extensions.len())
+            .sum();
+        assert_eq!(carried, 1, "the dummy carries none");
+    }
+
+    #[test]
+    fn an_app_that_predates_the_extension_is_sent_the_plain_record() {
+        let (fixture, bytes) = stamped(|paid| {
+            encoded_ua(
+                vec![Receiver::Orchard(paid), Receiver::Sapling(SAPLING)],
+                NetworkType::Test,
+            )
+        });
+        for version in [ACCOUNT_ONLY_APP, NO_EXTENSION_APP] {
+            let session = new_session(&bytes, &fixture, version).expect("accepted");
+            assert!(session
+                .plan()
+                .stream()
+                .orchard_actions()
+                .iter()
+                .all(|a| a.extension().is_none()));
+            let device = streamed(session, version);
+            assert!(device
+                .wire()
+                .orchard_actions
+                .iter()
+                .all(|a| a.extensions.is_empty()));
+        }
+    }
+
+    #[test]
+    fn an_orchard_only_address_is_sent_as_an_empty_value() {
+        let (fixture, bytes) =
+            stamped(|paid| encoded_ua(vec![Receiver::Orchard(paid)], NetworkType::Test));
+        let index = paying_action(&Pczt::parse(&bytes).expect("parses"));
+        let session = new_session(&bytes, &fixture, USER_ADDRESS_APP).expect("accepted");
+        let device = streamed(session, USER_ADDRESS_APP);
+        assert_eq!(
+            device.wire().orchard_actions[index].extensions,
+            vec![WireExtension {
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                value: Vec::new()
+            }]
+        );
+    }
+
+    /// ZIP 374: a Signer confirms the address contains the paid receiver,
+    /// whatever the connected app reads.
+    #[test]
+    fn an_address_that_does_not_contain_the_paid_receiver_is_refused() {
+        let (fixture, bytes) = stamped(|_| {
+            encoded_ua(
+                vec![
+                    Receiver::Orchard(NOT_PAID_ORCHARD),
+                    Receiver::Sapling(SAPLING),
+                ],
+                NetworkType::Test,
+            )
+        });
+        let index = paying_action(&Pczt::parse(&bytes).expect("parses"));
+        for version in [USER_ADDRESS_APP, NO_EXTENSION_APP] {
+            let err = new_session(&bytes, &fixture, version).expect_err("refused");
+            assert_eq!(
+                refusal(&err),
+                Some((index, UserAddressRefusal::MissingPaidReceiver)),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_on_another_network_is_refused() {
+        let (fixture, bytes) =
+            stamped(|paid| encoded_ua(vec![Receiver::Orchard(paid)], NetworkType::Main));
+        let index = paying_action(&Pczt::parse(&bytes).expect("parses"));
+        let err = new_session(&bytes, &fixture, USER_ADDRESS_APP).expect_err("refused");
+        assert_eq!(
+            refusal(&err),
+            Some((
+                index,
+                UserAddressRefusal::WrongNetwork {
+                    expected: NetworkType::Test,
+                    actual: NetworkType::Main
+                }
+            )),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The split-change fixture's payment and change actions, in that order:
+    /// the change is the nonzero note to the seed account's internal address.
+    fn seed_payment_and_change(pczt: &Pczt) -> (usize, usize) {
+        let sk = SpendingKey::from_zip32_seed(&SEED, FIXTURE_COIN_TYPE, zip32::AccountId::ZERO)
+            .expect("the fixture seed derives an Orchard spending key");
+        let internal = FullViewingKey::from(&sk)
+            .address_at(0u32, Scope::Internal)
+            .to_raw_address_bytes();
+        let actions = pczt.orchard().actions();
+        let change = actions
+            .iter()
+            .position(|a| a.output().recipient() == &Some(internal))
+            .expect("the fixture pays one change note to the internal address");
+        let payment = actions
+            .iter()
+            .position(|a| {
+                a.output().value().is_some_and(|v| v != 0)
+                    && a.output().recipient() != &Some(internal)
+            })
+            .expect("the fixture pays one recipient");
+        (payment, change)
+    }
+
+    /// `pczt` with a valid `user_address` stamped on each of `indices`: the
+    /// address of the receiver the action pays, with a Sapling receiver
+    /// beside it.
+    fn stamp_actions(pczt: Pczt, indices: &[usize]) -> Vec<u8> {
+        let addresses: Vec<(usize, String)> = indices
+            .iter()
+            .map(|&i| {
+                let paid = paid_receiver(&pczt, i);
+                let address = encoded_ua(
+                    vec![Receiver::Orchard(paid), Receiver::Sapling(SAPLING)],
+                    NetworkType::Test,
+                );
+                (i, address)
+            })
+            .collect();
+        Updater::new(pczt)
+            .update_orchard_with(|mut updater| {
+                for (i, address) in addresses {
+                    updater.update_action_with(i, |mut action| {
+                        action.set_output_user_address(address);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+            .expect("updater")
+            .finish()
+            .serialize()
+            .expect("serializes")
+    }
+
+    /// Streams the transaction to a device of `version` up to the first
+    /// Orchard signing command, for a fixture with no transparent input.
+    fn streamed_to_orchard_signing(
+        mut session: LedgerSignSession,
+        version: (u8, u8, u8),
+    ) -> FakeDevice {
+        let mut device = FakeDevice::new();
+        device.version = version;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignOrchard.code());
+        device
+    }
+
+    /// Without viewing keys the host cannot tell change from a payment, and
+    /// the app refuses a user address on change, so no shielded output is
+    /// sent one: not the change note, and not the payment either.
+    #[test]
+    fn a_session_without_viewing_keys_sends_no_shielded_user_address() {
+        let fixture = fixture_v5_seed_orchard_split_change(1);
+        let pczt = fixture.pczt();
+        let (payment, change) = seed_payment_and_change(&pczt);
+        let bytes = stamp_actions(pczt, &[payment, change]);
+
+        let session = LedgerSignSession::new(
+            &bytes,
+            DeviceCaps::from_version(USER_ADDRESS_APP.0, USER_ADDRESS_APP.1, USER_ADDRESS_APP.2),
+            fixture.params(None),
+        )
+        .expect("accepted");
+        assert!(session
+            .plan()
+            .stream()
+            .orchard_actions()
+            .iter()
+            .all(|a| a.extension().is_none()));
+        let device = streamed_to_orchard_signing(session, USER_ADDRESS_APP);
+        assert!(device
+            .wire()
+            .orchard_actions
+            .iter()
+            .all(|a| a.extensions.is_empty()));
+    }
+
+    /// Every Orchard action's extension tag, as planned and as the device
+    /// read it.
+    fn orchard_tags(
+        session: &LedgerSignSession,
+        device: &FakeDevice,
+    ) -> Vec<(Option<u8>, Vec<u8>)> {
+        session
+            .plan()
+            .stream()
+            .orchard_actions()
+            .iter()
+            .zip(&device.wire().orchard_actions)
+            .map(|(planned, read)| {
+                (
+                    planned.extension().map(OutputExtension::tag),
+                    read.extensions.iter().map(|e| e.tag).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// What `orchard_tags` holds for an action that carries the user address
+    /// extension, and for one that carries none.
+    fn carries(user_address: bool) -> (Option<u8>, Vec<u8>) {
+        if user_address {
+            (
+                Some(OUTPUT_EXTENSION_USER_ADDRESS),
+                vec![OUTPUT_EXTENSION_USER_ADDRESS],
+            )
+        } else {
+            (None, Vec::new())
+        }
+    }
+
+    /// The padding dummy pays nobody, and the app refuses a user address on
+    /// it: a `user_address` stamped there is checked and not sent, while the
+    /// payment beside it is sent its own.
+    #[test]
+    fn a_user_address_on_the_padding_dummy_is_not_sent() {
+        let fixture = orchard_output_fixture(1, None, ONE_RECIPIENT_VALUE);
+        let pczt = fixture.pczt();
+        let payment = paying_action(&pczt);
+        let dummy = (0..pczt.orchard().actions().len())
+            .find(|&i| i != payment)
+            .expect("the bundle is padded with a dummy");
+        let bytes = stamp_actions(pczt, &[payment, dummy]);
+
+        let mut session = new_session(&bytes, &fixture, USER_ADDRESS_APP).expect("accepted");
+        let mut device = FakeDevice::new();
+        device.version = USER_ADDRESS_APP;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        let tags = orchard_tags(&session, &device);
+        assert_eq!(tags[payment], carries(true));
+        assert_eq!(tags[dummy], carries(false));
+    }
+
+    /// The app refuses a user address on change: with the keys that tell it
+    /// from a payment, a change note's `user_address` is checked and not sent.
+    #[test]
+    fn a_user_address_on_an_orchard_change_note_is_not_sent() {
+        let fixture = fixture_v5_seed_orchard_split_change(1);
+        let pczt = fixture.pczt();
+        let (payment, change) = seed_payment_and_change(&pczt);
+        let bytes = stamp_actions(pczt, &[payment, change]);
+
+        let mut session = LedgerSignSession::new(
+            &bytes,
+            DeviceCaps::from_version(USER_ADDRESS_APP.0, USER_ADDRESS_APP.1, USER_ADDRESS_APP.2),
+            fixture.params_with_keys(None, seed_viewing_keys()),
+        )
+        .expect("accepted");
+        let mut device = FakeDevice::new();
+        device.version = USER_ADDRESS_APP;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignOrchard.code());
+        let tags = orchard_tags(&session, &device);
+        assert_eq!(tags[payment], carries(true));
+        assert_eq!(tags[change], carries(false));
+    }
+
+    /// The app reads no extension after a transparent output's derivation,
+    /// which marks it as change: its `user_address` is checked and not sent,
+    /// while the Orchard payment is sent its own.
+    #[test]
+    fn a_user_address_on_a_transparent_change_output_is_not_sent() {
+        let fixture = fixture_v5_orchard_spend();
+        let change_output = fixture.change_output_index.expect("the fixture has change");
+        let pczt = fixture.pczt();
+        let payment = paying_action(&pczt);
+        let hash = match transparent_keys(&v5_network()).change_address {
+            TransparentAddress::PublicKeyHash(hash) => hash,
+            TransparentAddress::ScriptHash(_) => panic!("the fixture's change is P2PKH"),
+        };
+        let change_address = encoded_ua(
+            vec![Receiver::P2pkh(hash), Receiver::Orchard(NOT_PAID_ORCHARD)],
+            NetworkType::Test,
+        );
+        let stamped = Updater::new(pczt)
+            .update_transparent_with(|mut updater| {
+                updater.update_output_with(change_output, |mut output| {
+                    output.set_user_address(change_address);
+                    Ok(())
+                })
+            })
+            .expect("transparent updater")
+            .finish();
+        let bytes = stamp_actions(stamped, &[payment]);
+
+        let mut session = LedgerSignSession::new(
+            &bytes,
+            DeviceCaps::from_version(USER_ADDRESS_APP.0, USER_ADDRESS_APP.1, USER_ADDRESS_APP.2),
+            fixture.params_with_keys(fixture.change_info(), canned_viewing_keys()),
+        )
+        .expect("accepted");
+        assert!(session.plan().stream().transparent_outputs()[change_output]
+            .user_address()
+            .is_none());
+        let mut device = FakeDevice::new();
+        device.version = USER_ADDRESS_APP;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignOrchard.code());
+        let output = &device.wire().transparent_outputs[change_output];
+        assert!(output.derivation.is_some(), "marked as change");
+        assert!(output.extensions.is_empty());
+        assert_eq!(orchard_tags(&session, &device)[payment], carries(true));
+    }
+}
+
+mod transparent_user_address_extension {
+    use super::*;
+
+    use pczt_ledger::{
+        apdu::encode::{
+            UA_SHIELDED_RECEIVER_LEN, UA_TRANSPARENT_RECEIVER_LEN, UA_TYPECODE_ORCHARD,
+        },
+        plan::UserAddressRefusal,
+    };
+    use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
+
+    /// Filler for the Orchard receiver of the address the user entered.
+    const ORCHARD: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x55; UA_SHIELDED_RECEIVER_LEN];
+    /// The pinned app, which reads the user address extension.
+    const USER_ADDRESS_APP: (u8, u8, u8) = (3, 11, 2);
+    /// The transparent output the fixture pays.
+    const PAID_OUTPUT: usize = 0;
+    /// `OP_TRUE`: a script that pays no address.
+    const NON_STANDARD_SCRIPT: [u8; 1] = [0x51];
+
+    /// A script that pays no address has no receiver for an address to
+    /// contain, so a `user_address` on it is refused before the first APDU,
+    /// ahead of the script refusal the records check makes.
+    #[test]
+    fn a_user_address_on_a_non_standard_script_is_refused() {
+        let fixture = fixture_v5_transparent_only_with(None);
+        let hash: [u8; UA_TRANSPARENT_RECEIVER_LEN] =
+            match transparent_keys(&v5_network()).change_address {
+                TransparentAddress::PublicKeyHash(hash) => hash,
+                TransparentAddress::ScriptHash(_) => panic!("the fixture pays a P2PKH address"),
+            };
+        let address = UnifiedAddress::try_from_items(
+            Revision::R0,
+            vec![
+                Uitem::Data(Receiver::P2pkh(hash)),
+                Uitem::Data(Receiver::Orchard(ORCHARD)),
+            ],
+        )
+        .expect("a valid unified address")
+        .encode(&NetworkType::Test);
+        let non_standard = patch_json(fixture.pczt(), |v| {
+            v["transparent"]["outputs"][PAID_OUTPUT]["script_pubkey"] =
+                serde_json::json!(NON_STANDARD_SCRIPT);
+        });
+        // Built unstamped so that it is JSON, patched, then stamped the way a
+        // wallet stamps it.
+        let stamped = stamp_transparent_input_derivations(
+            non_standard,
+            transparent_keys(&v5_network()).pubkey.serialize(),
+        );
+        let pczt = Updater::new(stamped)
+            .update_transparent_with(|mut updater| {
+                updater.update_output_with(PAID_OUTPUT, |mut output| {
+                    output.set_user_address(address);
+                    Ok(())
+                })
+            })
+            .expect("transparent updater")
+            .finish();
+
+        assert_eq!(
+            build_plan(&pczt).expect_err("refused"),
+            PlanError::UserAddressRefused {
+                section: Section::TransparentOutput,
+                index: PAID_OUTPUT,
+                reason: UserAddressRefusal::MissingPaidReceiver,
+            }
+        );
+    }
+
+    /// A transparent payment, paying the P2PKH receiver of a unified address
+    /// whose other receiver is `ORCHARD`, reaches the app as that receiver,
+    /// after the empty derivation.
+    #[test]
+    fn a_transparent_payment_carries_the_shielded_receivers() {
+        let fixture = fixture_v5_orchard_spend_to_transparent();
+        let params = v5_network();
+        let hash: [u8; UA_TRANSPARENT_RECEIVER_LEN] = match transparent_keys(&params).address {
+            TransparentAddress::PublicKeyHash(hash) => hash,
+            TransparentAddress::ScriptHash(_) => panic!("the fixture pays a P2PKH address"),
+        };
+        let address = UnifiedAddress::try_from_items(
+            Revision::R0,
+            vec![
+                Uitem::Data(Receiver::P2pkh(hash)),
+                Uitem::Data(Receiver::Orchard(ORCHARD)),
+            ],
+        )
+        .expect("a valid unified address")
+        .encode(&NetworkType::Test);
+        let bytes = Updater::new(fixture.pczt())
+            .update_transparent_with(|mut updater| {
+                updater.update_output_with(PAID_OUTPUT, |mut output| {
+                    output.set_user_address(address);
+                    Ok(())
+                })
+            })
+            .expect("transparent updater")
+            .finish()
+            .serialize()
+            .expect("serializes");
+
+        let mut session = LedgerSignSession::new(
+            &bytes,
+            DeviceCaps::from_version(USER_ADDRESS_APP.0, USER_ADDRESS_APP.1, USER_ADDRESS_APP.2),
+            fixture.params_with_keys(None, canned_viewing_keys()),
+        )
+        .expect("accepted");
+        let mut device = FakeDevice::new();
+        device.version = USER_ADDRESS_APP;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignOrchard.code());
+
+        let output = &device.wire().transparent_outputs[PAID_OUTPUT];
+        assert!(output.derivation.is_none());
+        assert_eq!(
+            output.extensions,
+            vec![WireExtension {
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                value: [&[UA_TYPECODE_ORCHARD][..], &ORCHARD[..]].concat(),
+            }]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Destination-account extension
+// ---------------------------------------------------------------------------
+
+mod destination_account_extension {
+    use super::*;
+
+    use pczt_ledger::{
+        apdu::encode::{OutputExtension, OUTPUT_EXTENSION_ACCOUNT_LEN, UA_SHIELDED_RECEIVER_LEN},
+        viewing::OtherAccount,
+    };
+    use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
+
+    /// One transparent input, less the ZIP 317 fee for it and two Orchard
+    /// actions (the payment and the padding dummy), paid to one recipient.
+    const ONE_RECIPIENT_VALUE: u64 = 1_145_000;
+    /// One transparent input, less the ZIP 317 fee for it and five Orchard
+    /// actions, split five ways.
+    const FIVE_RECIPIENTS_VALUE: u64 = 226_000;
+    /// One transparent input, less the ZIP 317 fee for it and three Orchard
+    /// actions, split three ways.
+    const THREE_RECIPIENTS_VALUE: u64 = 380_000;
+    /// One transparent input, less the ZIP 317 fee for it and four Orchard
+    /// actions, split four ways.
+    const FOUR_RECIPIENTS_VALUE: u64 = 283_750;
+    /// The other account of the seed the fixtures pay.
+    const OTHER_ACCOUNT: u32 = 1;
+    /// A second other account of the seed.
+    const SECOND_OTHER_ACCOUNT: u32 = 2;
+    /// An account of another seed, which no listed account opens.
+    const UNLISTED_ACCOUNT: u32 = 9;
+    /// The pinned app, which reads both output extensions.
+    const PINNED_APP: (u8, u8, u8) = (3, 11, 2);
+    /// The first app that reads the destination-account extension.
+    const ACCOUNT_APP: (u8, u8, u8) = (3, 10, 0);
+    /// An app that reads no output extension.
+    const NO_EXTENSION_APP: (u8, u8, u8) = (3, 9, 4);
+    /// A version above the pin, which no bounds set is chosen for.
+    const UNKNOWN_APP: (u8, u8, u8) = (3, 12, 0);
+    /// An unreleased version before the destination-account extension, which
+    /// no bounds set is chosen for either.
+    const UNRELEASED_BEFORE_DECLARATIONS_APP: (u8, u8, u8) = (3, 9, 5);
+    /// The value of the transparent coin the fixtures spend.
+    const INPUT_VALUE: u64 = 1_160_000;
+    /// Filler for the Sapling receiver of the address the user entered.
+    const SAPLING: [u8; UA_SHIELDED_RECEIVER_LEN] = [0x33; UA_SHIELDED_RECEIVER_LEN];
+
+    /// The Orchard key of account `n` of a seed other than the fixture's own
+    /// account: any key the account's own does not open.
+    fn other_fvk(n: u32) -> FullViewingKey {
+        let byte = u8::try_from(n + 1).expect("a small account index");
+        FullViewingKey::from(&SpendingKey::from_bytes([byte; 32]).expect("valid spending key"))
+    }
+
+    fn other_account(n: u32) -> OtherAccount {
+        OtherAccount::new(
+            zip32::AccountId::try_from(n).expect("a valid account"),
+            other_fvk(n),
+        )
+        .expect("within the device's bound")
+    }
+
+    /// V5, transparent input → one Orchard output to each of `recipients`,
+    /// encrypted under `ovk`.
+    fn fixture_paying(
+        recipients: &[FullViewingKey],
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+        each: u64,
+    ) -> Fixture {
+        let paid: Vec<(FullViewingKey, u64)> =
+            recipients.iter().map(|fvk| (fvk.clone(), each)).collect();
+        fixture_paying_values(&paid, ovk)
+    }
+
+    /// V5, transparent input → one Orchard output of the given value to each
+    /// recipient, encrypted under `ovk`.
+    fn fixture_paying_values(
+        recipients: &[(FullViewingKey, u64)],
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+    ) -> Fixture {
+        let t = transparent_keys(&v5_network());
+        let (sk, _) = orchard_keys();
+        Fixture {
+            bytes: finish_fixture(paying_parts(recipients, ovk), Some(t.pubkey.serialize())),
+            orchard_ask: SpendAuthorizingKey::from(&sk),
+            transparent_sk: Some(t.sk),
+            change_pubkey: t.change_pubkey.serialize(),
+            change_output_index: None,
+        }
+    }
+
+    /// The builder output behind [`fixture_paying_values`], before the
+    /// Creator, the IO Finalizer and the redaction.
+    fn paying_parts(
+        recipients: &[(FullViewingKey, u64)],
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+    ) -> PcztResult<LocalNetwork> {
+        let params = v5_network();
+        let t = transparent_keys(&params);
+        let mut builder = Builder::new(
+            params,
+            TARGET_HEIGHT.into(),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: Some(orchard::Anchor::empty_tree()),
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        builder
+            .add_transparent_p2pkh_input(
+                t.pubkey,
+                OutPoint::new([1u8; 32], 1),
+                TxOut::new(
+                    Zatoshis::const_from_u64(INPUT_VALUE),
+                    t.address.script().into(),
+                ),
+            )
+            .expect("transparent input");
+        for (fvk, value) in recipients {
+            builder
+                .add_orchard_output::<zip317::FeeRule>(
+                    ovk.clone(),
+                    fvk.address_at(0u32, Scope::External),
+                    Zatoshis::from_u64(*value).expect("a valid amount"),
+                    MemoBytes::empty(),
+                )
+                .expect("orchard output");
+        }
+        builder
+            .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+            .expect("build_for_pczt")
+    }
+
+    fn source_ovk() -> Option<orchard::keys::OutgoingViewingKey> {
+        Some(orchard_keys().1.to_ovk(Scope::External))
+    }
+
+    fn keys_with(others: Vec<OtherAccount>) -> AccountViewingKeys {
+        canned_viewing_keys().with_other_accounts(others)
+    }
+
+    fn new_session(
+        fixture: &Fixture,
+        version: (u8, u8, u8),
+        keys: AccountViewingKeys,
+    ) -> Result<LedgerSignSession, SessionError> {
+        LedgerSignSession::new(
+            &fixture.bytes,
+            DeviceCaps::from_version(version.0, version.1, version.2),
+            fixture.params_with_keys(None, keys),
+        )
+    }
+
+    fn paying_action(fixture: &Fixture) -> usize {
+        fixture
+            .pczt()
+            .orchard()
+            .actions()
+            .iter()
+            .position(|a| a.output().value().is_some_and(|v| v != 0))
+            .expect("one action pays the recipient")
+    }
+
+    fn violations(err: &SessionError) -> Vec<LedgerViolation> {
+        match err {
+            SessionError::Validation(v) => v.clone(),
+            other => panic!("not a validation error: {other}"),
+        }
+    }
+
+    #[test]
+    fn an_output_to_another_account_is_declared_to_an_app_that_reads_it() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let index = paying_action(&fixture);
+        for version in [ACCOUNT_APP, PINNED_APP] {
+            let mut session = new_session(
+                &fixture,
+                version,
+                keys_with(vec![other_account(OTHER_ACCOUNT)]),
+            )
+            .expect("accepted");
+            assert_eq!(
+                session.plan().stream().orchard_actions()[index].extension(),
+                Some(&OutputExtension::DestinationAccount(OTHER_ACCOUNT))
+            );
+            let mut device = FakeDevice::new();
+            device.version = version;
+            drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+            let wire = device.wire();
+            assert_eq!(
+                wire.orchard_actions[index].extensions,
+                vec![WireExtension {
+                    tag: OUTPUT_EXTENSION_ACCOUNT,
+                    value: OTHER_ACCOUNT.to_le_bytes().to_vec(),
+                }]
+            );
+            assert_eq!(
+                wire.orchard_actions[index].extensions[0].value.len(),
+                usize::from(OUTPUT_EXTENSION_ACCOUNT_LEN)
+            );
+        }
+    }
+
+    /// The app refuses a declaration and a user address on one output, so a
+    /// declared output that carries a `user_address` is sent the declaration
+    /// alone.
+    #[test]
+    fn a_declared_output_is_sent_its_declaration_and_not_its_user_address() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let index = paying_action(&fixture);
+        let pczt = fixture.pczt();
+        let paid = pczt.orchard().actions()[index]
+            .output()
+            .recipient()
+            .expect("the builder records the recipient");
+        let address = UnifiedAddress::try_from_items(
+            Revision::R0,
+            vec![
+                Uitem::Data(Receiver::Orchard(paid)),
+                Uitem::Data(Receiver::Sapling(SAPLING)),
+            ],
+        )
+        .expect("a valid unified address")
+        .encode(&NetworkType::Test);
+        let stamped = Fixture {
+            bytes: Updater::new(pczt)
+                .update_orchard_with(|mut updater| {
+                    updater.update_action_with(index, |mut action| {
+                        action.set_output_user_address(address);
+                        Ok(())
+                    })
+                })
+                .expect("updater")
+                .finish()
+                .serialize()
+                .expect("serializes"),
+            ..fixture
+        };
+
+        let mut session = new_session(
+            &stamped,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        assert_eq!(
+            session.plan().stream().orchard_actions()[index].extension(),
+            Some(&OutputExtension::DestinationAccount(OTHER_ACCOUNT))
+        );
+        let mut device = pinned_device();
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        assert_eq!(
+            device.wire().orchard_actions[index].extensions,
+            vec![WireExtension {
+                tag: OUTPUT_EXTENSION_ACCOUNT,
+                value: OTHER_ACCOUNT.to_le_bytes().to_vec(),
+            }]
+        );
+    }
+
+    /// A zero-valued output pays nothing, so one to a listed account is not
+    /// declared: undeclared, it is a dummy to an app from v3.11.1. Declaring
+    /// only nonzero outputs is this crate's rule; the app checks a declared
+    /// account before any dummy classification and would accept the
+    /// declaration on an output that opens under that account.
+    #[test]
+    fn a_zero_valued_output_to_a_listed_account_is_not_declared() {
+        let fixture = fixture_paying_values(
+            &[
+                (other_fvk(UNLISTED_ACCOUNT), ONE_RECIPIENT_VALUE),
+                (other_fvk(OTHER_ACCOUNT), 0),
+            ],
+            source_ovk(),
+        );
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        assert!(session
+            .plan()
+            .stream()
+            .orchard_actions()
+            .iter()
+            .all(|a| a.extension().is_none()));
+        let mut device = pinned_device();
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        assert!(declared_accounts(device.wire()).is_empty());
+    }
+
+    /// Without the other account's keys the output is an ordinary payment,
+    /// reviewed through the external OVK.
+    #[test]
+    fn an_output_is_declared_only_for_an_account_supplied() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let session = new_session(&fixture, PINNED_APP, canned_viewing_keys()).expect("accepted");
+        assert!(session
+            .plan()
+            .stream()
+            .orchard_actions()
+            .iter()
+            .all(|a| a.extension().is_none()));
+    }
+
+    /// An app that predates the extension reviews the output through the
+    /// external OVK, as before.
+    #[test]
+    fn an_older_app_is_sent_the_plain_record() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let mut session = new_session(
+            &fixture,
+            NO_EXTENSION_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = FakeDevice::new();
+        device.version = NO_EXTENSION_APP;
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        assert!(device
+            .wire()
+            .orchard_actions
+            .iter()
+            .all(|a| a.extensions.is_empty()));
+    }
+
+    /// An output the external OVK cannot recover is reviewable only through
+    /// the declaration: accepted for an app that reads it, refused before the
+    /// first APDU for one that does not.
+    #[test]
+    fn an_output_only_the_other_account_opens_needs_the_declaration() {
+        let fixture = fixture_paying(&[other_fvk(OTHER_ACCOUNT)], None, ONE_RECIPIENT_VALUE);
+        let index = paying_action(&fixture);
+        new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("the declared account's keys open it");
+
+        let err = new_session(
+            &fixture,
+            NO_EXTENSION_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect_err("refused");
+        assert!(
+            violations(&err).contains(&LedgerViolation::Limit(
+                LimitViolation::DeclaredOutputUnreadable {
+                    section: Section::Orchard,
+                    index,
+                }
+            )),
+            "{err}"
+        );
+
+        // Under bounds that declare no account, as an unknown version held to
+        // the strictest set is, likewise.
+        let caps = DeviceCaps::from_version(UNKNOWN_APP.0, UNKNOWN_APP.1, UNKNOWN_APP.2);
+        let err = LedgerSignSession::new(
+            &fixture.bytes,
+            caps,
+            fixture
+                .params_with_keys(None, keys_with(vec![other_account(OTHER_ACCOUNT)]))
+                .with_unknown_version_bounds(Some(DeviceBounds::MOST_RESTRICTIVE)),
+        )
+        .expect_err("refused");
+        assert!(
+            violations(&err).contains(&LedgerViolation::Limit(
+                LimitViolation::DeclaredOutputUnreadable {
+                    section: Section::Orchard,
+                    index,
+                }
+            )),
+            "{err}"
+        );
+
+        // And with no declaration possible at all, as before.
+        let err = new_session(&fixture, PINNED_APP, canned_viewing_keys()).expect_err("refused");
+        assert_eq!(
+            violations(&err),
+            vec![LedgerViolation::Plan(PlanError::UndecryptableOutput {
+                section: Section::Orchard,
+                index,
+            })]
+        );
+    }
+
+    #[test]
+    fn the_account_being_spent_cannot_be_declared() {
+        let fixture = fixture_paying(&[orchard_keys().1], source_ovk(), ONE_RECIPIENT_VALUE);
+        let index = paying_action(&fixture);
+        let spent = OtherAccount::new(account(), orchard_keys().1).expect("within the bound");
+        let err = new_session(&fixture, PINNED_APP, keys_with(vec![spent])).expect_err("refused");
+        assert_eq!(
+            violations(&err),
+            vec![LedgerViolation::Plan(PlanError::DeclaredAccountIsSpent {
+                section: Section::Orchard,
+                index,
+                account: account(),
+            })]
+        );
+    }
+
+    #[test]
+    fn more_declared_accounts_than_the_app_derives_are_refused() {
+        let max = DeviceBounds::V3_11_1.declared_accounts();
+        let accounts: Vec<u32> = (1..=u32::try_from(max + 1).expect("small")).collect();
+        let fvks: Vec<FullViewingKey> = accounts.iter().map(|&n| other_fvk(n)).collect();
+        let fixture = fixture_paying(&fvks, source_ovk(), FIVE_RECIPIENTS_VALUE);
+        let others = accounts.iter().map(|&n| other_account(n)).collect();
+        let err = new_session(&fixture, PINNED_APP, keys_with(others)).expect_err("refused");
+        assert!(
+            violations(&err).contains(&LedgerViolation::Limit(
+                LimitViolation::TooManyDeclaredAccounts {
+                    got: accounts.len(),
+                    max,
+                }
+            )),
+            "{err}"
+        );
+    }
+
+    /// An unreleased app before the extension, held to the permissive set,
+    /// is sent no declaration, so it is not refused for declaring more
+    /// accounts than a set that declares them derives: the checks before and
+    /// after fitting the stream read the same answer.
+    #[test]
+    fn declarations_an_app_is_not_sent_are_not_counted() {
+        let max = DeviceBounds::MOST_PERMISSIVE.declared_accounts();
+        let accounts: Vec<u32> = (1..=u32::try_from(max + 1).expect("small")).collect();
+        let fvks: Vec<FullViewingKey> = accounts.iter().map(|&n| other_fvk(n)).collect();
+        let fixture = fixture_paying(&fvks, source_ovk(), FIVE_RECIPIENTS_VALUE);
+        let others = accounts.iter().map(|&n| other_account(n)).collect();
+        let (major, minor, patch) = UNRELEASED_BEFORE_DECLARATIONS_APP;
+        let err = LedgerSignSession::new(
+            &fixture.bytes,
+            DeviceCaps::from_version(major, minor, patch),
+            fixture
+                .params_with_keys(None, keys_with(others))
+                .with_unknown_version_bounds(Some(DeviceBounds::MOST_PERMISSIVE)),
+        )
+        .expect_err("five recipients are over the displayed budget");
+        let violations = violations(&err);
+        assert!(
+            violations.iter().any(|v| matches!(
+                v,
+                LedgerViolation::Limit(LimitViolation::TooManyDisplayedShieldedOutputs { .. })
+            )),
+            "{err}"
+        );
+        assert!(
+            !violations.iter().any(|v| matches!(
+                v,
+                LedgerViolation::Limit(LimitViolation::TooManyDeclaredAccounts { .. })
+            )),
+            "{err}"
+        );
+    }
+
+    /// The app opens a declared output under the declared account's keys and
+    /// refuses it unless the note it opens is the action's declared recipient
+    /// and value (`validate_deciphered_orchard_output`), so a note the account
+    /// opens that the action does not declare is not one it opens.
+    #[test]
+    fn an_account_does_not_open_a_note_the_action_does_not_declare() {
+        let paid = [(other_fvk(OTHER_ACCOUNT), ONE_RECIPIENT_VALUE)];
+        let pczt = Pczt::parse(&finish_fixture(paying_parts(&paid, source_ovk()), None))
+            .expect("the fixture parses");
+        let index = pczt
+            .orchard()
+            .actions()
+            .iter()
+            .position(|a| a.output().value().is_some_and(|v| v != 0))
+            .expect("one action pays the recipient");
+        let other = other_account(OTHER_ACCOUNT);
+        let opens = |pczt: Pczt| {
+            let mut memo = None;
+            Verifier::new(pczt)
+                .with_orchard::<(), _>(|bundle| {
+                    memo = other
+                        .opens(&bundle.actions()[index], *bundle.bundle_version())
+                        .expect("the Orchard pool has a note encryption domain");
+                    Ok(())
+                })
+                .expect("the Orchard bundle verifies");
+            memo
+        };
+        assert!(opens(pczt.clone()).is_some(), "the declared note opens");
+
+        let another_value = patch_json(pczt.clone(), |v| {
+            v["orchard"]["actions"][index]["output"]["value"] =
+                serde_json::json!(ONE_RECIPIENT_VALUE + 1);
+        });
+        assert_eq!(opens(another_value), None);
+
+        let another_recipient = other_fvk(SECOND_OTHER_ACCOUNT)
+            .address_at(0u32, Scope::External)
+            .to_raw_address_bytes();
+        let another_recipient = patch_json(pczt, |v| {
+            v["orchard"]["actions"][index]["output"]["recipient"] =
+                serde_json::json!(another_recipient.to_vec());
+        });
+        assert_eq!(opens(another_recipient), None);
+    }
+
+    /// The app derives keys per account, not per output: several outputs to
+    /// one account count once against the bound, and as many accounts as the
+    /// bound are accepted.
+    #[test]
+    fn the_declared_account_bound_counts_distinct_accounts() {
+        let max = DeviceBounds::V3_11_1.declared_accounts();
+        let at_bound: Vec<u32> = (1..=u32::try_from(max).expect("small")).collect();
+        let fvks: Vec<FullViewingKey> = at_bound.iter().map(|&n| other_fvk(n)).collect();
+        let fixture = fixture_paying(&fvks, source_ovk(), FOUR_RECIPIENTS_VALUE);
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(at_bound.iter().map(|&n| other_account(n)).collect()),
+        )
+        .expect("as many accounts as the app derives are accepted");
+        let mut device = pinned_device();
+        drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
+        let declared: BTreeSet<u32> = declared_accounts(device.wire()).into_iter().collect();
+        assert_eq!(declared, at_bound.iter().copied().collect());
+
+        // One more output than there are accounts: five declarations of four
+        // accounts. Five outputs are over the displayed budget, but the
+        // accounts are within theirs.
+        let repeated: Vec<u32> = at_bound.iter().copied().chain([OTHER_ACCOUNT]).collect();
+        let fvks: Vec<FullViewingKey> = repeated.iter().map(|&n| other_fvk(n)).collect();
+        let fixture = fixture_paying(&fvks, source_ovk(), FIVE_RECIPIENTS_VALUE);
+        let err = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(at_bound.iter().map(|&n| other_account(n)).collect()),
+        )
+        .expect_err("five recipients are over the displayed budget");
+        let violations = violations(&err);
+        assert!(
+            violations.iter().any(|v| matches!(
+                v,
+                LedgerViolation::Limit(LimitViolation::TooManyDisplayedShieldedOutputs { .. })
+            )),
+            "{err}"
+        );
+        assert!(
+            !violations.iter().any(|v| matches!(
+                v,
+                LedgerViolation::Limit(LimitViolation::TooManyDeclaredAccounts { .. })
+            )),
+            "{err}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The app's account check
+    // -----------------------------------------------------------------------
+
+    /// One exchange, as the session announced it and the device read it.
+    #[derive(Debug)]
+    struct Observed {
+        /// What the session said the exchange waits on, once handed out.
+        pending: Option<UserAction>,
+        /// The deadline the session asked the exchange to wait under.
+        deadline: Deadline,
+        /// What the reply to the exchange before it reported, `None` for the
+        /// first.
+        announced: Option<SessionStatus>,
+        /// The account whose declaration the device read in this exchange.
+        declared: Option<u32>,
+        /// Whether the exchange carried `P2_PCZT_FINISHED`.
+        finished: bool,
+    }
+
+    /// Every account declaration the device has read, in stream order.
+    fn declared_accounts(wire: &Wire) -> Vec<u32> {
+        wire.orchard_actions
+            .iter()
+            .chain(&wire.ironwood_actions)
+            .flat_map(|action| &action.extensions)
+            .filter(|extension| extension.tag == OUTPUT_EXTENSION_ACCOUNT)
+            .map(|extension| {
+                u32::from_le_bytes(extension.value[..].try_into().expect("a four-byte index"))
+            })
+            .collect()
+    }
+
+    /// Streams the session through the review packet, recording every
+    /// exchange; the first signing command is left outstanding.
+    fn observe_stream(session: &mut LedgerSignSession, device: &mut FakeDevice) -> Vec<Observed> {
+        let mut observed = Vec::new();
+        let mut announced = None;
+        while let PumpStep::Send(capdu) = session.next_step() {
+            if !matches!(session.stage(), Stage::IdentifyingDevice | Stage::Streaming) {
+                break;
+            }
+            let pending = session.pending_user_action();
+            let deadline = session.next_deadline();
+            let before = declared_accounts(device.wire()).len();
+            let rapdu = device.exchange(&capdu);
+            observed.push(Observed {
+                pending,
+                deadline,
+                announced,
+                declared: declared_accounts(device.wire()).get(before).copied(),
+                finished: capdu[3] == p2::PCZT_FINISHED,
+            });
+            announced = Some(
+                session
+                    .process_response(&rapdu)
+                    .expect("the device accepts the stream"),
+            );
+        }
+        observed
+    }
+
+    fn account_id(n: u32) -> zip32::AccountId {
+        zip32::AccountId::try_from(n).expect("a valid account")
+    }
+
+    fn pinned_device() -> FakeDevice {
+        let mut device = FakeDevice::new();
+        device.version = PINNED_APP;
+        device
+    }
+
+    /// The fixture paying [`OTHER_ACCOUNT`] once, and the exchange index of
+    /// the packet that declares it.
+    fn one_declaration() -> (Fixture, usize) {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let check = observe_stream(&mut session, &mut pinned_device())
+            .iter()
+            .position(|o| o.declared.is_some())
+            .expect("the declaration is streamed");
+        (fixture, check)
+    }
+
+    /// The app asks before it derives a declared account's keys, once per
+    /// account per transaction: the packet carrying an account's first
+    /// declaration is announced and goes out under the review deadline, and a
+    /// later declaration of the same account is an ordinary packet.
+    #[test]
+    fn the_first_declaration_of_each_account_waits_on_the_user() {
+        let fixture = fixture_paying(
+            &[
+                other_fvk(OTHER_ACCOUNT),
+                other_fvk(SECOND_OTHER_ACCOUNT),
+                other_fvk(OTHER_ACCOUNT),
+            ],
+            source_ovk(),
+            THREE_RECIPIENTS_VALUE,
+        );
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![
+                other_account(OTHER_ACCOUNT),
+                other_account(SECOND_OTHER_ACCOUNT),
+            ]),
+        )
+        .expect("accepted");
+        let observed = observe_stream(&mut session, &mut pinned_device());
+
+        let mut declared: Vec<u32> = observed.iter().filter_map(|o| o.declared).collect();
+        declared.sort_unstable();
+        assert_eq!(
+            declared,
+            vec![OTHER_ACCOUNT, OTHER_ACCOUNT, SECOND_OTHER_ACCOUNT]
+        );
+
+        let mut checked = BTreeSet::new();
+        for (index, o) in observed.iter().enumerate() {
+            let first_declaration = o.declared.filter(|&account| checked.insert(account));
+            let expected = match (first_declaration, o.finished) {
+                (Some(account), _) => Some(UserAction::CheckAccount {
+                    account: account_id(account),
+                }),
+                (None, true) => Some(UserAction::ReviewTransaction),
+                (None, false) => None,
+            };
+            assert_eq!(o.pending, expected, "exchange {index}");
+            let deadline = match expected {
+                Some(_) => Deadline::UserReview,
+                None => Deadline::Normal,
+            };
+            assert_eq!(o.deadline, deadline, "exchange {index}");
+            if index > 0 {
+                let status = match expected {
+                    Some(action) => SessionStatus::AwaitingUserAction { action },
+                    None => SessionStatus::MoreApdus,
+                };
+                assert_eq!(o.announced, Some(status), "exchange {index}");
+            }
+        }
+        assert_eq!(
+            checked,
+            BTreeSet::from([OTHER_ACCOUNT, SECOND_OTHER_ACCOUNT])
+        );
+        assert!(observed.last().expect("streamed").finished);
+    }
+
+    /// Rejecting the check answers `0x6985` to the declaring packet: the
+    /// session ends in `Stage::Streaming`, before the review, and nothing more
+    /// goes out. A fresh session may ask again.
+    #[test]
+    fn a_rejected_account_check_ends_the_session_while_streaming() {
+        let (fixture, check) = one_declaration();
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = pinned_device();
+        device.fail_at = Some((check, StatusWord::Deny.to_u16()));
+
+        let err = run_session(&mut session, &mut device).expect_err("the user declined the check");
+        assert_eq!(
+            err,
+            SessionError::UserRejected {
+                stage: Stage::Streaming
+            }
+        );
+        assert_eq!(session.stage(), Stage::Failed);
+        assert!(session.is_restartable());
+        assert!(!device.wire().finished, "the review never started");
+        assert_eq!(device.seen, check + 1, "nothing goes out after the refusal");
+    }
+
+    /// The account check stays pending across a `0x6901` resend of its packet
+    /// and is gone once the user's `Deny` has ended the session, before the
+    /// review: no prompt and no review deadline remain.
+    #[test]
+    fn a_rejected_account_check_leaves_no_prompt_pending() {
+        let (fixture, check) = one_declaration();
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = pinned_device();
+        device.fail_at = Some((check, StatusWord::Deny.to_u16()));
+        let prompt = Some(UserAction::CheckAccount {
+            account: account_id(OTHER_ACCOUNT),
+        });
+
+        drive_to_exchange(&mut session, &mut device, check);
+        assert_eq!(session.pending_user_action(), prompt);
+        assert_eq!(
+            session.process_response(&StatusWord::CmdNotAccepted.to_u16().to_be_bytes()),
+            Ok(SessionStatus::RetrySameApdu)
+        );
+        assert_eq!(session.pending_user_action(), prompt);
+        assert_eq!(session.next_deadline(), Deadline::UserReview);
+
+        let PumpStep::Send(capdu) = session.next_step() else {
+            panic!("the refused packet is handed out again");
+        };
+        let rapdu = device.exchange(&capdu);
+        session
+            .process_response(&rapdu)
+            .expect_err("the user declined the check");
+
+        assert_eq!(session.stage(), Stage::Failed);
+        assert_eq!(session.pending_user_action(), None);
+        assert_eq!(session.next_deadline(), Deadline::Normal);
+        assert_eq!(session.next_step(), PumpStep::Done);
+    }
+
+    /// Without a declaration on the wire — no keys for the account, or an app
+    /// that is not sent the extension — the only prompt is the review.
+    #[test]
+    fn a_stream_without_a_declaration_waits_only_on_the_review() {
+        let fixture = fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        );
+        for (version, keys) in [
+            (PINNED_APP, canned_viewing_keys()),
+            (
+                NO_EXTENSION_APP,
+                keys_with(vec![other_account(OTHER_ACCOUNT)]),
+            ),
+        ] {
+            let mut session = new_session(&fixture, version, keys).expect("accepted");
+            let mut device = FakeDevice::new();
+            device.version = version;
+            let observed = observe_stream(&mut session, &mut device);
+
+            assert!(observed.iter().all(|o| o.declared.is_none()), "{version:?}");
+            let (review, before) = observed.split_last().expect("streamed");
+            assert!(review.finished, "{version:?}");
+            assert_eq!(
+                review.pending,
+                Some(UserAction::ReviewTransaction),
+                "{version:?}"
+            );
+            assert_eq!(review.deadline, Deadline::UserReview, "{version:?}");
+            for (index, o) in before.iter().enumerate() {
+                assert_eq!(o.pending, None, "{version:?} exchange {index}");
+                assert_eq!(o.deadline, Deadline::Normal, "{version:?} exchange {index}");
+            }
+        }
+    }
+
+    /// The runner announces the check, then the review, each before its
+    /// packet, and waits on each under the review deadline.
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_runner_announces_the_account_check_before_the_review() {
+        let (fixture, check) = one_declaration();
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = pinned_device();
+        canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
+        let mut transport = FakeTransport::new(device);
+
+        let mut announced = Vec::new();
+        ceremony::run_session(&mut transport, &mut session, |action| {
+            announced.push(action)
+        })
+        .expect("the ceremony completes");
+        assert_eq!(
+            announced,
+            vec![
+                UserAction::CheckAccount {
+                    account: account_id(OTHER_ACCOUNT)
+                },
+                UserAction::ReviewTransaction,
+            ]
+        );
+        let review = review_exchange_index(&session);
+        for (index, deadline) in transport.deadlines.iter().enumerate() {
+            let expected = if index == check || index >= review {
+                Deadline::UserReview
+            } else {
+                Deadline::Normal
+            };
+            assert_eq!(*deadline, expected, "exchange {index}");
+        }
+    }
+
+    /// A check rejected under the runner is the session's `UserRejected` in
+    /// `Stage::Streaming`, restartable, and the review is never announced.
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_runner_reports_a_rejected_account_check() {
+        let (fixture, check) = one_declaration();
+        let mut session = new_session(
+            &fixture,
+            PINNED_APP,
+            keys_with(vec![other_account(OTHER_ACCOUNT)]),
+        )
+        .expect("accepted");
+        let mut device = pinned_device();
+        device.fail_at = Some((check, StatusWord::Deny.to_u16()));
+        let mut transport = FakeTransport::new(device);
+
+        let mut announced = Vec::new();
+        let err = ceremony::run_session(&mut transport, &mut session, |action| {
+            announced.push(action)
+        })
+        .expect_err("the user declined the check");
+        assert!(
+            matches!(
+                err,
+                CeremonyError::Session {
+                    source: SessionError::UserRejected {
+                        stage: Stage::Streaming
+                    },
+                    restartable: true,
+                }
+            ),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            announced,
+            vec![UserAction::CheckAccount {
+                account: account_id(OTHER_ACCOUNT)
+            }]
+        );
+    }
 }

@@ -7,6 +7,117 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+- `pczt_ledger::limits::{FIRMWARE_PIN, MIN_VERSION_SPLIT_CHANGE, MIN_VERSION_USER_ADDRESS,
+  MIN_VERSION_ZERO_VALUE_DUMMIES}`
+- `pczt_ledger::limits::{MAX_RETAINED_SHIELDED_OUTPUTS, MAX_SPLIT_CHANGE_OUTPUTS,
+  MAX_TRANSPARENT_CHANGE_OUTPUTS, MAX_DECLARED_ACCOUNTS}`
+- `pczt_ledger::limits::DeviceBounds::{V3_10_0, V3_11_1}`
+- `pczt_ledger::limits::DeviceBounds::{retained_shielded_outputs, declared_accounts,
+  user_address_extension, zero_valued_outputs_reviewed, zero_valued_outputs_fill_review,
+  split_change}`
+- `pczt_ledger::limits::DeviceCaps::{account_extension, user_address_extension}`
+- `pczt_ledger::limits::LimitViolation::{TransparentAndShieldedChange,
+  TooManyRetainedShieldedOutputs, TooManyRevealedChangeOutputs}`
+- `pczt_ledger::plan::Plan::zero_valued_displayed_outputs`
+- `pczt_ledger::apdu::encode::{OutputExtension, UserAddressReceiver, UserAddressReceivers,
+  UserAddressReceiversError, PaidOutputKind, TransparentUserAddressError}`
+- `pczt_ledger::apdu::encode::{OUTPUT_EXTENSION_ACCOUNT, OUTPUT_EXTENSION_ACCOUNT_LEN,
+  OUTPUT_EXTENSION_USER_ADDRESS, MAX_DECLARED_ACCOUNT_INDEX, UA_TYPECODE_P2PKH, UA_TYPECODE_P2SH,
+  UA_TYPECODE_SAPLING, UA_TYPECODE_ORCHARD, UA_TRANSPARENT_RECEIVER_LEN, UA_SHIELDED_RECEIVER_LEN,
+  UA_MAX_TRANSPORTED_RECEIVERS}`
+- `pczt_ledger::apdu::encode::ShieldedActionRecord::extension`
+- `pczt_ledger::apdu::encode::TransparentOutputRecord::{with_user_address, user_address}`
+- `pczt_ledger::limits::fit_extensions_to_device`
+- `pczt_ledger::limits::Network::from_coin_type`
+- `pczt_ledger::limits::LimitViolation::OutputExtensionUnsupported`
+- `pczt_ledger::limits::LimitViolation::{UserAddressOnChangeOutput, DeclaredAccountIndexOutOfRange,
+  UserAddressNotForOutput, UserAddressOnZeroValuedOutput}`
+- `pczt_ledger::plan::PlanError::UserAddressRefused`
+- `pczt_ledger::plan::UserAddressRefusal`
+- `pczt_ledger::viewing::{OtherAccount, OtherAccountError}`
+- `pczt_ledger::viewing::AccountViewingKeys::{with_other_accounts, other_accounts}`
+- `pczt_ledger::limits::LimitViolation::{TooManyDeclaredAccounts, DeclaredOutputUnreadable}`
+- `pczt_ledger::plan::PlanError::DeclaredAccountIsSpent`
+- `pczt_ledger::session::UserAction::CheckAccount`
+- `pczt_ledger::session::SessionError::DeclaredAccountOutOfRange`
+
+### Changed
+- The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.11.2. `DeviceBounds::for_caps`
+  now returns `V3_10_0` for v3.10.0 and v3.11.0 and `V3_11_1` for v3.11.1 and v3.11.2, where it
+  returned `None` before; v3.9.5, v3.10.1 and anything above v3.11.2 still return `None`.
+- `DeviceBounds::MOST_PERMISSIVE` now splits change (`change_outputs` 5) under the retained-output
+  budget (`retained_shielded_outputs` 6), accepts NU7, declares up to four accounts and does not
+  count zero-valued outputs against its budgets, but does count them as outputs on the review.
+  `DeviceBounds::MOST_RESTRICTIVE` gains the retained-output budget, and `validate_plan` under it no
+  longer counts a zero-valued output as an output on the review when it refuses an empty review
+  (`NoReviewableOutputs`) or reveals change (`TooManyRevealedChangeOutputs`).
+- `validate_plan`: for a set with `split_change`, transparent change is limited to one output and
+  refused beside shielded change, shielded change to `change_outputs`, and displayed outputs plus
+  shielded change to `retained_shielded_outputs`; a transaction with no external output must have
+  its change fit the displayed budget. Under `zero_valued_outputs_reviewed == false`, zero-valued
+  outputs no longer count against the displayed budget or the memo budget, and a zero-valued note
+  to the account's internal scope no longer counts as shielded change.
+- `limits::LimitViolation::TooManyChangeOutputs` raised by `validate_plan` for transparent change
+  under a set with `split_change` now reports `shielded: Some(0)`, where it reported the plan's
+  shielded change count (`None` without viewing keys); `shielded` counts the shielded outputs among
+  `got`. Its `Display` now names the pool it counted and says which limit applies, where it said
+  the app accepts at most `max` across all pools and refuses the next one mid-stream.
+- An output's ZIP 374 `user_address` is now checked: an address that is not a Zcash address, is
+  for another network, or does not contain the receiver the output pays is refused
+  (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
+  displayed, nonzero output that is not declared to another account is sent as the user address
+  output extension, on a shielded output only when the plan is built with the account's viewing
+  keys, which rule out change. A declared output carries its declaration instead, and its user
+  address only when a session removes the declaration for an app that reads the user address. A
+  session removes the user address for an app older than v3.11.0, and for a version above the pin
+  held to a set without `DeviceBounds::user_address_extension` (`MOST_RESTRICTIVE`).
+  `validate_against_caps` refuses an extension the app does not read.
+- With `AccountViewingKeys::with_other_accounts`, a nonzero shielded output that is not change and
+  opens under one of the listed accounts is sent with the destination-account output extension to
+  an app from v3.10.0, which shows it as that account; `validate_plan` refuses more distinct
+  accounts than `DeviceBounds::declared_accounts`, and a declared output the external OVK does not
+  open when the app would not receive its declaration. Whether it receives one is read off the
+  bounds alone by `validate_for_ledger`, and by a session off the bounds held to the app's caps.
+- The stream packet carrying the first declaration of each destination account now waits on the
+  user: for it, `LedgerSignSession::pending_user_action` returns
+  `Some(UserAction::CheckAccount { account })` where it returned `None`,
+  `LedgerSignSession::next_deadline` returns `Deadline::UserReview` where it returned
+  `Deadline::Normal`, and the reply before it reports `SessionStatus::AwaitingUserAction` where it
+  reported `MoreApdus`. A rejection there is `SessionError::UserRejected` in `Stage::Streaming`.
+  `UserAction` gains the `CheckAccount` variant, so an exhaustive `match` on `UserAction` needs an
+  arm for it. A caller that took `pending_user_action().is_some()` or
+  `SessionStatus::AwaitingUserAction` to mean the review is next must now match
+  `UserAction::ReviewTransaction`, since an account check is announced the same way mid-stream.
+- `session::SessionError::UserRejected` in `Stage::Streaming` now also covers, from app v3.11.1,
+  the app's own refusal of a shielded output it could not verify: the app shows `Transaction cannot
+  be verified` where the review would start and answers that packet `Deny`, which the host cannot
+  tell from a rejected review. A caller that shows this error as the user's decision should word
+  it so that it also fits a refusal by the device. Its `Display` now says the device answered Deny;
+  in `Stage::Streaming` it says the user declined an account check or the transaction review, or,
+  at the review on an app from v3.11.1, the app refused a transaction it could not verify, where it
+  said the user declined. The `Display` of `plan::PlanError::UndecryptableOutput` no longer says the
+  device refuses the output mid-stream, and the `Display` of
+  `limits::LimitViolation::MemoRetentionBudgetExceeded` now says the device refuses the memo
+  mid-stream or, on an app from v3.11.1, by answering the review Deny, where it said mid-stream.
+- `ceremony::run_session` and `ceremony::sign` take `on_user_action: FnMut(UserAction)`, called
+  before each packet that raises a prompt (each account check, then the review), where they took
+  `on_review: FnMut()`, called before the review packet only. Migrate `|| notify()` to
+  `|_| notify()`, or match on the action.
+- `viewing::AccountViewingKeys` equality now compares the full viewing key and the ordered list of
+  other accounts (`AccountViewingKeys::other_accounts`), where it compared the full viewing key
+  only: two keys over the same full viewing key with different other accounts are now unequal.
+- The `Display` of `session::SessionError::UnknownDeviceVersion` now says a version above the pin
+  is newer than the pin, naming it, and an unreleased version below the pin is not a released
+  version the crate has been checked against, where it called every such version newer than any
+  version checked.
+
+### Fixed
+- `session::LedgerSignSession::pending_user_action` now returns `None` once the session has ended
+  (`Stage::Complete` or `Stage::Failed`), where after a `Deny` it kept returning the declined
+  `UserAction::ReviewTransaction` or `UserAction::CheckAccount`; `next_deadline` follows it, so a
+  session that failed before the review now answers `Deadline::Normal`.
+
 ## [0.1.0-pre.0] - 2026-10-02
 
 Initial release.
