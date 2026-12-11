@@ -8,7 +8,8 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Added
-- `pczt_ledger::limits::DeviceBounds::nu8_branch`
+- `pczt_ledger::limits::BranchSupport`.
+- `pczt_ledger::limits::DeviceBounds::branch_support`.
 - `pczt_ledger::limits::{FIRMWARE_PIN, MIN_VERSION_SPLIT_CHANGE, MIN_VERSION_USER_ADDRESS,
   MIN_VERSION_ZERO_VALUE_DUMMIES}`
 - `pczt_ledger::limits::{MAX_RETAINED_SHIELDED_OUTPUTS, MAX_SPLIT_CHANGE_OUTPUTS,
@@ -54,39 +55,54 @@ and this library adheres to Rust's notion of
 
 ### Changed
 - MSRV: 1.88 -> 1.91.
-- Dependencies move to the next librustzcash generation: `pczt` 0.10.0-pre.0 ->
-  0.10, `zcash_protocol` 0.11.0-pre.0 -> 0.11, `zcash_transparent`
-  0.11.0-pre.0 -> 0.12, `zcash_address` 0.14.0-pre.0 -> 0.14, `orchard` 0.16 ->
-  =0.17.0-pre.0. New dependency: `zcash_keys` 0.17, which now provides the
-  transparent account keys that were in `zcash_transparent::keys`.
-- Until those crates are released, they are resolved from one librustzcash
-  revision through `[patch.crates-io]`. The patch is removed once they are
-  published.
+- `pczt_ledger::limits::DeviceBounds::nu7_branch() -> bool` is replaced by
+  `DeviceBounds::branch_support(BranchId::Nu7) -> BranchSupport`: `true` is
+  `BranchSupport::Accepted` and `false` is `BranchSupport::RefusedAtHeader`.
 - Dependencies move to the pre-release generation of the librustzcash crates on
-  `main`: `zcash_protocol` 0.12.0-pre.1, `zcash_transparent` 0.13.0-pre.0,
-  `zcash_address` 0.15.0-pre.0, `zcash_encoding` 0.6.0-pre.0, `zcash_keys`
-  0.18.0-pre.0 and, for the tests, `zcash_primitives` 0.32.0-pre.0, all
+  `main`: `pczt` 0.10.0-pre.0 -> 0.10, `zcash_protocol` 0.11.0-pre.0 ->
+  0.12.0-pre.1, `zcash_transparent` 0.11.0-pre.0 -> 0.13.0-pre.0,
+  `zcash_address` 0.14.0-pre.0 -> 0.15.0-pre.0, `zcash_encoding` 0.5 ->
+  0.6.0-pre.0 and `orchard` 0.16 -> =0.17.0-pre.0. New dependency:
+  `zcash_keys` 0.18.0-pre.0, which now provides the transparent account keys
+  that were in `zcash_transparent::keys`. For the tests, `zcash_primitives`
+  0.31.0-pre.0 -> 0.32.0-pre.0 and `sapling-crypto` 0.9 -> =0.10.0-pre.0.
+  `zcash_script` moves to 0.7.0-pre.0 through `zcash_transparent`. Until a
+  `pczt` built on this generation is published, every librustzcash crate is
   resolved from one librustzcash revision (`5cb957bc`) through
-  `[patch.crates-io]`. `zcash_script` moves to 0.7.0-pre.0 through
-  `zcash_transparent`. The public API and the bytes sent to the device are
-  unchanged.
-- A unified address that holds a post-quantum P2SH receiver (typecode `0x04`,
-  Revision 2) now decodes as such in the `zcash_address` types that
-  `pairing::parse_unified_address` returns. That function still accepts only
-  the Revision 0 addresses the device produces, so it rejects such an address
-  as an unsupported revision.
+  `[patch.crates-io]`, which is removed then. Types from these crates in this
+  crate's API, such as `zcash_protocol::consensus::BranchId` and
+  `zcash_address::unified::Address`, are the new versions'. The bytes sent to
+  the device are unchanged, but what the pairing parsers accept from the device
+  changes; see the next two bullets.
+- A post-quantum P2SH receiver (typecode `0x04`) in a Revision 0 unified address
+  now comes back from `pairing::parse_unified_address` as `Receiver::PqP2sh`
+  instead of `Receiver::Unknown`. Such an address is now refused with
+  `PairingError::UnifiedAddress` when that receiver has the wrong length, has no
+  Orchard receiver beside it, or sits beside a P2PKH, P2SH or Sapling receiver.
+  A `pairing::VkExchange` export now refuses a Revision 0 unified full viewing
+  key that holds a `0x04` item, with `PairingError::UnifiedViewingKey`. The
+  pinned app produces none of these. Revision 2 addresses and keys are still
+  refused with `PairingError::UnsupportedUnifiedRevision`.
+- An all-uppercase reply now decodes: `pairing::parse_unified_address` returns
+  an all-uppercase unified address, and a `pairing::VkExchange` export accepts
+  an all-uppercase unified full viewing key and hands it back in uppercase, as
+  the device sent it. Both were refused before, with
+  `PairingError::UnifiedAddress` and `PairingError::UnifiedViewingKey`. The
+  pinned app sends lowercase.
 - The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.12.0. `DeviceBounds::for_caps`
   now returns `V3_10_0` for v3.10.0 and v3.11.0, `V3_11_1` for v3.11.1 and v3.11.2, `V3_11_3` for
   v3.11.3, and `V3_12_0` for v3.12.0, where it returned `None` before; v3.9.5, v3.10.1 and anything above
   v3.12.0 still return `None`.
-- A PCZT on the NU8 consensus branch is refused before the first APDU with
-  `LimitViolation::BranchIdUnsupportedByDevice` for an app before v3.12.0 and under
-  `DeviceBounds::MOST_RESTRICTIVE`, and accepted by a v3.12.0 app and under
-  `DeviceBounds::MOST_PERMISSIVE`, by `validate_plan` and `validate_for_ledger`, which read the
-  bounds alone.
+- A PCZT on the NU8 consensus branch (`0x42E13092`) now builds a plan, where it was refused with
+  `PlanError::UnknownBranchId`. `validate_plan` and `validate_for_ledger`, which read the bounds
+  alone, refuse it before the first APDU with `LimitViolation::BranchIdUnsupportedByDevice` for an
+  app before v3.12.0 and under `DeviceBounds::MOST_RESTRICTIVE`, and accept it for a v3.12.0 app
+  and under `DeviceBounds::MOST_PERMISSIVE`: `DeviceBounds::branch_support(BranchId::Nu8)` is
+  `BranchSupport::Accepted` on `DeviceBounds::V3_12_0` and `MOST_PERMISSIVE` and
+  `BranchSupport::RefusedAtHeader` on every other set.
 - A session (`LedgerSignSession::new`, `preflight`) decides the NU7 and NU8 branches from the
   connected app's version (`DeviceCaps::nu7_branch` from v3.10.0, `DeviceCaps::nu8_branch` from
-  v3.12.0) in place of the bounds set's `nu7_branch` and `nu8_branch`. For a version without a set
+  v3.12.0) in place of the bounds set's `DeviceBounds::branch_support`. For a version without a set
   of its own, held to `SessionParams::with_unknown_version_bounds`, NU7 and NU8 are now accepted
   above the pin under `MOST_RESTRICTIVE`, where they were refused, and refused below v3.10.0 and
   v3.12.0 respectively under `MOST_PERMISSIVE`, where they were accepted.

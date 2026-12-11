@@ -332,8 +332,12 @@ fn the_fallback_bounds_bracket_every_real_set() {
     // output (reviewing it is the stricter answer: it takes a displayed slot).
     type Flag = (&'static str, fn(&DeviceBounds) -> bool);
     let permissive_when_true: [Flag; 5] = [
-        ("NU7 branch", DeviceBounds::nu7_branch),
-        ("NU8 branch", DeviceBounds::nu8_branch),
+        ("NU7 branch", |bounds| {
+            bounds.branch_support(BranchId::Nu7) == BranchSupport::Accepted
+        }),
+        ("NU8 branch", |bounds| {
+            bounds.branch_support(BranchId::Nu8) == BranchSupport::Accepted
+        }),
         (
             "user address beside a declaration",
             DeviceBounds::account_with_user_address,
@@ -430,6 +434,93 @@ fn the_fallback_bounds_bracket_every_real_set() {
     // `src/parser/pczt.rs` @ `22dc385`).
     assert_eq!(MAX_DISPLAYED_SHIELDED_OUTPUTS, 4);
     assert_eq!(MAX_RETAINED_MEMO_BYTES, 1024);
+}
+
+/// Every branch before NU7 is accepted at the header on every bounds set; NU7
+/// from v3.10.0's set and NU8 from v3.12.0's, and both on the permissive set
+/// and neither on the restrictive one.
+#[test]
+fn branch_support_on_every_known_set() {
+    let sets = [
+        (
+            "V3_9_2",
+            DeviceBounds::V3_9_2,
+            BranchSupport::RefusedAtHeader,
+            BranchSupport::RefusedAtHeader,
+        ),
+        (
+            "V3_9_3",
+            DeviceBounds::V3_9_3,
+            BranchSupport::RefusedAtHeader,
+            BranchSupport::RefusedAtHeader,
+        ),
+        (
+            "V3_9_4",
+            DeviceBounds::V3_9_4,
+            BranchSupport::RefusedAtHeader,
+            BranchSupport::RefusedAtHeader,
+        ),
+        (
+            "V3_10_0",
+            DeviceBounds::V3_10_0,
+            BranchSupport::Accepted,
+            BranchSupport::RefusedAtHeader,
+        ),
+        (
+            "V3_11_1",
+            DeviceBounds::V3_11_1,
+            BranchSupport::Accepted,
+            BranchSupport::RefusedAtHeader,
+        ),
+        (
+            "V3_11_3",
+            DeviceBounds::V3_11_3,
+            BranchSupport::Accepted,
+            BranchSupport::RefusedAtHeader,
+        ),
+        (
+            "V3_12_0",
+            DeviceBounds::V3_12_0,
+            BranchSupport::Accepted,
+            BranchSupport::Accepted,
+        ),
+        (
+            "MOST_RESTRICTIVE",
+            DeviceBounds::MOST_RESTRICTIVE,
+            BranchSupport::RefusedAtHeader,
+            BranchSupport::RefusedAtHeader,
+        ),
+        (
+            "MOST_PERMISSIVE",
+            DeviceBounds::MOST_PERMISSIVE,
+            BranchSupport::Accepted,
+            BranchSupport::Accepted,
+        ),
+    ];
+    let known = [
+        BranchId::Sprout,
+        BranchId::Overwinter,
+        BranchId::Sapling,
+        BranchId::Blossom,
+        BranchId::Heartwood,
+        BranchId::Canopy,
+        BranchId::Nu5,
+        BranchId::Nu6,
+        BranchId::Nu6_1,
+        BranchId::Nu6_2,
+        BranchId::Nu6_3,
+    ];
+    for (name, bounds, nu7, nu8) in sets {
+        for branch in known {
+            assert_eq!(
+                bounds.branch_support(branch),
+                BranchSupport::Accepted,
+                "{name} {branch:?}"
+            );
+        }
+        assert_eq!(bounds.branch_support(BranchId::Nu7), nu7, "{name}");
+        assert_eq!(bounds.branch_support(BranchId::Nu8), nu8, "{name}");
+    }
 }
 
 #[test]
@@ -1140,8 +1231,8 @@ fn bounds_are_held_to_the_extensions_the_app_reads() {
             declared_accounts: permissive.declared_accounts(),
             user_address_extension: permissive.user_address_extension(),
             account_with_user_address: permissive.account_with_user_address(),
-            nu7_branch: permissive.nu7_branch(),
-            nu8_branch: permissive.nu8_branch(),
+            nu7_branch: permissive.nu7_branch,
+            nu8_branch: permissive.nu8_branch,
             ..held
         },
         permissive
@@ -1194,6 +1285,9 @@ fn branch_acceptance_follows_the_version() {
 /// released version's own set already agrees with its caps.
 #[test]
 fn bounds_are_held_to_the_branches_the_app_accepts() {
+    let accepts = |bounds: &DeviceBounds, branch: BranchId| {
+        bounds.branch_support(branch) == BranchSupport::Accepted
+    };
     for version in [
         UNRELEASED_BEFORE_DECLARATIONS,
         UNRELEASED_BEFORE_NU8,
@@ -1207,19 +1301,43 @@ fn bounds_are_held_to_the_branches_the_app_accepts() {
             DeviceBounds::MOST_PERMISSIVE,
         ] {
             let held = set.for_app(&caps);
-            assert_eq!(held.nu7_branch(), caps.nu7_branch(), "{version:?}");
-            assert_eq!(held.nu8_branch(), caps.nu8_branch(), "{version:?}");
+            assert_eq!(
+                accepts(&held, BranchId::Nu7),
+                caps.nu7_branch(),
+                "{version:?}"
+            );
+            assert_eq!(
+                accepts(&held, BranchId::Nu8),
+                caps.nu8_branch(),
+                "{version:?}"
+            );
         }
     }
     for (major, minor, patch) in RELEASED {
         let caps = DeviceCaps::from_version(major, minor, patch);
         let own = caps.bounds().expect("a released version");
-        assert_eq!(own.nu7_branch(), caps.nu7_branch(), "{:?}", caps.version());
-        assert_eq!(own.nu8_branch(), caps.nu8_branch(), "{:?}", caps.version());
+        assert_eq!(
+            accepts(&own, BranchId::Nu7),
+            caps.nu7_branch(),
+            "{:?}",
+            caps.version()
+        );
+        assert_eq!(
+            accepts(&own, BranchId::Nu8),
+            caps.nu8_branch(),
+            "{:?}",
+            caps.version()
+        );
         let held = own.for_app(&caps);
         assert_eq!(
-            (held.nu7_branch(), held.nu8_branch()),
-            (own.nu7_branch(), own.nu8_branch()),
+            (
+                held.branch_support(BranchId::Nu7),
+                held.branch_support(BranchId::Nu8)
+            ),
+            (
+                own.branch_support(BranchId::Nu7),
+                own.branch_support(BranchId::Nu8)
+            ),
             "{:?}",
             caps.version()
         );
