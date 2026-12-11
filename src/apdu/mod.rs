@@ -1,7 +1,7 @@
 //! APDU layer: constants, command framing and the ≤255-byte chunker.
 //!
 //! Every constant and rule in this module is pinned to `LedgerHQ/app-zcash`
-//! v3.11.2, commit `c2d4ac3` ([`crate::limits::FIRMWARE_PIN`]); a citation
+//! v3.12.0, commit `3cabb65` ([`crate::limits::FIRMWARE_PIN`]); a citation
 //! that names an older commit gives the one its claim was read at. Where a
 //! supported version differs, the difference is version-gated through
 //! [`crate::limits::DeviceBounds`] and [`crate::limits::DeviceCaps`] rather

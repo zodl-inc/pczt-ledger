@@ -11,14 +11,15 @@
 //!
 //! # Normative sources
 //!
-//! **All protocol knowledge here is pinned to `LedgerHQ/app-zcash` v3.11.2,
-//! commit `c2d4ac3`** ([`limits::FIRMWARE_PIN`]). Anything that moves the
+//! **All protocol knowledge here is pinned to `LedgerHQ/app-zcash` v3.12.0,
+//! commit `3cabb65`** ([`limits::FIRMWARE_PIN`]). Anything that moves the
 //! firmware moves this pin, deliberately. A citation names the firmware item
 //! it means and, where it names a commit, the commit its claim was read at;
 //! most name v3.9.3 (`22dc385`). The Known discrepancies below were re-checked
-//! at `c2d4ac3`.
+//! at `3cabb65`.
 //!
-//! **v3.11.1 (`631cbec`), v3.11.0 (`e2f212f`), v3.10.0 (`2db9d5a`), v3.9.4
+//! **v3.11.3 (`613551e`), v3.11.2 (`c2d4ac3`), v3.11.1 (`631cbec`), v3.11.0
+//! (`e2f212f`), v3.10.0 (`2db9d5a`), v3.9.4
 //! (`1a0f649`), v3.9.3 (`22dc385`) and v3.9.2 (`0e048bb`) remain supported**,
 //! and v3.6.0 through v3.9.2 are held to v3.9.2's bounds; an app older than
 //! v3.6.0 has no PCZT instructions and is refused before a transaction byte

@@ -1,21 +1,30 @@
 //! The output extension block (`docs/PCZT_APDU.md`, "Output extension block"
-//! and "Transparent output extension block", `LedgerHQ/app-zcash` v3.11.2).
+//! and "Transparent output extension block", `LedgerHQ/app-zcash` v3.12.0).
 //!
 //! An output metadata packet may end with a sequence of entries
 //! `tag u8 · len u8 · value[len]`. The block is signer metadata only: no
 //! extension enters any digest the device signs, so it changes what the device
 //! shows and checks, never what it signs.
 //!
-//! Two tags exist, mutually exclusive on one output:
+//! Two tags exist:
 //!
 //! - [`OutputExtension::DestinationAccount`] (`0x01`, from v3.10.0, shielded
 //!   outputs only): the output pays another ZIP 32 account of the same seed,
 //!   which the device proves by decrypting the output under that account's
-//!   keys before showing it as `Account index <n + 1>`;
+//!   keys before showing it as that account, named by its ordinal from 1
+//!   (`1st Account` for account 0; `Account index <n + 1>` before v3.11.3);
 //! - [`OutputExtension::UserAddress`] (`0x02`, from v3.11.0, both output
 //!   kinds): the receivers of the unified address the user entered, other than
 //!   the one the output pays, from which the device rebuilds that address and
 //!   shows it in full.
+//!
+//! From v3.11.3 one shielded output may carry both, in either order
+//! (`parse_output_extensions`): the device then shows the declared account
+//! and the unified address the user entered for it. It refuses the user
+//! address beside a declaration on an output that pays an internal address
+//! of the declared account (`recognize_own_account_output`), and an older
+//! app refuses the pair outright. This crate sends the declaration first
+//! (see [`ShieldedActionRecord::paired_user_address`](super::ShieldedActionRecord::paired_user_address)).
 //!
 //! The app refuses a user address on a change or dummy output. A declared
 //! account it checks before any change or dummy classification: it refuses

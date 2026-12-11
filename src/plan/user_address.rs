@@ -1,7 +1,7 @@
 //! An output's ZIP 374 `user_address`, checked against the receiver the output
 //! pays and turned into the user address extension the app rebuilds it from.
 //!
-//! The app (`user_unified_address` in `src/parser/pczt.rs`, v3.11.2) inserts
+//! The app (`user_unified_address` in `src/parser/pczt.rs`, v3.12.0) inserts
 //! the paid receiver, taken from the output itself, among the receivers the
 //! host sends and encodes the result as a Revision 0 unified address on the
 //! device's own network. The host sends the extension only when that rebuild

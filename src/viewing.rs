@@ -394,7 +394,7 @@ impl AccountViewingKeys {
     /// **change**: its first decryption trial, run here with the same key.
     ///
     /// The trial here opens the compact prefix of the note ciphertext, as the
-    /// app did up to v3.10.0. At the pin, v3.11.2, the app authenticates the
+    /// app did up to v3.10.0. At the pin, v3.12.0, the app authenticates the
     /// whole change ciphertext instead (`decipher_change_with_ivk_tracked`,
     /// "Change is hidden from the review, so its whole ciphertext is
     /// authenticated"). The two agree on every well-formed note; a nonzero

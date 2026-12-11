@@ -497,8 +497,10 @@ pub enum UserAction {
     /// tag `0x01`).
     ///
     /// While parsing it, before deriving that account's keys, the app asks
-    /// `Check Account index <account + 1>?` (`prepare_own_account_keys`,
-    /// `ui_confirm_own_account_check` in `app-zcash`), and asks once per
+    /// to check the account, named by its ordinal from 1 (`Check 2nd
+    /// Account?` for account 1; `Check Account index <account + 1>?` before
+    /// v3.11.3), in `prepare_own_account_keys` and
+    /// `ui_confirm_own_account_check` in `app-zcash`, and asks once per
     /// account per transaction. The command belongs to [`Stage::Streaming`],
     /// so a rejection here ends the session in that stage, before the review.
     CheckAccount {
@@ -1720,7 +1722,7 @@ impl LedgerSignSession {
 /// PCZT it was found. `Bip44CheckMode` is a firmware type with no counterpart
 /// in this crate, so its variants are named here in prose rather than linked;
 /// this enum is the host-side mirror of the choice. The mode names below are
-/// those of the pin, v3.11.2, the same from v3.10.0; at `22dc385` both kinds
+/// those of the pin, v3.12.0, the same from v3.10.0; at `22dc385` both kinds
 /// of signing path go through a single `OnlyCoinType` mode instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathRule {

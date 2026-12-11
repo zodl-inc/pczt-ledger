@@ -1900,13 +1900,15 @@ fn sole_derivation(
 /// and is documented as such under "The shielded bundles" in
 /// [`build_plan_with_keys`].
 ///
-/// Each output carries at most one extension, since the app refuses the two
-/// tags together: the destination-account declaration on an output that
-/// opens under another listed account, otherwise the user address on a
-/// displayed, nonzero output the keys open as a payment. A declared output's
-/// checked user address is kept beside the declaration
-/// ([`ShieldedActionRecord::declared_user_address`]), to be sent in its place
-/// to an app the declaration does not reach.
+/// Each output carries at most one extension here: the destination-account
+/// declaration on an output that opens under another listed account,
+/// otherwise the user address on a displayed, nonzero output the keys open as
+/// a payment. A declared output that pays an external address of the
+/// declared account keeps its checked user address beside the declaration
+/// ([`ShieldedActionRecord::declared_user_address`]), for
+/// [`crate::limits::fit_extensions_to_device`] to send after the declaration
+/// to an app that accepts both, or in its place to an app the declaration
+/// does not reach.
 fn convert_bundle(
     section: Section,
     bundle: &orchard::pczt::Bundle,

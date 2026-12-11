@@ -13,8 +13,9 @@ vulnerability"), which reaches the maintainers without publishing the report.
 
 Include the file and line the finding is about, the firmware commit you checked
 it against, and a reproduction if you have one. This crate pins
-`LedgerHQ/app-zcash` v3.11.2 (`c2d4ac3`) and supports v3.11.1 (`631cbec`),
-v3.11.0 (`e2f212f`), v3.10.0 (`2db9d5a`), v3.9.4 (`1a0f649`), v3.9.3
+`LedgerHQ/app-zcash` v3.12.0 (`3cabb65`) and supports v3.11.3 (`613551e`),
+v3.11.2 (`c2d4ac3`), v3.11.1 (`631cbec`), v3.11.0 (`e2f212f`), v3.10.0
+(`2db9d5a`), v3.9.4 (`1a0f649`), v3.9.3
 (`22dc385`) and v3.9.2 (`0e048bb`), holding v3.6.0 through v3.9.2 to
 v3.9.2's bounds; the crate documentation in `src/lib.rs` lists the normative
 sources. Please verify
