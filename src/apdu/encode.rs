@@ -25,16 +25,47 @@
 //! published `rk` back to the account's `ak`; `rcv`, which opens the value
 //! commitment; and both `rseed`s, which open the note commitments. It is
 //! wiped when dropped, its `Debug` form redacts those fields along with the
-//! two addresses, and the `*_apdus` builders wipe the intermediate group
-//! buffers they encode from. The `*_groups` builders hand their buffers to the
-//! caller, who owns the wiping from there.
+//! two addresses and the output extension, and the `*_apdus` builders wipe the
+//! intermediate group buffers they encode from. Those buffers are allocated at
+//! their final length before a secret or an extension receiver is written, so
+//! no superseded allocation is left behind unwiped, and the receivers are
+//! written into them from the record, through no other buffer. The `*_groups`
+//! builders hand their buffers to the caller, who owns the wiping from there.
+//!
+//! # What packet lengths and pauses show
+//!
+//! The redaction covers bytes, not lengths or timing. An output metadata
+//! packet is 115 bytes (116 on Ironwood with its version byte) plus its
+//! output extension, so its length says whether the action carries one, and
+//! which: a destination-account declaration has a fixed length, and a user
+//! address's length depends on its receivers. A transparent output's
+//! `bip32_derivation` packet likewise grows by its user address. The packet
+//! that carries the first declaration of each destination account waits for
+//! the user to confirm the account on the device
+//! ([`crate::session::UserAction::CheckAccount`]). An observer of the link
+//! that sees packet lengths or reply times, and a log of
+//! [`crate::session::PumpStep`]'s `Debug` form, which shows each packet's
+//! length, can therefore tell, per action in stream order, an output declared
+//! to another of the seed's accounts or carrying a user address from one
+//! carrying neither, though not which account or address. Hiding the lengths
+//! would take padding the wire format does not define.
 
 use alloc::{vec, vec::Vec};
 
 use zcash_encoding::CompactSize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::{chunk_command, p1, p2, Apdu, Finish, Ins};
+use super::{chunk_command, chunk_command_marking_ends, p1, p2, Apdu, Finish, Ins};
+
+mod extension;
+
+pub use extension::{
+    OutputExtension, PaidOutputKind, UserAddressReceiver, UserAddressReceivers,
+    UserAddressReceiversError, MAX_DECLARED_ACCOUNT_INDEX, OUTPUT_EXTENSION_ACCOUNT,
+    OUTPUT_EXTENSION_ACCOUNT_LEN, OUTPUT_EXTENSION_USER_ADDRESS, UA_MAX_TRANSPORTED_RECEIVERS,
+    UA_SHIELDED_RECEIVER_LEN, UA_TRANSPARENT_RECEIVER_LEN, UA_TYPECODE_ORCHARD, UA_TYPECODE_P2PKH,
+    UA_TYPECODE_P2SH, UA_TYPECODE_SAPLING,
+};
 
 /// The `Debug` form of a field whose value must not appear in a log.
 const REDACTED: &str = "[redacted]";
@@ -535,7 +566,8 @@ impl TransparentInputRecord {
 /// One `transparent::Output`.
 ///
 /// `docs/PCZT_APDU.md#pczt_transparent_output`. The `script_pubkey` is the
-/// recipient's address, so `Debug` shows only its length.
+/// recipient's address, so `Debug` shows only its length, and it redacts the
+/// user address extension, whether or not one is attached.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TransparentOutputRecord {
     /// `value u64`, in zatoshis.
@@ -545,6 +577,10 @@ pub struct TransparentOutputRecord {
     /// Optional `bip32_derivation`; `Some` marks the output as change, and the
     /// device then verifies the pubkey against its own derivation.
     pub(crate) derivation: Option<TransparentDerivation>,
+    /// The user address extension, after an empty `bip32_derivation`. Never
+    /// beside a `derivation`: the app reads the extension block only after a
+    /// count of zero.
+    pub(crate) user_address: Option<UserAddressReceivers>,
 }
 
 impl core::fmt::Debug for TransparentOutputRecord {
@@ -553,9 +589,41 @@ impl core::fmt::Debug for TransparentOutputRecord {
             .field("value", &self.value)
             .field("script_pubkey", &Redacted(self.script_pubkey.len()))
             .field("derivation", &self.derivation)
+            // Neither its receivers nor whether there is one: its presence
+            // alone marks the output as a payment to an address the user
+            // entered.
+            .field("user_address", &REDACTED)
             .finish()
     }
 }
+
+/// Why a user address cannot be attached to a transparent output record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransparentUserAddressError {
+    /// The output is change: the app reads no extension after a derivation.
+    ChangeOutput,
+    /// The receivers were checked for a shielded output, so they may hold a
+    /// transparent receiver the app refuses beside a transparent output; or
+    /// they were wiped and hold none, which the app refuses there too.
+    NotForTransparentOutput,
+}
+
+impl core::fmt::Display for TransparentUserAddressError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            TransparentUserAddressError::ChangeOutput => {
+                write!(f, "a change output carries no user address")
+            }
+            TransparentUserAddressError::NotForTransparentOutput => write!(
+                f,
+                "the user address receivers were checked for a shielded output, or were wiped"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for TransparentUserAddressError {}
 
 impl TransparentOutputRecord {
     /// An output record from its raw fields, in wire order.
@@ -568,7 +636,54 @@ impl TransparentOutputRecord {
             value,
             script_pubkey,
             derivation,
+            user_address: None,
         }
+    }
+
+    /// The record with the receivers of the address the user entered attached
+    /// as its user address extension.
+    ///
+    /// # Errors
+    ///
+    /// [`TransparentUserAddressError::ChangeOutput`] for a change output, and
+    /// [`TransparentUserAddressError::NotForTransparentOutput`] for receivers
+    /// built for [`PaidOutputKind::Shielded`], or emptied by
+    /// [`Zeroize`] since they were built.
+    pub fn with_user_address(
+        mut self,
+        receivers: UserAddressReceivers,
+    ) -> Result<Self, TransparentUserAddressError> {
+        self.attach_user_address(receivers)?;
+        Ok(self)
+    }
+
+    /// [`TransparentOutputRecord::with_user_address`] in place: on an error
+    /// the record is left as it was and the receivers are dropped, which
+    /// wipes them.
+    ///
+    /// # Errors
+    ///
+    /// As [`TransparentOutputRecord::with_user_address`].
+    pub(crate) fn attach_user_address(
+        &mut self,
+        receivers: UserAddressReceivers,
+    ) -> Result<(), TransparentUserAddressError> {
+        if self.derivation.is_some() {
+            return Err(TransparentUserAddressError::ChangeOutput);
+        }
+        // An empty value is one `UserAddressReceivers::new` refuses for a
+        // transparent output, and the app refuses on the wire: only a wipe
+        // makes one.
+        if receivers.kind() != PaidOutputKind::Transparent || receivers.receivers().is_empty() {
+            return Err(TransparentUserAddressError::NotForTransparentOutput);
+        }
+        self.user_address = Some(receivers);
+        Ok(())
+    }
+
+    /// The user address extension, if one is attached.
+    pub fn user_address(&self) -> Option<&UserAddressReceivers> {
+        self.user_address.as_ref()
     }
 
     /// The value in zatoshis.
@@ -678,9 +793,20 @@ pub fn transparent_output_groups(
         groups.push(script_group(&output.script_pubkey));
 
         // bip32_derivation packet: CompactSize count 0 or 1, then the entry.
+        // After a count of zero, `parse_transparent_output_bip32_derivation`
+        // reads the rest of the packet as the output extension block.
         let mut deriv = Vec::new();
         match &output.derivation {
-            None => write_compact_size(&mut deriv, 0),
+            None => {
+                write_compact_size(&mut deriv, 0);
+                if let Some(receivers) = &output.user_address {
+                    // Reserved before the receivers go in, so the buffer that
+                    // holds them never grows and leaves a copy behind; they
+                    // are written from the record, never cloned.
+                    deriv.reserve_exact(receivers.extension_len());
+                    receivers.write_extension(&mut deriv);
+                }
+            }
             Some(d) => {
                 write_compact_size(&mut deriv, 1);
                 d.write_entry(&mut deriv)?;
@@ -780,8 +906,9 @@ impl Zip32Derivation {
 /// declared identical ("the same packet types in the same order") apart from
 /// the optional trailing `notePlaintextVersion`.
 ///
-/// Wiped on drop, and `Debug` redacts `alpha`, `rcv`, both `rseed`s and both
-/// addresses; see the module docs.
+/// Wiped on drop, output extension receivers included, and `Debug` redacts
+/// `alpha`, `rcv`, both `rseed`s, both addresses and the output extension;
+/// see the module docs.
 ///
 /// Built only by [`crate::plan::build_plan`] from a parsed PCZT: there is no
 /// public constructor, and the fields that are secrets — `alpha`, `rcv`, both
@@ -832,8 +959,27 @@ pub struct ShieldedActionRecord {
     /// thing, since the parser's per-action reset leaves the field at `0x03`.
     ///
     /// Must be `None` for an Orchard action: `parse_orchard_output_metadata`
-    /// accepts only the 115-byte packet.
+    /// reads the 115-byte packet plus an optional extension block, so a
+    /// version byte would be read as an extension tag, which the app refuses.
     pub(crate) note_plaintext_version: Option<u8>,
+    /// The output extension that ends the output metadata packet, after `rcv`
+    /// and, on Ironwood, the `notePlaintextVersion` byte, which must then be
+    /// present. `None` on change and dummy outputs: the app refuses a user
+    /// address on either, and this crate declares an account only on a
+    /// nonzero output that is not change (see [`extension`]).
+    ///
+    /// At most one: the app refuses a destination-account declaration and a
+    /// user address on one output (`parse_output_extensions`), and an output
+    /// declared to another account carries the declaration; its user address
+    /// is kept in [`ShieldedActionRecord::declared_user_address`].
+    pub(crate) extension: Option<OutputExtension>,
+    /// The checked user address of an output whose [`ShieldedActionRecord::extension`]
+    /// declares it to another account, which the declaration takes the place
+    /// of. Never written to the wire: an app that is not sent the declaration
+    /// is sent this as the user address extension in its place, when it reads
+    /// one ([`crate::limits::fit_extensions_to_device`]). `None` on every
+    /// other output.
+    pub(crate) declared_user_address: Option<UserAddressReceivers>,
 }
 
 impl core::fmt::Debug for ShieldedActionRecord {
@@ -841,9 +987,11 @@ impl core::fmt::Debug for ShieldedActionRecord {
         // What is shown is exactly what the chain publishes for this action:
         // `cv_net`, the nullifier, `rk`, `cmx` and the ephemeral key.
         // Everything else is redacted — the secrets that open the notes, the
-        // addresses, the two values (which the chain never publishes), and
+        // addresses, the two values (which the chain never publishes),
         // `spend_rho`, which is the nullifier of the action that created the
-        // spent note and so links this action to that transaction.
+        // spent note and so links this action to that transaction, and the
+        // output extension and kept user address, whose presence alone marks
+        // the output as a payment or a transfer to another account.
         f.debug_struct("ShieldedActionRecord")
             .field("cv_net", &self.cv_net)
             .field("nullifier", &self.nullifier)
@@ -863,6 +1011,8 @@ impl core::fmt::Debug for ShieldedActionRecord {
             .field("rseed", &REDACTED)
             .field("rcv", &REDACTED)
             .field("note_plaintext_version", &self.note_plaintext_version)
+            .field("extension", &REDACTED)
+            .field("declared_user_address", &REDACTED)
             .finish()
     }
 }
@@ -922,6 +1072,14 @@ impl ShieldedActionRecord {
     /// The Ironwood note-plaintext lead byte, `None` on an Orchard action.
     pub fn note_plaintext_version(&self) -> Option<u8> {
         self.note_plaintext_version
+    }
+
+    /// The output extension the metadata packet ends with, if any: the
+    /// destination-account declaration for an output declared to another
+    /// account, otherwise the user address on a displayed, nonzero output
+    /// that is not change. Never both, which the app refuses together.
+    pub fn extension(&self) -> Option<&OutputExtension> {
+        self.extension.as_ref()
     }
 }
 
@@ -1046,7 +1204,21 @@ pub fn shielded_action_groups(
     actions: &[ShieldedActionRecord],
     trailer: Option<&BundleTrailerRecord>,
 ) -> Result<Zeroizing<Vec<Vec<u8>>>, EncodeError> {
+    shielded_action_groups_declaring(actions, trailer).map(|(groups, _)| groups)
+}
+
+/// Packet groups, and `(group index, account)` for each output metadata group
+/// that declares a destination account, in group order.
+type DeclaringGroups = (Zeroizing<Vec<Vec<u8>>>, Vec<(usize, u32)>);
+
+/// [`shielded_action_groups`], with the groups that declare a destination
+/// account.
+fn shielded_action_groups_declaring(
+    actions: &[ShieldedActionRecord],
+    trailer: Option<&BundleTrailerRecord>,
+) -> Result<DeclaringGroups, EncodeError> {
     let mut groups = Zeroizing::new(Vec::new());
+    let mut declarations = Vec::new();
 
     // 1. Count packet.
     let mut count = Vec::new();
@@ -1090,16 +1262,11 @@ pub fn shielded_action_groups(
         groups.push(out_ct);
 
         // 2f. Output metadata — 115 bytes, or 116 with the Ironwood
-        //     notePlaintextVersion byte.
-        let mut meta = Vec::with_capacity(116);
-        meta.extend_from_slice(&a.recipient);
-        meta.extend_from_slice(&a.value.to_le_bytes());
-        meta.extend_from_slice(&a.rseed);
-        meta.extend_from_slice(&a.rcv);
-        if let Some(v) = a.note_plaintext_version {
-            meta.push(v);
+        //     notePlaintextVersion byte, then the optional extension block.
+        if let Some(OutputExtension::DestinationAccount(account)) = &a.extension {
+            declarations.push((groups.len(), *account));
         }
-        groups.push(meta);
+        groups.push(output_metadata(a));
     }
 
     if !actions.is_empty() {
@@ -1108,7 +1275,40 @@ pub fn shielded_action_groups(
         }
     }
 
-    Ok(groups)
+    Ok((groups, declarations))
+}
+
+/// The output metadata packet of one action: `recipient`, `value`, `rseed`,
+/// `rcv`, the Ironwood `notePlaintextVersion` byte when present, then the
+/// extension block.
+///
+/// Allocated at its final length before `rseed` and `rcv` are written, so the
+/// buffer never grows with them in it: a `Vec` that grows frees its old
+/// allocation without wiping it, and only the buffer returned here reaches
+/// the caller's [`Zeroizing`] group list.
+fn output_metadata(a: &ShieldedActionRecord) -> Vec<u8> {
+    let len = a.recipient.len()
+        + core::mem::size_of_val(&a.value)
+        + a.rseed.len()
+        + a.rcv.len()
+        + a.note_plaintext_version
+            .as_ref()
+            .map_or(0, core::mem::size_of_val)
+        + a.extension.as_ref().map_or(0, OutputExtension::encoded_len);
+    let mut meta = Vec::with_capacity(len);
+    meta.extend_from_slice(&a.recipient);
+    meta.extend_from_slice(&a.value.to_le_bytes());
+    meta.extend_from_slice(&a.rseed);
+    meta.extend_from_slice(&a.rcv);
+    if let Some(v) = a.note_plaintext_version {
+        meta.push(v);
+    }
+    // `parse_output_extensions` reads what follows `rcv` (Orchard) or the
+    // version byte (Ironwood) as the extension block.
+    if let Some(extension) = &a.extension {
+        extension.write(&mut meta);
+    }
+    meta
 }
 
 /// The APDUs for a shielded bundle command.
@@ -1128,6 +1328,43 @@ pub fn shielded_action_apdus(
 ) -> Result<Vec<Apdu>, EncodeError> {
     let groups = shielded_action_groups(actions, trailer)?;
     Ok(chunk_command(pool.bundle_ins(), &groups, finish))
+}
+
+/// A packet of the PCZT stream that declares an output's destination account
+/// (tag [`OUTPUT_EXTENSION_ACCOUNT`]).
+///
+/// The app parses the declaration when that packet is in, so the packet is
+/// the one whose reply a confirmation raised by the declaration holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AccountDeclaration {
+    /// The packet's index in the APDUs it was encoded with.
+    pub(crate) packet: usize,
+    /// The ZIP 32 account index the output declares.
+    pub(crate) account: u32,
+}
+
+/// [`shielded_action_apdus`], with the packets that declare a destination
+/// account, in stream order.
+///
+/// # Errors
+///
+/// As [`shielded_action_groups`].
+fn shielded_action_apdus_declaring(
+    pool: ShieldedPool,
+    actions: &[ShieldedActionRecord],
+    trailer: Option<&BundleTrailerRecord>,
+    finish: Finish,
+) -> Result<(Vec<Apdu>, Vec<AccountDeclaration>), EncodeError> {
+    let (groups, declaring_groups) = shielded_action_groups_declaring(actions, trailer)?;
+    let (apdus, ends) = chunk_command_marking_ends(pool.bundle_ins(), &groups, finish);
+    let declarations = declaring_groups
+        .into_iter()
+        .map(|(group, account)| AccountDeclaration {
+            packet: ends[group],
+            account,
+        })
+        .collect();
+    Ok((apdus, declarations))
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,31 +1659,54 @@ impl StreamPlan {
     /// ciphertext of the wrong length, a value sum the trailer cannot carry. A
     /// plan that passed [`crate::limits::validate_records`] raises none.
     pub fn to_apdus(&self) -> Result<Vec<Apdu>, EncodeError> {
+        self.to_apdus_declaring().map(|(apdus, _)| apdus)
+    }
+
+    /// [`StreamPlan::to_apdus`], with every packet that declares a destination
+    /// account, in stream order.
+    ///
+    /// # Errors
+    ///
+    /// As [`StreamPlan::to_apdus`].
+    pub(crate) fn to_apdus_declaring(
+        &self,
+    ) -> Result<(Vec<Apdu>, Vec<AccountDeclaration>), EncodeError> {
         let mut apdus = vec![header_apdu(&self.header)];
         apdus.extend(transparent_input_apdus(&self.transparent_inputs)?);
         apdus.extend(transparent_output_apdus(&self.transparent_outputs)?);
+        let mut declarations = Vec::new();
 
         let orchard_finish = match self.format() {
             TxFormat::V6 => Finish::Continue,
             TxFormat::V5 => Finish::Finished,
         };
-        apdus.extend(shielded_action_apdus(
+        let mut bundles = vec![(
             ShieldedPool::Orchard,
-            &self.orchard_actions,
+            &self.orchard_actions[..],
             self.orchard_trailer.as_ref(),
             orchard_finish,
-        )?);
-
+        )];
         if let Some(ironwood) = &self.ironwood_actions {
-            apdus.extend(shielded_action_apdus(
+            bundles.push((
                 ShieldedPool::Ironwood,
-                ironwood,
+                &ironwood[..],
                 self.ironwood_trailer.as_ref(),
                 Finish::Finished,
-            )?);
+            ));
         }
 
-        Ok(apdus)
+        for (pool, actions, trailer, finish) in bundles {
+            let (bundle, declared) =
+                shielded_action_apdus_declaring(pool, actions, trailer, finish)?;
+            let offset = apdus.len();
+            declarations.extend(declared.into_iter().map(|d| AccountDeclaration {
+                packet: offset + d.packet,
+                ..d
+            }));
+            apdus.extend(bundle);
+        }
+
+        Ok((apdus, declarations))
     }
 }
 
