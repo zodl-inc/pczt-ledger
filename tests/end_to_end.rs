@@ -1673,6 +1673,9 @@ impl FakeDevice {
 
         // A `0x6901` never reached the app; everything else did, and the app
         // parses it before it answers.
+        let (major, minor, patch) = self.version;
+        self.grammar.account_with_user_address =
+            DeviceCaps::from_version(major, minor, patch).account_with_user_address();
         self.grammar.packet(ins, p1, p2, &capdu[5..]);
 
         if let Some((at, sw)) = self.fail_at {
@@ -1762,6 +1765,10 @@ struct Grammar {
     has_ironwood: bool,
     in_ironwood: bool,
     outputs_reviewed: bool,
+    /// Whether the app accepts the account declaration and the user address
+    /// together on one output, from v3.11.3; set from the version the device
+    /// answers with.
+    account_with_user_address: bool,
     /// The transparent input or output, or shielded action, under
     /// construction across its packets.
     t_in: WireTransparentInput,
@@ -1968,8 +1975,9 @@ impl<'a> Reader<'a> {
     }
 
     /// `parse_output_extensions`: entries to the end of the packet, each a
-    /// known tag at most once, never both tags on one output.
-    fn extensions(&mut self) -> Vec<WireExtension> {
+    /// known tag at most once, and both tags on one output only for an app
+    /// that accepts the pair.
+    fn extensions(&mut self, account_with_user_address: bool) -> Vec<WireExtension> {
         let mut out: Vec<WireExtension> = Vec::new();
         while self.rem() > 0 {
             let tag = self.u8();
@@ -1988,7 +1996,7 @@ impl<'a> Reader<'a> {
             });
         }
         assert!(
-            out.len() <= 1,
+            account_with_user_address || out.len() <= 1,
             "an account declaration and a user address together"
         );
         out
@@ -2041,6 +2049,7 @@ impl Grammar {
             has_ironwood: false,
             in_ironwood: false,
             outputs_reviewed: false,
+            account_with_user_address: false,
             t_in: WireTransparentInput::default(),
             t_out: WireTransparentOutput::default(),
             action: WireAction::default(),
@@ -2332,7 +2341,7 @@ impl Grammar {
                         assert!(r.rem() > 0, "derivation bytes missing");
                         self.t_out.derivation = Some(r.derivation());
                     } else {
-                        self.t_out.extensions = r.extensions();
+                        self.t_out.extensions = r.extensions(self.account_with_user_address);
                         assert!(
                             self.t_out
                                 .extensions
@@ -2475,7 +2484,7 @@ impl Grammar {
                         assert_eq!(version, 0x03, "NOTE_VERSION_IRONWOOD");
                         self.action.note_plaintext_version = Some(version);
                     }
-                    self.action.extensions = r.extensions();
+                    self.action.extensions = r.extensions(self.account_with_user_address);
                     r.end("the end of the output metadata group");
                     let action = std::mem::take(&mut self.action);
                     if iron {
@@ -3661,7 +3670,7 @@ fn device_bounds_are_derived_from_the_reported_version() {
     );
     assert_eq!(
         DeviceCaps::from_version(3, 11, 3).bounds(),
-        Some(DeviceBounds::V3_11_1)
+        Some(DeviceBounds::V3_11_3)
     );
     assert_eq!(
         DeviceCaps::from_version(3, 12, 0).bounds(),
@@ -9363,11 +9372,16 @@ mod transparent_user_address_extension {
 mod destination_account_extension {
     use super::*;
 
+    use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
+
     use pczt_ledger::{
-        apdu::encode::{OutputExtension, OUTPUT_EXTENSION_ACCOUNT_LEN, UA_SHIELDED_RECEIVER_LEN},
+        apdu::encode::{
+            OutputExtension, OUTPUT_EXTENSION_ACCOUNT_LEN, UA_SHIELDED_RECEIVER_LEN,
+            UA_TYPECODE_SAPLING,
+        },
+        limits::MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS,
         viewing::OtherAccount,
     };
-    use zcash_address::unified::{Address as UnifiedAddress, Receiver, Revision, Uitem};
 
     /// One transparent input, less the ZIP 317 fee for it and two Orchard
     /// actions (the payment and the padding dummy), paid to one recipient.
@@ -9391,6 +9405,10 @@ mod destination_account_extension {
     const PINNED_APP: (u8, u8, u8) = (3, 12, 0);
     /// The first app that reads the destination-account extension.
     const ACCOUNT_APP: (u8, u8, u8) = (3, 10, 0);
+    /// The last app that reads both output extensions but not together.
+    const BEFORE_PAIRS_APP: (u8, u8, u8) = (3, 11, 2);
+    /// The first app that reads both output extensions together.
+    const PAIRS_APP: (u8, u8, u8) = MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS;
     /// An app that reads no output extension.
     const NO_EXTENSION_APP: (u8, u8, u8) = (3, 9, 4);
     /// A version above the pin, which no bounds set is chosen for.
@@ -9436,10 +9454,23 @@ mod destination_account_extension {
         recipients: &[(FullViewingKey, u64)],
         ovk: Option<orchard::keys::OutgoingViewingKey>,
     ) -> Fixture {
+        fixture_paying_scope(recipients, ovk, Scope::External)
+    }
+
+    /// [`fixture_paying_values`], paying each recipient's first address of
+    /// `scope`.
+    fn fixture_paying_scope(
+        recipients: &[(FullViewingKey, u64)],
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+        scope: Scope,
+    ) -> Fixture {
         let t = transparent_keys(&v5_network());
         let (sk, _) = orchard_keys();
         Fixture {
-            bytes: finish_fixture(paying_parts(recipients, ovk), Some(t.pubkey.serialize())),
+            bytes: finish_fixture(
+                paying_scope_parts(recipients, ovk, scope),
+                Some(t.pubkey.serialize()),
+            ),
             orchard_ask: SpendAuthorizingKey::from(&sk),
             transparent_sk: Some(t.sk),
             change_pubkey: t.change_pubkey.serialize(),
@@ -9452,6 +9483,15 @@ mod destination_account_extension {
     fn paying_parts(
         recipients: &[(FullViewingKey, u64)],
         ovk: Option<orchard::keys::OutgoingViewingKey>,
+    ) -> PcztResult<LocalNetwork> {
+        paying_scope_parts(recipients, ovk, Scope::External)
+    }
+
+    /// [`paying_parts`], paying each recipient's first address of `scope`.
+    fn paying_scope_parts(
+        recipients: &[(FullViewingKey, u64)],
+        ovk: Option<orchard::keys::OutgoingViewingKey>,
+        scope: Scope,
     ) -> PcztResult<LocalNetwork> {
         let params = v5_network();
         let t = transparent_keys(&params);
@@ -9480,7 +9520,7 @@ mod destination_account_extension {
             builder
                 .add_orchard_output::<zip317::FeeRule>(
                     ovk.clone(),
-                    fvk.address_at(0u32, Scope::External),
+                    fvk.address_at(0u32, scope),
                     Zatoshis::from_u64(*value).expect("a valid amount"),
                     MemoBytes::empty(),
                 )
@@ -9565,16 +9605,9 @@ mod destination_account_extension {
         }
     }
 
-    /// The app refuses a declaration and a user address on one output, so a
-    /// declared output that carries a `user_address` is sent the declaration
-    /// alone.
-    #[test]
-    fn a_declared_output_is_sent_its_declaration_and_not_its_user_address() {
-        let fixture = fixture_paying(
-            &[other_fvk(OTHER_ACCOUNT)],
-            source_ovk(),
-            ONE_RECIPIENT_VALUE,
-        );
+    /// `fixture` with the `user_address` of its paying action set to a unified
+    /// address of the receiver it pays and [`SAPLING`].
+    fn with_user_address(fixture: Fixture) -> Fixture {
         let index = paying_action(&fixture);
         let pczt = fixture.pczt();
         let paid = pczt.orchard().actions()[index]
@@ -9590,7 +9623,7 @@ mod destination_account_extension {
         )
         .expect("a valid unified address")
         .encode(&NetworkType::Test);
-        let stamped = Fixture {
+        Fixture {
             bytes: Updater::new(pczt)
                 .update_orchard_with(|mut updater| {
                     updater.update_action_with(index, |mut action| {
@@ -9603,11 +9636,16 @@ mod destination_account_extension {
                 .serialize()
                 .expect("serializes"),
             ..fixture
-        };
+        }
+    }
 
+    /// What the device reads after a declared output's metadata, streamed to
+    /// an app of `version`.
+    fn streamed_extensions(fixture: &Fixture, version: (u8, u8, u8)) -> Vec<WireExtension> {
+        let index = paying_action(fixture);
         let mut session = new_session(
-            &stamped,
-            PINNED_APP,
+            fixture,
+            version,
             keys_with(vec![other_account(OTHER_ACCOUNT)]),
         )
         .expect("accepted");
@@ -9615,15 +9653,98 @@ mod destination_account_extension {
             session.plan().stream().orchard_actions()[index].extension(),
             Some(&OutputExtension::DestinationAccount(OTHER_ACCOUNT))
         );
-        let mut device = pinned_device();
+        let mut device = FakeDevice::new();
+        device.version = version;
         drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
-        assert_eq!(
-            device.wire().orchard_actions[index].extensions,
-            vec![WireExtension {
-                tag: OUTPUT_EXTENSION_ACCOUNT,
-                value: OTHER_ACCOUNT.to_le_bytes().to_vec(),
-            }]
-        );
+        device.wire().orchard_actions[index].extensions.clone()
+    }
+
+    /// The declaration, as the device reads it.
+    fn declaration() -> WireExtension {
+        WireExtension {
+            tag: OUTPUT_EXTENSION_ACCOUNT,
+            value: OTHER_ACCOUNT.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// A declared output that carries the `user_address` the user entered is
+    /// sent that address after its declaration to an app from v3.11.3, which
+    /// shows it in place of the note's Orchard-only address, and the
+    /// declaration alone to an older app, which refuses the two together.
+    #[test]
+    fn a_declared_output_is_sent_its_user_address_after_its_declaration_from_v3_11_3() {
+        let stamped = with_user_address(fixture_paying(
+            &[other_fvk(OTHER_ACCOUNT)],
+            source_ovk(),
+            ONE_RECIPIENT_VALUE,
+        ));
+        for version in [ACCOUNT_APP, BEFORE_PAIRS_APP] {
+            assert_eq!(
+                streamed_extensions(&stamped, version),
+                vec![declaration()],
+                "v{version:?}"
+            );
+        }
+        let user_address = WireExtension {
+            tag: OUTPUT_EXTENSION_USER_ADDRESS,
+            value: [&[UA_TYPECODE_SAPLING][..], &SAPLING[..]].concat(),
+        };
+        for version in [PAIRS_APP, PINNED_APP] {
+            assert_eq!(
+                streamed_extensions(&stamped, version),
+                vec![declaration(), user_address.clone()],
+                "v{version:?}"
+            );
+        }
+    }
+
+    /// A declared output that pays an internal address of the declared
+    /// account is sent its declaration alone, even to an app that accepts the
+    /// pair: no user enters an internal address, and the app refuses one
+    /// there (`recognize_own_account_output`).
+    #[test]
+    fn a_declared_output_to_an_internal_address_is_sent_no_user_address() {
+        let stamped = with_user_address(fixture_paying_scope(
+            &[(other_fvk(OTHER_ACCOUNT), ONE_RECIPIENT_VALUE)],
+            source_ovk(),
+            Scope::Internal,
+        ));
+        for version in [PAIRS_APP, PINNED_APP] {
+            assert_eq!(
+                streamed_extensions(&stamped, version),
+                vec![declaration()],
+                "v{version:?}"
+            );
+        }
+    }
+
+    /// The declared account opens a note to its external address with its
+    /// external key and one to its internal address with its internal key,
+    /// and says which.
+    #[test]
+    fn an_account_reports_the_scope_of_the_key_that_opens_a_note() {
+        for scope in [Scope::External, Scope::Internal] {
+            let fixture = fixture_paying_scope(
+                &[(other_fvk(OTHER_ACCOUNT), ONE_RECIPIENT_VALUE)],
+                source_ovk(),
+                scope,
+            );
+            let index = paying_action(&fixture);
+            let other = other_account(OTHER_ACCOUNT);
+            let mut opened = None;
+            Verifier::new(fixture.pczt())
+                .with_orchard::<(), _>(|bundle| {
+                    opened = other
+                        .opens(&bundle.actions()[index], *bundle.bundle_version())
+                        .expect("the Orchard pool has a note encryption domain");
+                    Ok(())
+                })
+                .expect("the Orchard bundle verifies");
+            assert_eq!(
+                opened.expect("the account opens its own note").scope(),
+                scope
+            );
+        }
     }
 
     /// A zero-valued output pays nothing, so one to a listed account is not

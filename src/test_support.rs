@@ -99,7 +99,9 @@ pub(crate) fn orchard_action_vector() -> ShieldedActionRecord {
         rseed: [0x0E; 32],
         rcv: [0x0F; 32],
         note_plaintext_version: None,
+        declared_scope: None,
         declared_user_address: None,
+        paired_user_address: None,
     }
 }
 

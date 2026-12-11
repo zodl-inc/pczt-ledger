@@ -164,9 +164,50 @@ pub struct AccountViewingKeys {
 pub struct OtherAccount {
     account: zip32::AccountId,
     fvk: FullViewingKey,
-    /// The internal and external incoming viewing keys, in the order the
-    /// device tries them (`recognize_own_account_output`).
-    ivks: [PreparedIncomingViewingKey; 2],
+    /// The internal and external incoming viewing keys, each with its scope,
+    /// in the order the device tries them ([`DECLARED_ACCOUNT_SCOPES`]).
+    ivks: [(Scope, PreparedIncomingViewingKey); 2],
+}
+
+/// The scopes of a declared account's incoming viewing keys, in the order
+/// the device tries them (`recognize_own_account_output`): internal, then
+/// external.
+const DECLARED_ACCOUNT_SCOPES: [Scope; 2] = [Scope::Internal, Scope::External];
+
+/// A note one of the seed's other accounts opens: which of the account's
+/// incoming viewing keys opened it, and its memo. See [`OtherAccount::opens`].
+///
+/// `Debug` shows the scope only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OtherAccountNote {
+    /// The scope of the incoming viewing key that opened the note.
+    pub(crate) scope: Scope,
+    /// The note's memo field.
+    pub(crate) memo: [u8; MEMO_SIZE],
+}
+
+impl core::fmt::Debug for OtherAccountNote {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OtherAccountNote")
+            .field("scope", &self.scope)
+            .field("memo", &"[redacted]")
+            .finish()
+    }
+}
+
+impl OtherAccountNote {
+    /// The scope of the incoming viewing key that opened the note:
+    /// [`Scope::External`] for an address the account gives out,
+    /// [`Scope::Internal`] for one of its internal addresses, which no user
+    /// enters.
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// The note's memo field.
+    pub fn memo(&self) -> &[u8; MEMO_SIZE] {
+        &self.memo
+    }
 }
 
 impl core::fmt::Debug for OtherAccount {
@@ -224,8 +265,8 @@ impl OtherAccount {
         if u32::from(account) > MAX_DECLARED_ACCOUNT_INDEX {
             return Err(OtherAccountError::IndexAboveMaximum { account });
         }
-        let ivks = [Scope::Internal, Scope::External]
-            .map(|scope| PreparedIncomingViewingKey::new(&fvk.to_ivk(scope)));
+        let ivks = DECLARED_ACCOUNT_SCOPES
+            .map(|scope| (scope, PreparedIncomingViewingKey::new(&fvk.to_ivk(scope))));
         Ok(OtherAccount { account, fvk, ivks })
     }
 
@@ -236,9 +277,10 @@ impl OtherAccount {
 
     /// Opens an action's output under this account's internal, then external,
     /// incoming viewing key, as the device does for a declared output, and
-    /// returns its memo; `Ok(None)` when neither opens it, or when the note
-    /// opened is not the action's declared recipient and value, which the
-    /// device then refuses (`validate_deciphered_orchard_output`).
+    /// returns the scope of the key that opened it with its memo; `Ok(None)`
+    /// when neither opens it, or when the note opened is not the action's
+    /// declared recipient and value, which the device then refuses
+    /// (`validate_deciphered_orchard_output`).
     ///
     /// `bundle_version` is the version of the bundle `action` belongs to; see
     /// [`AccountViewingKeys::opens_as_change`].
@@ -251,16 +293,21 @@ impl OtherAccount {
         &self,
         action: &orchard::pczt::Action,
         bundle_version: BundleVersion,
-    ) -> Result<Option<[u8; MEMO_SIZE]>, UnsupportedBundleVersion> {
+    ) -> Result<Option<OtherAccountNote>, UnsupportedBundleVersion> {
         let output = action.output();
         if output.recipient().is_none() || output.value().is_none() {
             return Ok(None);
         }
-        for ivk in &self.ivks {
+        for (scope, ivk) in &self.ivks {
             if let Some((note, recipient, memo)) =
                 action.decrypt_output_with_ivk(ivk, bundle_version)?
             {
-                return Ok(is_declared_note(output, &note, &recipient).then_some(memo));
+                return Ok(is_declared_note(output, &note, &recipient).then_some(
+                    OtherAccountNote {
+                        scope: *scope,
+                        memo,
+                    },
+                ));
             }
         }
         Ok(None)

@@ -52,6 +52,7 @@
 
 use alloc::{vec, vec::Vec};
 
+use orchard::keys::Scope;
 use zcash_encoding::CompactSize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -962,24 +963,40 @@ pub struct ShieldedActionRecord {
     /// reads the 115-byte packet plus an optional extension block, so a
     /// version byte would be read as an extension tag, which the app refuses.
     pub(crate) note_plaintext_version: Option<u8>,
-    /// The output extension that ends the output metadata packet, after `rcv`
-    /// and, on Ironwood, the `notePlaintextVersion` byte, which must then be
-    /// present. `None` on change and dummy outputs: the app refuses a user
-    /// address on either, and this crate declares an account only on a
-    /// nonzero output that is not change (see [`extension`]).
+    /// The first output extension of the block that ends the output metadata
+    /// packet, after `rcv` and, on Ironwood, the `notePlaintextVersion` byte,
+    /// which must then be present. `None` on change and dummy outputs: the app
+    /// refuses a user address on either, and this crate declares an account
+    /// only on a nonzero output that is not change (see [`extension`]).
     ///
-    /// At most one: the app refuses a destination-account declaration and a
-    /// user address on one output (`parse_output_extensions`), and an output
-    /// declared to another account carries the declaration; its user address
-    /// is kept in [`ShieldedActionRecord::declared_user_address`].
+    /// An output declared to another account carries the declaration here;
+    /// its user address is kept in
+    /// [`ShieldedActionRecord::declared_user_address`], or sent after the
+    /// declaration as [`ShieldedActionRecord::paired_user_address`].
     pub(crate) extension: Option<OutputExtension>,
+    /// The scope of the declared account's key that opened the output, on an
+    /// output whose [`ShieldedActionRecord::extension`] declares it to
+    /// another account; `None` on every other output. Never written to the
+    /// wire.
+    #[zeroize(skip)]
+    pub(crate) declared_scope: Option<Scope>,
     /// The checked user address of an output whose [`ShieldedActionRecord::extension`]
-    /// declares it to another account, which the declaration takes the place
-    /// of. Never written to the wire: an app that is not sent the declaration
-    /// is sent this as the user address extension in its place, when it reads
-    /// one ([`crate::limits::fit_extensions_to_device`]). `None` on every
-    /// other output.
+    /// declares it to an external address of another account. Not written to
+    /// the wire as it stands: [`crate::limits::fit_extensions_to_device`]
+    /// moves it to [`ShieldedActionRecord::paired_user_address`] for an app
+    /// that accepts both tags on one output, and sends it in the
+    /// declaration's place to an app the declaration does not reach and the
+    /// user address does. `None` on every other output, and on one that pays
+    /// an internal address.
     pub(crate) declared_user_address: Option<UserAddressReceivers>,
+    /// The user address extension written after the destination-account
+    /// declaration in [`ShieldedActionRecord::extension`], for an app from
+    /// v3.11.3, which shows it in place of the declared note's Orchard-only
+    /// address (`push_own_account_output`). `None` unless the declaration is
+    /// there and the output pays an external address of the declared account:
+    /// the app refuses the tag on one that pays an internal address
+    /// (`recognize_own_account_output`).
+    pub(crate) paired_user_address: Option<UserAddressReceivers>,
 }
 
 impl core::fmt::Debug for ShieldedActionRecord {
@@ -1012,7 +1029,9 @@ impl core::fmt::Debug for ShieldedActionRecord {
             .field("rcv", &REDACTED)
             .field("note_plaintext_version", &self.note_plaintext_version)
             .field("extension", &REDACTED)
+            .field("declared_scope", &REDACTED)
             .field("declared_user_address", &REDACTED)
+            .field("paired_user_address", &REDACTED)
             .finish()
     }
 }
@@ -1074,12 +1093,18 @@ impl ShieldedActionRecord {
         self.note_plaintext_version
     }
 
-    /// The output extension the metadata packet ends with, if any: the
-    /// destination-account declaration for an output declared to another
-    /// account, otherwise the user address on a displayed, nonzero output
-    /// that is not change. Never both, which the app refuses together.
+    /// The first output extension of the block the metadata packet ends
+    /// with, if any: the destination-account declaration for an output
+    /// declared to another account, otherwise the user address on a
+    /// displayed, nonzero output that is not change.
     pub fn extension(&self) -> Option<&OutputExtension> {
         self.extension.as_ref()
+    }
+
+    /// The user address extension written after the destination-account
+    /// declaration, if any; see [`crate::limits::DeviceBounds::account_with_user_address`].
+    pub fn paired_user_address(&self) -> Option<&UserAddressReceivers> {
+        self.paired_user_address.as_ref()
     }
 }
 
@@ -1294,7 +1319,10 @@ fn output_metadata(a: &ShieldedActionRecord) -> Vec<u8> {
         + a.note_plaintext_version
             .as_ref()
             .map_or(0, core::mem::size_of_val)
-        + a.extension.as_ref().map_or(0, OutputExtension::encoded_len);
+        + a.extension.as_ref().map_or(0, OutputExtension::encoded_len)
+        + a.paired_user_address
+            .as_ref()
+            .map_or(0, UserAddressReceivers::extension_len);
     let mut meta = Vec::with_capacity(len);
     meta.extend_from_slice(&a.recipient);
     meta.extend_from_slice(&a.value.to_le_bytes());
@@ -1304,9 +1332,13 @@ fn output_metadata(a: &ShieldedActionRecord) -> Vec<u8> {
         meta.push(v);
     }
     // `parse_output_extensions` reads what follows `rcv` (Orchard) or the
-    // version byte (Ironwood) as the extension block.
+    // version byte (Ironwood) as the extension block. It takes the entries in
+    // either order; the declaration goes first, in ascending tag order.
     if let Some(extension) = &a.extension {
         extension.write(&mut meta);
+    }
+    if let Some(receivers) = &a.paired_user_address {
+        receivers.write_extension(&mut meta);
     }
     meta
 }

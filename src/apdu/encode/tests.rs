@@ -412,6 +412,52 @@ fn an_ironwood_extension_follows_the_note_plaintext_version_byte() {
     );
 }
 
+/// The output metadata packet of an Orchard action, the 115 bytes of its
+/// fields, is followed by the extension block: an output declared to
+/// another account that also carries the user address the user entered sends
+/// the declaration, then the user address. `parse_output_extensions` reads
+/// both, in either order, from v3.11.3.
+#[test]
+fn a_user_address_follows_the_declaration_it_is_paired_with() {
+    let plain = shielded_action_groups(&[orchard_action_vector()], Some(&orchard_trailer_vector()))
+        .unwrap()[6]
+        .clone();
+    let receivers = UserAddressReceivers::new(
+        PaidOutputKind::Shielded,
+        vec![UserAddressReceiver::Sapling(
+            [GOLDEN_SAPLING_FILL; UA_SHIELDED_RECEIVER_LEN],
+        )],
+    )
+    .expect("allowed");
+    let paired = |note_plaintext_version: Option<u8>| {
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = note_plaintext_version;
+        action.extension = Some(OutputExtension::DestinationAccount(GOLDEN_DECLARED_ACCOUNT));
+        action.paired_user_address = Some(receivers.clone());
+        shielded_action_groups(&[action], Some(&orchard_trailer_vector())).unwrap()[6].clone()
+    };
+    // Tag 0x01, length 4, the account index LE; then tag 0x02, length 44,
+    // the Sapling receiver as typecode 0x02 and its 43 bytes.
+    let block = [
+        &[0x01, 0x04, 0x03, 0x00, 0x00, 0x00][..],
+        &[0x02, 0x2C, 0x02][..],
+        &[0x33; 43][..],
+    ]
+    .concat();
+
+    let orchard = paired(None);
+    assert_eq!(orchard[..plain.len()], plain[..]);
+    assert_eq!(orchard[plain.len()..], block[..]);
+
+    // On Ironwood the block follows the version byte.
+    let ironwood = paired(Some(NOTE_VERSION_IRONWOOD));
+    assert_eq!(ironwood[..plain.len()], plain[..]);
+    assert_eq!(
+        ironwood[plain.len()..],
+        [&[NOTE_VERSION_IRONWOOD][..], &block[..]].concat()[..]
+    );
+}
+
 /// Filler for the transparent receiver of the largest shielded user address.
 const LARGEST_P2PKH_FILL: u8 = 0x66;
 /// An account index for the redaction test below.
@@ -458,6 +504,16 @@ fn the_output_metadata_packet_never_grows_past_its_allocation() {
             assert_eq!(groups[6], meta);
             assert_eq!(groups[6].capacity(), groups[6].len());
         }
+
+        // The largest block: a declaration, then the largest user address.
+        let mut action = orchard_action_vector();
+        action.note_plaintext_version = note_plaintext_version;
+        action.extension = Some(OutputExtension::DestinationAccount(
+            MAX_DECLARED_ACCOUNT_INDEX,
+        ));
+        action.paired_user_address = Some(largest_shielded_user_address());
+        let meta = super::output_metadata(&action);
+        assert_eq!(meta.capacity(), meta.len(), "{note_plaintext_version:?}");
     }
 }
 
@@ -497,6 +553,21 @@ fn a_shielded_action_record_redacts_its_output_extension_in_debug() {
         shown.contains("declared_user_address: \"[redacted]\""),
         "{shown}"
     );
+    let mut paired = orchard_action_vector();
+    paired.extension = Some(OutputExtension::DestinationAccount(
+        REDACTION_DECLARED_ACCOUNT,
+    ));
+    paired.declared_scope = Some(orchard::keys::Scope::External);
+    paired.paired_user_address = Some(largest_shielded_user_address());
+    let shown_paired = format!("{paired:?}");
+    assert!(
+        shown_paired.contains("paired_user_address: \"[redacted]\""),
+        "{shown_paired}"
+    );
+    assert!(
+        shown_paired.contains("declared_scope: \"[redacted]\""),
+        "{shown_paired}"
+    );
     for leaked in ["DestinationAccount", "UserAddress"] {
         assert!(!shown.contains(leaked), "{leaked} leaked into {shown}");
     }
@@ -506,6 +577,7 @@ fn a_shielded_action_record_redacts_its_output_extension_in_debug() {
     paying.extension = Some(OutputExtension::UserAddress(largest_shielded_user_address()));
     let plain = format!("{:?}", orchard_action_vector());
     assert_eq!(shown, plain);
+    assert_eq!(shown_paired, plain);
     assert_eq!(format!("{paying:?}"), plain);
 }
 
@@ -977,7 +1049,82 @@ fn arb_compact_size_value() -> impl Strategy<Value = usize> {
     .prop_filter_map("value fits in usize", |n| usize::try_from(n).ok())
 }
 
+/// A ZIP 32 account index the destination-account extension may carry.
+fn arb_declared_account() -> impl Strategy<Value = u32> {
+    0u32..=MAX_DECLARED_ACCOUNT_INDEX
+}
+
+/// The receivers a shielded output's user address may carry: at most one
+/// transparent receiver, and the Sapling one or not.
+fn arb_shielded_user_address() -> impl Strategy<Value = UserAddressReceivers> {
+    let transparent = prop_oneof![
+        Just(None),
+        any::<[u8; UA_TRANSPARENT_RECEIVER_LEN]>()
+            .prop_map(|h| Some(UserAddressReceiver::P2pkh(h))),
+        any::<[u8; UA_TRANSPARENT_RECEIVER_LEN]>().prop_map(|h| Some(UserAddressReceiver::P2sh(h))),
+    ];
+    let sapling = proptest::option::of(
+        proptest::collection::vec(any::<u8>(), UA_SHIELDED_RECEIVER_LEN).prop_map(|bytes| {
+            UserAddressReceiver::Sapling(bytes.try_into().expect("the receiver length"))
+        }),
+    );
+    (transparent, sapling).prop_map(|(transparent, sapling)| {
+        UserAddressReceivers::new(
+            PaidOutputKind::Shielded,
+            transparent.into_iter().chain(sapling).collect(),
+        )
+        .expect("ascending, and allowed beside a shielded output")
+    })
+}
+
+/// `parse_output_extensions`: `tag u8 · len u8 · value[len]` entries to the
+/// end of the block, as `(tag, value)`; `None` for a block cut short.
+fn parse_extension_block(mut block: &[u8]) -> Option<Vec<(u8, Vec<u8>)>> {
+    let mut entries = Vec::new();
+    while let [tag, len, rest @ ..] = block {
+        let len = usize::from(*len);
+        let value = rest.get(..len)?;
+        entries.push((*tag, value.to_vec()));
+        block = &rest[len..];
+    }
+    block.is_empty().then_some(entries)
+}
+
 proptest! {
+    /// A declaration with its user address encodes as an extension block the
+    /// app's grammar reads back entry for entry: the declaration, then the
+    /// user address, each with the length it announces.
+    #[test]
+    fn a_paired_extension_block_reads_back_as_its_two_entries(
+        account in arb_declared_account(),
+        receivers in arb_shielded_user_address(),
+        ironwood in any::<bool>(),
+    ) {
+        let mut action = orchard_action_vector();
+        if ironwood {
+            action.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+        }
+        action.extension = Some(OutputExtension::DestinationAccount(account));
+        action.paired_user_address = Some(receivers.clone());
+        let meta = super::output_metadata(&action);
+
+        let fields = orchard_action_vector();
+        let fixed = super::output_metadata(&fields).len() + usize::from(ironwood);
+        let entries = parse_extension_block(&meta[fixed..]).expect("whole entries");
+        let user_address: Vec<u8> = receivers
+            .receivers()
+            .iter()
+            .flat_map(|r| core::iter::once(r.typecode()).chain(r.bytes().iter().copied()))
+            .collect();
+        prop_assert_eq!(
+            entries,
+            vec![
+                (OUTPUT_EXTENSION_ACCOUNT, account.to_le_bytes().to_vec()),
+                (OUTPUT_EXTENSION_USER_ADDRESS, user_address),
+            ]
+        );
+    }
+
     /// `write_compact_size` round-trips through `zcash_encoding::CompactSize`,
     /// the reader the firmware's PCZT parser uses, in width and value — and
     /// that reader refuses everything above its 32 MiB consensus bound, so no

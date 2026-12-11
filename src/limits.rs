@@ -18,9 +18,10 @@
 //! address extension; v3.11.1 stopped decrypting zero-valued shielded
 //! outputs, which are dummies to it whatever they hold. v3.11.2 lists only
 //! build changes in its release notes, among them a `ledger_device_sdk`
-//! upgrade, and v3.11.3 changes the review but no bound, so both keep
-//! v3.11.1's set (see [`DeviceBounds::V3_11_1`]). v3.12.0, the pin, accepts
-//! the NU8 branch ([`DeviceBounds::V3_12_0`]).
+//! upgrade, and keeps v3.11.1's set (see [`DeviceBounds::V3_11_1`]).
+//! v3.11.3 changes the review but no bound, and accepts both output
+//! extensions on one output ([`DeviceBounds::V3_11_3`]); v3.12.0, the pin,
+//! accepts the NU8 branch ([`DeviceBounds::V3_12_0`]).
 //! [`DeviceBounds`] carries one set, [`DeviceBounds::for_caps`] picks the
 //! set for a reported version, and [`validate_records`] takes the set rather
 //! than reading a constant. The two review budgets v3.9.3 added are the one
@@ -44,13 +45,15 @@
 
 use alloc::vec::Vec;
 
+use orchard::keys::Scope;
+use zcash_protocol::consensus::NetworkType;
+
 use crate::apdu::encode::{
     BundleTrailerRecord, OutputExtension, PaidOutputKind, ShieldedActionRecord, StreamPlan,
     TransparentInputRecord, TransparentOutputRecord, TxFormat, MAX_DECLARED_ACCOUNT_INDEX,
     MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD, OUTPUT_EXTENSION_ACCOUNT,
     OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6, SIGHASH_ALL,
 };
-use zcash_protocol::consensus::NetworkType;
 
 /// `MAX_PCZT_TRANSPARENT_OUTPUTS_NUMBER` — unchanged across every supported
 /// app version; also carried in [`DeviceBounds`] for uniformity.
@@ -294,6 +297,17 @@ pub struct DeviceBounds {
     /// beside shielded change, and shielded change is bounded by
     /// [`DeviceBounds::change_outputs`] and the retained budget.
     pub(crate) split_change: bool,
+    /// Whether an output declared to an external address of another account
+    /// may carry the user address extension (tag `0x02`) beside its
+    /// destination-account declaration (tag `0x01`).
+    ///
+    /// From v3.11.3 `parse_output_extensions` accepts the two together, and
+    /// the review shows the unified address the user entered in place of the
+    /// declared note's Orchard-only address. Earlier apps refuse the pair with
+    /// `IncorrectData`. The app refuses the user address on a declared output
+    /// that pays an internal address of the account, whatever this says
+    /// (`recognize_own_account_output`).
+    pub(crate) account_with_user_address: bool,
 }
 
 impl DeviceBounds {
@@ -398,6 +412,13 @@ impl DeviceBounds {
         self.split_change
     }
 
+    /// Whether an output declared to an external address of another account
+    /// may carry the user address extension beside its declaration, from
+    /// v3.11.3; see [`LimitViolation::AccountWithUserAddressUnsupported`].
+    pub const fn account_with_user_address(&self) -> bool {
+        self.account_with_user_address
+    }
+
     /// v3.6.0 through v3.9.2: ten of everything (`src/consts.rs` @
     /// `0e048bb`, all four "due to device memory constraints"), and the two
     /// review budgets the app itself does not have.
@@ -427,6 +448,7 @@ impl DeviceBounds {
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: true,
         split_change: false,
+        account_with_user_address: false,
     };
 
     /// v3.9.3.
@@ -457,6 +479,7 @@ impl DeviceBounds {
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: true,
         split_change: false,
+        account_with_user_address: false,
     };
 
     /// v3.9.4.
@@ -483,6 +506,7 @@ impl DeviceBounds {
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: true,
         split_change: false,
+        account_with_user_address: false,
     };
 
     /// v3.10.0 and v3.11.0.
@@ -511,17 +535,13 @@ impl DeviceBounds {
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: true,
         split_change: true,
+        account_with_user_address: false,
     };
 
-    /// v3.11.1, v3.11.2 and v3.11.3.
+    /// v3.11.1 and v3.11.2.
     ///
     /// [`DeviceBounds::V3_10_0`] except that a zero-valued shielded output is a
     /// dummy and never reviewed ([`DeviceBounds::zero_valued_outputs_reviewed`]).
-    ///
-    /// v3.11.3 gets this set too: it changes what the review shows (accounts
-    /// named by ordinal, change and internal addresses shown by account, each
-    /// output's pool) and lets one output carry both output extensions, but
-    /// leaves `src/consts.rs` and every count this set holds as they were.
     ///
     /// v3.11.2 gets this set too. Its release notes list no record bound,
     /// review rule or APDU change: it builds with the built-in Rust targets
@@ -548,11 +568,40 @@ impl DeviceBounds {
         zero_valued_outputs_reviewed: false,
         zero_valued_outputs_fill_review: false,
         split_change: true,
+        account_with_user_address: false,
+    };
+
+    /// v3.11.3.
+    ///
+    /// [`DeviceBounds::V3_11_1`] except that an output declared to an external
+    /// address of another account may carry the user address beside its
+    /// declaration ([`DeviceBounds::account_with_user_address`]). The rest of
+    /// v3.11.3 changes what the review shows (accounts named by ordinal,
+    /// change and internal addresses shown by account, each output's pool)
+    /// and leaves `src/consts.rs` and every count of this set as they were.
+    pub const V3_11_3: DeviceBounds = DeviceBounds {
+        transparent_inputs: 32,
+        transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
+        orchard_actions: 32,
+        ironwood_actions: 32,
+        displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
+        retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
+        hashed_memo_review: true,
+        change_outputs: MAX_SPLIT_CHANGE_OUTPUTS,
+        nu7_branch: true,
+        nu8_branch: false,
+        retained_shielded_outputs: Some(MAX_RETAINED_SHIELDED_OUTPUTS),
+        declared_accounts: MAX_DECLARED_ACCOUNTS,
+        user_address_extension: true,
+        zero_valued_outputs_reviewed: false,
+        zero_valued_outputs_fill_review: false,
+        split_change: true,
+        account_with_user_address: true,
     };
 
     /// v3.12.0, the firmware pin.
     ///
-    /// [`DeviceBounds::V3_11_1`] except that the NU8 branch is accepted
+    /// [`DeviceBounds::V3_11_3`] except that the NU8 branch is accepted
     /// ([`DeviceBounds::nu8_branch`]). v3.12.0's only change to the app's
     /// sources over v3.11.3 is NU8: `parse_global` accepts its branch id, and
     /// `orchard_pool_closed_to_deposits` keeps value from entering the Orchard
@@ -574,6 +623,7 @@ impl DeviceBounds {
         zero_valued_outputs_reviewed: false,
         zero_valued_outputs_fill_review: false,
         split_change: true,
+        account_with_user_address: true,
     };
 
     /// The strictest set any supported app is held to.
@@ -594,7 +644,8 @@ impl DeviceBounds {
     /// this crate has not been checked against, which
     /// [`DeviceBounds::for_caps`] declines to choose for it; the other is
     /// [`DeviceBounds::MOST_PERMISSIVE`]. Such an app is sent no output
-    /// extension under it: it declares no account and sends no user address.
+    /// extension under it: it declares no account and sends no user address,
+    /// alone or beside a declaration.
     pub const MOST_RESTRICTIVE: DeviceBounds = DeviceBounds {
         transparent_inputs: 10,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
@@ -612,6 +663,7 @@ impl DeviceBounds {
         zero_valued_outputs_reviewed: true,
         zero_valued_outputs_fill_review: false,
         split_change: false,
+        account_with_user_address: false,
     };
 
     /// The most permissive set any supported app is held to.
@@ -649,6 +701,7 @@ impl DeviceBounds {
         zero_valued_outputs_reviewed: false,
         zero_valued_outputs_fill_review: true,
         split_change: true,
+        account_with_user_address: true,
     };
 
     /// The bounds a reported app version enforces, or `None` for a version
@@ -656,8 +709,9 @@ impl DeviceBounds {
     ///
     /// Each released version from v3.9.3 gets its set by exact match: v3.9.3
     /// [`DeviceBounds::V3_9_3`], v3.9.4 [`DeviceBounds::V3_9_4`], v3.10.0 and
-    /// v3.11.0 [`DeviceBounds::V3_10_0`], v3.11.1, v3.11.2 and v3.11.3
-    /// [`DeviceBounds::V3_11_1`], v3.12.0 [`DeviceBounds::V3_12_0`]. Anything below v3.9.3 — v3.6.0 through
+    /// v3.11.0 [`DeviceBounds::V3_10_0`], v3.11.1 and v3.11.2
+    /// [`DeviceBounds::V3_11_1`], v3.11.3 [`DeviceBounds::V3_11_3`], v3.12.0
+    /// [`DeviceBounds::V3_12_0`]. Anything below v3.9.3 — v3.6.0 through
     /// v3.9.2, the versions that share `0e048bb`'s constants — gets
     /// [`DeviceBounds::V3_9_2`]; any other version from v3.9.3 up, unreleased or
     /// above [`FIRMWARE_PIN`], answers `None`. A newer app is *not* assumed to be at least as
@@ -675,8 +729,9 @@ impl DeviceBounds {
     pub const fn for_caps(caps: &DeviceCaps) -> Option<DeviceBounds> {
         if version_equals(caps.version, MIN_VERSION_NU8) {
             Some(DeviceBounds::V3_12_0)
-        } else if version_equals(caps.version, MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS)
-            || version_equals(caps.version, BUILD_ONLY_RELEASE)
+        } else if version_equals(caps.version, MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS) {
+            Some(DeviceBounds::V3_11_3)
+        } else if version_equals(caps.version, BUILD_ONLY_RELEASE)
             || version_equals(caps.version, MIN_VERSION_ZERO_VALUE_DUMMIES)
         {
             Some(DeviceBounds::V3_11_1)
@@ -698,7 +753,9 @@ impl DeviceBounds {
     /// These bounds as an app with `caps` is held to them: an app that does
     /// not read an output extension is declared no account
     /// ([`DeviceBounds::declared_accounts`] zero) or sent no user address
-    /// ([`DeviceBounds::user_address_extension`] `false`). Every other bound
+    /// ([`DeviceBounds::user_address_extension`] `false`), and one that does
+    /// not accept both on one output is sent no pair
+    /// ([`DeviceBounds::account_with_user_address`] `false`). Every other bound
     /// is unchanged, and a released version's own set declares the same
     /// accounts to it narrowed as not.
     #[must_use]
@@ -710,6 +767,8 @@ impl DeviceBounds {
                 0
             },
             user_address_extension: self.user_address_extension && caps.user_address_extension,
+            account_with_user_address: self.account_with_user_address
+                && caps.account_with_user_address,
             ..self
         }
     }
@@ -724,6 +783,15 @@ impl DeviceBounds {
             OUTPUT_EXTENSION_USER_ADDRESS => self.user_address_extension,
             _ => false,
         }
+    }
+
+    /// Whether a declared output's user address reaches an app held to these
+    /// bounds beside its declaration: both tags reach it, and it accepts them
+    /// together ([`DeviceBounds::account_with_user_address`]).
+    pub(crate) const fn delivers_account_with_user_address(&self) -> bool {
+        self.account_with_user_address
+            && self.delivers_extension(OUTPUT_EXTENSION_ACCOUNT)
+            && self.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS)
     }
 }
 
@@ -941,6 +1009,8 @@ pub struct DeviceCaps {
     pub(crate) account_extension: bool,
     /// Whether the app reads the user address output extension (tag `0x02`).
     pub(crate) user_address_extension: bool,
+    /// Whether the app accepts tags `0x01` and `0x02` together on one output.
+    pub(crate) account_with_user_address: bool,
 }
 
 impl DeviceCaps {
@@ -953,6 +1023,7 @@ impl DeviceCaps {
             ironwood: v >= MIN_VERSION_IRONWOOD,
             account_extension: v >= MIN_VERSION_SPLIT_CHANGE,
             user_address_extension: v >= MIN_VERSION_USER_ADDRESS,
+            account_with_user_address: v >= MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS,
         }
     }
 
@@ -994,6 +1065,17 @@ impl DeviceCaps {
     /// bounds set's answer ([`DeviceBounds::user_address_extension`]).
     pub const fn user_address_extension(&self) -> bool {
         self.user_address_extension
+    }
+
+    /// Whether the app accepts the destination-account and user address
+    /// output extensions together on one output, from v3.11.3; an older app
+    /// refuses the pair with `IncorrectData`.
+    ///
+    /// Derived from the version alone, so a version above [`FIRMWARE_PIN`]
+    /// reports it too; whether such an app is sent the pair is the bounds
+    /// set's answer ([`DeviceBounds::account_with_user_address`]).
+    pub const fn account_with_user_address(&self) -> bool {
+        self.account_with_user_address
     }
 
     /// The record bounds this app version enforces, or `None` for a version
@@ -1496,6 +1578,29 @@ pub enum LimitViolation {
         /// The version reported by the device.
         version: (u8, u8, u8),
     },
+    /// An output carries the user address extension beside its
+    /// destination-account declaration, which an app before v3.11.3 refuses
+    /// with `IncorrectData` (`parse_output_extensions`), or under bounds that
+    /// do not send the pair ([`DeviceBounds::account_with_user_address`]).
+    /// [`fit_extensions_to_device`] sends no pair to such an app.
+    AccountWithUserAddressUnsupported {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
+    /// An output carries the user address extension beside a
+    /// destination-account declaration without being proven to pay an
+    /// external address of the declared account: the account's internal key
+    /// opens it, or no declared account's key does. No user enters an
+    /// internal address, and the app refuses the user address on such an
+    /// output with `IncorrectData` (`recognize_own_account_output`).
+    UserAddressOnInternalDeclaredOutput {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
 }
 
 /// Which part of a plan a violation refers to.
@@ -1820,6 +1925,19 @@ impl core::fmt::Display for LimitViolation {
                  v{}.{}.{} does not read",
                 version.0, version.1, version.2,
             ),
+            LimitViolation::AccountWithUserAddressUnsupported { section, index } => write!(
+                f,
+                "{section} {index} carries a user address beside its destination account, which \
+                 the device accepts only from v{}.{}.{}",
+                MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS.0,
+                MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS.1,
+                MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS.2,
+            ),
+            LimitViolation::UserAddressOnInternalDeclaredOutput { section, index } => write!(
+                f,
+                "{section} {index} carries a user address beside its destination account but does \
+                 not pay an external address of that account, which the device refuses"
+            ),
         }
     }
 }
@@ -1997,6 +2115,7 @@ fn check_shielded_bundle(
     section: Section,
     actions: &[ShieldedActionRecord],
     trailer: Option<&BundleTrailerRecord>,
+    bounds: &DeviceBounds,
     max: usize,
     out: &mut Vec<LimitViolation>,
 ) {
@@ -2034,7 +2153,7 @@ fn check_shielded_bundle(
             // Ironwood accepts 115 (implying 0x03) or 116 with 0x03; an
             // extension block needs the byte before it, or its tag is read
             // as the version.
-            (Section::Ironwood, None) => a.extension.is_none(),
+            (Section::Ironwood, None) => a.extension.is_none() && a.paired_user_address.is_none(),
             (Section::Ironwood, Some(v)) => v == NOTE_VERSION_IRONWOOD,
             // Not a shielded action; the field is never set.
             (Section::TransparentInput | Section::TransparentOutput, _) => true,
@@ -2066,6 +2185,25 @@ fn check_shielded_bundle(
                 }
             }
             Some(OutputExtension::DestinationAccount(_)) | None => {}
+        }
+
+        if let Some(receivers) = &a.paired_user_address {
+            if !bounds.account_with_user_address {
+                out.push(LimitViolation::AccountWithUserAddressUnsupported { section, index });
+            }
+            let external_declaration = matches!(
+                (&a.extension, a.declared_scope),
+                (
+                    Some(OutputExtension::DestinationAccount(_)),
+                    Some(Scope::External)
+                )
+            );
+            if !external_declaration {
+                out.push(LimitViolation::UserAddressOnInternalDeclaredOutput { section, index });
+            }
+            if receivers.kind() != PaidOutputKind::Shielded {
+                out.push(LimitViolation::UserAddressNotForOutput { section, index });
+            }
         }
     }
 }
@@ -2160,6 +2298,7 @@ pub fn validate_records(
         Section::Orchard,
         &plan.orchard_actions,
         plan.orchard_trailer.as_ref(),
+        bounds,
         bounds.orchard_actions,
         &mut out,
     );
@@ -2169,6 +2308,7 @@ pub fn validate_records(
             Section::Ironwood,
             ironwood,
             plan.ironwood_trailer.as_ref(),
+            bounds,
             bounds.ironwood_actions,
             &mut out,
         );
@@ -2236,10 +2376,12 @@ pub fn validate_records(
 ///
 /// `Err` with [`LimitViolation::PcztUnsupported`] when the app predates the
 /// PCZT protocol, [`LimitViolation::IronwoodUnsupported`] for a V6 plan on
-/// an app without the Ironwood pool, and
+/// an app without the Ironwood pool,
 /// [`LimitViolation::OutputExtensionUnsupported`] for each output extension
-/// the app does not read; [`fit_extensions_to_device`], run on the plan
-/// first, removes those.
+/// the app does not read, and
+/// [`LimitViolation::AccountWithUserAddressUnsupported`] for each output
+/// carrying both extensions on an app that refuses the pair;
+/// [`fit_extensions_to_device`], run on the plan first, removes those.
 pub fn validate_against_caps(
     plan: &StreamPlan,
     caps: &DeviceCaps,
@@ -2260,6 +2402,9 @@ pub fn validate_against_caps(
     out.extend(undelivered_extensions(plan, caps, |tag| {
         extension_supported(tag, caps)
     }));
+    if !caps.account_with_user_address {
+        out.extend(undelivered_pairs(plan));
+    }
     if out.is_empty() {
         Ok(())
     } else {
@@ -2298,15 +2443,41 @@ fn undelivered_extensions<'a>(
         )
 }
 
-/// Every output extension of a shielded bundle, as `(section, index, tag)`.
+/// Every output extension of a shielded bundle, as `(section, index, tag)`:
+/// each action's first, then the user address after its declaration.
 fn shielded_extensions(
     section: Section,
     actions: &[ShieldedActionRecord],
 ) -> impl Iterator<Item = (Section, usize, u8)> + '_ {
+    actions.iter().enumerate().flat_map(move |(i, a)| {
+        let first = a.extension.as_ref().map(|e| (section, i, e.tag()));
+        let paired = a
+            .paired_user_address
+            .as_ref()
+            .map(|_| (section, i, OUTPUT_EXTENSION_USER_ADDRESS));
+        first.into_iter().chain(paired)
+    })
+}
+
+/// A [`LimitViolation::AccountWithUserAddressUnsupported`] for every action
+/// that carries a user address beside its declaration, in stream order.
+fn undelivered_pairs(plan: &StreamPlan) -> impl Iterator<Item = LimitViolation> + '_ {
+    undelivered_pairs_in(Section::Orchard, &plan.orchard_actions).chain(undelivered_pairs_in(
+        Section::Ironwood,
+        plan.ironwood_actions.as_deref().unwrap_or(&[]),
+    ))
+}
+
+/// [`undelivered_pairs`] over one shielded bundle.
+fn undelivered_pairs_in(
+    section: Section,
+    actions: &[ShieldedActionRecord],
+) -> impl Iterator<Item = LimitViolation> + '_ {
     actions
         .iter()
         .enumerate()
-        .filter_map(move |(i, a)| a.extension.as_ref().map(|e| (section, i, e.tag())))
+        .filter(|(_, a)| a.paired_user_address.is_some())
+        .map(move |(index, _)| LimitViolation::AccountWithUserAddressUnsupported { section, index })
 }
 
 /// Every output extension in the plan, as `(section, index, tag)`.
@@ -2328,16 +2499,21 @@ fn output_extensions(plan: &StreamPlan) -> impl Iterator<Item = (Section, usize,
 /// Removes every output extension the connected app does not read, the
 /// destination-account extension under bounds that declare no account, and
 /// the user address extension under bounds that send none
-/// ([`DeviceBounds::user_address_extension`]).
+/// ([`DeviceBounds::user_address_extension`]), and sends a declared output's
+/// user address after its declaration to an app that accepts both on one
+/// output ([`DeviceBounds::account_with_user_address`]).
 ///
-/// A declaration that is removed gives its place to the output's checked user
-/// address, which the plan keeps beside the declaration, when it has one and
-/// the user address extension reaches the app: the two are never sent
-/// together, which the app refuses. No named set reaches that branch: each
-/// either declares accounts and sends the user address, or does neither, and
-/// held to an app's caps it loses the declaration only where it loses the
-/// user address too. The branch is defensive, for a set that declares no
-/// account but sends the user address, should one be added.
+/// The plan keeps the checked user address of an output declared to an
+/// external address of another account beside the declaration. To an app
+/// that accepts the pair, it is sent after the declaration; to one that
+/// does not, the declaration is sent alone. A declaration that is removed
+/// gives its place to that user address when the user address extension
+/// reaches the app. No named set reaches that branch: each either declares
+/// accounts and sends the user address, or does neither, and held to an
+/// app's caps it loses the declaration only where it loses the user address
+/// too. The branch is defensive, for a set that declares no account but
+/// sends the user address, should one be added. An output that pays an
+/// internal address of the declared account has no user address to send.
 ///
 /// An extension changes only what the device shows, never what it signs, so
 /// an older app is sent the plain record and reviews the output as it always
@@ -2356,8 +2532,16 @@ pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds
             output.user_address = None;
         }
     }
+    let pair = bounds.delivers_account_with_user_address();
     let fit = |actions: &mut [ShieldedActionRecord]| {
         for action in actions {
+            // A pair the app does not take: the user address goes back beside
+            // the declaration, off the wire.
+            if !pair {
+                if let Some(receivers) = action.paired_user_address.take() {
+                    action.declared_user_address = Some(receivers);
+                }
+            }
             if let Some(extension) = &action.extension {
                 if !bounds.delivers_extension(extension.tag()) {
                     let in_its_place = match extension {
@@ -2369,6 +2553,18 @@ pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds
                     action.extension = in_its_place
                         .filter(|_| bounds.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS))
                         .map(OutputExtension::UserAddress);
+                }
+            }
+            let declared_external = matches!(
+                (&action.extension, action.declared_scope),
+                (
+                    Some(OutputExtension::DestinationAccount(_)),
+                    Some(Scope::External)
+                )
+            );
+            if pair && declared_external {
+                if let Some(receivers) = action.declared_user_address.take() {
+                    action.paired_user_address = Some(receivers);
                 }
             }
         }
@@ -2392,15 +2588,20 @@ pub fn fit_extensions_to_device(plan: &mut StreamPlan, caps: &DeviceCaps, bounds
 /// # Errors
 ///
 /// `Err` with a [`LimitViolation::OutputExtensionUnsupported`] for each
-/// output extension the bounds do not deliver.
+/// output extension the bounds do not deliver, and a
+/// [`LimitViolation::AccountWithUserAddressUnsupported`] for each output
+/// carrying both extensions when the bounds do not deliver the pair.
 pub(crate) fn validate_extensions_against_bounds(
     plan: &StreamPlan,
     caps: &DeviceCaps,
     bounds: &DeviceBounds,
 ) -> Result<(), Vec<LimitViolation>> {
     let bounds = bounds.for_app(caps);
-    let out: Vec<LimitViolation> =
+    let mut out: Vec<LimitViolation> =
         undelivered_extensions(plan, caps, |tag| bounds.delivers_extension(tag)).collect();
+    if !bounds.delivers_account_with_user_address() {
+        out.extend(undelivered_pairs(plan));
+    }
     if out.is_empty() {
         Ok(())
     } else {

@@ -2,11 +2,13 @@ use crate::apdu::encode::*;
 use crate::apdu::*;
 use crate::limits::*;
 use crate::session::Network;
+use orchard::keys::Scope;
+use zcash_protocol::consensus::NetworkType;
+use zeroize::Zeroize;
+
 use crate::test_support::{
     orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_derivation, v5_plan,
 };
-use zcash_protocol::consensus::NetworkType;
-use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
 // Limits and capabilities
@@ -53,7 +55,7 @@ fn every_released_version_maps_to_its_set() {
     assert_eq!(set(BUILD_ONLY_RELEASE), Some(DeviceBounds::V3_11_1));
     assert_eq!(
         set(MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS),
-        Some(DeviceBounds::V3_11_1)
+        Some(DeviceBounds::V3_11_3)
     );
     assert_eq!(set(MIN_VERSION_NU8), Some(DeviceBounds::V3_12_0));
     assert_eq!(set(FIRMWARE_PIN), Some(DeviceBounds::V3_12_0));
@@ -294,6 +296,7 @@ fn the_fallback_bounds_bracket_every_real_set() {
         DeviceBounds::V3_9_4,
         DeviceBounds::V3_10_0,
         DeviceBounds::V3_11_1,
+        DeviceBounds::V3_11_3,
         DeviceBounds::V3_12_0,
     ];
     let most = DeviceBounds::MOST_PERMISSIVE;
@@ -328,9 +331,13 @@ fn the_fallback_bounds_bracket_every_real_set() {
     // the review of a zero-valued
     // output (reviewing it is the stricter answer: it takes a displayed slot).
     type Flag = (&'static str, fn(&DeviceBounds) -> bool);
-    let permissive_when_true: [Flag; 4] = [
+    let permissive_when_true: [Flag; 5] = [
         ("NU7 branch", DeviceBounds::nu7_branch),
         ("NU8 branch", DeviceBounds::nu8_branch),
+        (
+            "user address beside a declaration",
+            DeviceBounds::account_with_user_address,
+        ),
         ("change split", DeviceBounds::split_change),
         (
             "user address extension",
@@ -890,6 +897,7 @@ fn plan_with_both_extensions() -> StreamPlan {
     let mut plan = v5_plan();
     plan.orchard_actions[0].extension =
         Some(OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT));
+    plan.orchard_actions[0].declared_scope = Some(Scope::External);
     plan.orchard_actions[0].declared_user_address = Some(declared_user_address());
     let receivers = UserAddressReceivers::new(
         PaidOutputKind::Transparent,
@@ -906,6 +914,12 @@ fn plan_with_both_extensions() -> StreamPlan {
     plan
 }
 
+/// Whether the plan's Orchard action carries the user address after its
+/// declaration.
+fn paired(plan: &StreamPlan) -> bool {
+    plan.orchard_actions[0].paired_user_address().is_some()
+}
+
 fn extension_tags(plan: &StreamPlan) -> (Option<u8>, bool) {
     (
         plan.orchard_actions[0]
@@ -918,12 +932,22 @@ fn extension_tags(plan: &StreamPlan) -> (Option<u8>, bool) {
 #[test]
 fn each_app_is_sent_only_the_extensions_it_reads() {
     let cases = [
-        ((3, 9, 4), (None, false)),
-        ((3, 10, 0), (Some(OUTPUT_EXTENSION_ACCOUNT), false)),
-        ((3, 11, 0), (Some(OUTPUT_EXTENSION_ACCOUNT), true)),
-        ((3, 11, 2), (Some(OUTPUT_EXTENSION_ACCOUNT), true)),
+        ((3, 9, 4), (None, false), false),
+        ((3, 10, 0), (Some(OUTPUT_EXTENSION_ACCOUNT), false), false),
+        ((3, 11, 0), (Some(OUTPUT_EXTENSION_ACCOUNT), true), false),
+        (
+            BUILD_ONLY_RELEASE,
+            (Some(OUTPUT_EXTENSION_ACCOUNT), true),
+            false,
+        ),
+        (
+            MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS,
+            (Some(OUTPUT_EXTENSION_ACCOUNT), true),
+            true,
+        ),
+        (FIRMWARE_PIN, (Some(OUTPUT_EXTENSION_ACCOUNT), true), true),
     ];
-    for (version, expected) in cases {
+    for (version, expected, pair) in cases {
         let caps = DeviceCaps::from_version(version.0, version.1, version.2);
         let unfitted = plan_with_both_extensions();
         assert_eq!(
@@ -932,9 +956,14 @@ fn each_app_is_sent_only_the_extensions_it_reads() {
             "v{version:?} refuses what it cannot read"
         );
         let mut plan = unfitted;
-        fit_extensions_to_device(&mut plan, &caps, &caps.bounds().expect("a known version"));
+        let bounds = caps.bounds().expect("a known version");
+        fit_extensions_to_device(&mut plan, &caps, &bounds);
         assert_eq!(extension_tags(&plan), expected, "v{version:?}");
+        assert_eq!(paired(&plan), pair, "v{version:?}");
         validate_against_caps(&plan, &caps).expect("a fitted plan is accepted");
+        validate_records(&plan, &bounds).expect("a fitted plan is accepted");
+        validate_extensions_against_bounds(&plan, &caps, &bounds)
+            .expect("a fitted plan is accepted");
     }
 }
 
@@ -1009,10 +1038,12 @@ fn bounds_are_held_to_the_extensions_the_app_reads() {
     let held = permissive.for_app(&caps);
     assert!(!held.delivers_extension(OUTPUT_EXTENSION_ACCOUNT));
     assert!(!held.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS));
+    assert!(!held.delivers_account_with_user_address());
     assert_eq!(
         DeviceBounds {
             declared_accounts: permissive.declared_accounts(),
             user_address_extension: permissive.user_address_extension(),
+            account_with_user_address: permissive.account_with_user_address(),
             ..held
         },
         permissive
@@ -1031,12 +1062,16 @@ fn bounds_are_held_to_the_extensions_the_app_reads() {
             held.delivers_extension(OUTPUT_EXTENSION_USER_ADDRESS),
             caps.user_address_extension()
         );
+        assert_eq!(
+            held.delivers_account_with_user_address(),
+            caps.account_with_user_address()
+        );
     }
 }
 
 /// A declaration the app is not sent gives its place to the output's checked
 /// user address when the app is sent that tag, and to nothing when it is not;
-/// the two tags are never sent together.
+/// kept, it is sent alone to an app that does not accept the pair.
 ///
 /// No named set declares no account while sending the user address, so the
 /// set that reaches the swap is built here; the branch is defensive, for such
@@ -1071,6 +1106,128 @@ fn a_removed_declaration_gives_its_place_to_the_user_address() {
         plan.orchard_actions[0].extension(),
         Some(&OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT))
     );
+}
+
+/// An app that accepts the pair is sent the user address after the
+/// declaration; fitted again for one that does not, the user address goes
+/// back beside the declaration, off the wire.
+#[test]
+fn a_paired_user_address_follows_the_bounds_it_is_fitted_to() {
+    let caps = DeviceCaps::from_version(FIRMWARE_PIN.0, FIRMWARE_PIN.1, FIRMWARE_PIN.2);
+    let mut plan = plan_with_both_extensions();
+    fit_extensions_to_device(&mut plan, &caps, &DeviceBounds::V3_12_0);
+    assert_eq!(
+        plan.orchard_actions[0].paired_user_address(),
+        Some(&declared_user_address())
+    );
+    assert_eq!(plan.orchard_actions[0].declared_user_address, None);
+
+    fit_extensions_to_device(&mut plan, &caps, &DeviceBounds::V3_11_1);
+    assert!(!paired(&plan));
+    assert_eq!(
+        plan.orchard_actions[0].declared_user_address,
+        Some(declared_user_address())
+    );
+    assert_eq!(
+        plan.orchard_actions[0].extension(),
+        Some(&OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT))
+    );
+}
+
+/// A declared output the declared account's internal key opens is sent no
+/// user address beside its declaration, even to an app that accepts the
+/// pair: the app refuses one there.
+#[test]
+fn an_internal_declared_output_is_sent_no_paired_user_address() {
+    let caps = DeviceCaps::from_version(FIRMWARE_PIN.0, FIRMWARE_PIN.1, FIRMWARE_PIN.2);
+    let mut plan = plan_with_both_extensions();
+    plan.orchard_actions[0].declared_scope = Some(Scope::Internal);
+    fit_extensions_to_device(&mut plan, &caps, &DeviceBounds::V3_12_0);
+    assert!(!paired(&plan));
+    assert_eq!(
+        plan.orchard_actions[0].extension(),
+        Some(&OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT))
+    );
+}
+
+/// A plan with a declared output's user address paired with its declaration.
+fn plan_with_a_pair(scope: Option<Scope>) -> StreamPlan {
+    let mut plan = v5_plan();
+    plan.orchard_actions[0].extension =
+        Some(OutputExtension::DestinationAccount(SOME_DECLARED_ACCOUNT));
+    plan.orchard_actions[0].declared_scope = scope;
+    plan.orchard_actions[0].paired_user_address = Some(declared_user_address());
+    plan
+}
+
+/// The pair reaches only an app that accepts it, on an output proven to pay
+/// an external address of the declared account; anything else is refused
+/// before the first APDU.
+#[test]
+fn a_pair_is_refused_where_the_app_would_refuse_it() {
+    let pair =
+        |section, index| LimitViolation::AccountWithUserAddressUnsupported { section, index };
+    let internal =
+        |section, index| LimitViolation::UserAddressOnInternalDeclaredOutput { section, index };
+
+    let external = plan_with_a_pair(Some(Scope::External));
+    for bounds in [
+        DeviceBounds::V3_11_3,
+        DeviceBounds::V3_12_0,
+        DeviceBounds::MOST_PERMISSIVE,
+    ] {
+        validate_records(&external, &bounds).expect("this app accepts the pair");
+    }
+    for bounds in [
+        DeviceBounds::V3_10_0,
+        DeviceBounds::V3_11_1,
+        DeviceBounds::MOST_RESTRICTIVE,
+    ] {
+        assert_eq!(
+            validate_records(&external, &bounds),
+            Err(vec![pair(Section::Orchard, 0)])
+        );
+    }
+
+    for scope in [Some(Scope::Internal), None] {
+        assert_eq!(
+            validate_records(&plan_with_a_pair(scope), &DeviceBounds::V3_12_0),
+            Err(vec![internal(Section::Orchard, 0)]),
+            "{scope:?}"
+        );
+    }
+
+    // Without the declaration the user address has nothing to follow.
+    let mut undeclared = plan_with_a_pair(Some(Scope::External));
+    undeclared.orchard_actions[0].extension = None;
+    assert_eq!(
+        validate_records(&undeclared, &DeviceBounds::V3_12_0),
+        Err(vec![internal(Section::Orchard, 0)])
+    );
+
+    // The caps of an app before v3.11.3 refuse it as well, and so do the
+    // strictest bounds held to an app above the pin.
+    let before = DeviceCaps::from_version(
+        BUILD_ONLY_RELEASE.0,
+        BUILD_ONLY_RELEASE.1,
+        BUILD_ONLY_RELEASE.2,
+    );
+    assert_eq!(
+        validate_against_caps(&external, &before),
+        Err(vec![pair(Section::Orchard, 0)])
+    );
+    let pinned = DeviceCaps::from_version(FIRMWARE_PIN.0, FIRMWARE_PIN.1, FIRMWARE_PIN.2);
+    validate_against_caps(&external, &pinned).expect("the pinned app accepts the pair");
+    let above = DeviceCaps::from_version(ABOVE_PIN.0, ABOVE_PIN.1, ABOVE_PIN.2);
+    let violations =
+        validate_extensions_against_bounds(&external, &above, &DeviceBounds::MOST_RESTRICTIVE)
+            .expect_err("the strictest set sends no pair");
+    assert!(
+        violations.contains(&pair(Section::Orchard, 0)),
+        "{violations:?}"
+    );
+    validate_extensions_against_bounds(&external, &above, &DeviceBounds::MOST_PERMISSIVE)
+        .expect("the most permissive set sends the pair");
 }
 
 /// Skipping the fit for an app above the pin held to the strictest set leaves

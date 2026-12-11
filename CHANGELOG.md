@@ -43,6 +43,12 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::plan::PlanError::DeclaredAccountIsSpent`
 - `pczt_ledger::session::UserAction::CheckAccount`
 - `pczt_ledger::session::SessionError::DeclaredAccountOutOfRange`
+- `pczt_ledger::limits::DeviceBounds::{V3_11_3, account_with_user_address}`
+- `pczt_ledger::limits::DeviceCaps::account_with_user_address`
+- `pczt_ledger::limits::LimitViolation::{AccountWithUserAddressUnsupported,
+  UserAddressOnInternalDeclaredOutput}`
+- `pczt_ledger::apdu::encode::ShieldedActionRecord::paired_user_address`
+- `pczt_ledger::viewing::OtherAccountNote`
 
 ### Changed
 - MSRV: 1.88 -> 1.91.
@@ -68,17 +74,17 @@ and this library adheres to Rust's notion of
   the Revision 0 addresses the device produces, so it rejects such an address
   as an unsupported revision.
 - The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.12.0. `DeviceBounds::for_caps`
-  now returns `V3_10_0` for v3.10.0 and v3.11.0, `V3_11_1` for v3.11.1, v3.11.2 and v3.11.3, and
-  `V3_12_0` for v3.12.0, where it returned `None` before; v3.9.5, v3.10.1 and anything above
+  now returns `V3_10_0` for v3.10.0 and v3.11.0, `V3_11_1` for v3.11.1 and v3.11.2, `V3_11_3` for
+  v3.11.3, and `V3_12_0` for v3.12.0, where it returned `None` before; v3.9.5, v3.10.1 and anything above
   v3.12.0 still return `None`.
 - A PCZT on the NU8 consensus branch is refused before the first APDU with
   `LimitViolation::BranchIdUnsupportedByDevice` for an app before v3.12.0 and under
   `DeviceBounds::MOST_RESTRICTIVE`, and accepted by a v3.12.0 app and under
   `DeviceBounds::MOST_PERMISSIVE`.
 - `DeviceBounds::MOST_PERMISSIVE` now splits change (`change_outputs` 5) under the retained-output
-  budget (`retained_shielded_outputs` 6), accepts NU7 and NU8, declares up to four accounts and
-  does not count zero-valued outputs against its budgets, but does count them as outputs on the
-  review.
+  budget (`retained_shielded_outputs` 6), accepts NU7 and NU8, declares up to four accounts, sends
+  a user address beside a declaration, and does not count zero-valued outputs against its budgets,
+  but does count them as outputs on the review.
   `DeviceBounds::MOST_RESTRICTIVE` gains the retained-output budget, and `validate_plan` under it no
   longer counts a zero-valued output as an output on the review when it refuses an empty review
   (`NoReviewableOutputs`) or reveals change (`TooManyRevealedChangeOutputs`).
@@ -98,11 +104,15 @@ and this library adheres to Rust's notion of
   (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
   displayed, nonzero output that is not declared to another account is sent as the user address
   output extension, on a shielded output only when the plan is built with the account's viewing
-  keys, which rule out change. A declared output carries its declaration instead, and its user
-  address only when a session removes the declaration for an app that reads the user address. A
-  session removes the user address for an app older than v3.11.0, and for a version above the pin
-  held to a set without `DeviceBounds::user_address_extension` (`MOST_RESTRICTIVE`).
-  `validate_against_caps` refuses an extension the app does not read.
+  keys, which rule out change. A declared output carries its declaration first; when it pays an
+  external address of the declared account, its user address follows the declaration for an app
+  from v3.11.3, and for an older app takes the declaration's place only when a session removes the
+  declaration for an app that reads the user address. A session removes the user address for an
+  app older than v3.11.0, and for a version above the pin held to a set without
+  `DeviceBounds::user_address_extension` (`MOST_RESTRICTIVE`), and sends no user address beside a
+  declaration under a set without `DeviceBounds::account_with_user_address`.
+  `validate_against_caps` refuses an extension the app does not read, and a user address beside a
+  declaration for an app older than v3.11.3.
 - With `AccountViewingKeys::with_other_accounts`, a nonzero shielded output that is not change and
   opens under one of the listed accounts is sent with the destination-account output extension to
   an app from v3.10.0, which shows it as that account; `validate_plan` refuses more distinct

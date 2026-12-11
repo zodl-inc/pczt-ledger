@@ -35,6 +35,7 @@ use alloc::{
 use ff::PrimeField;
 use orchard::{
     bundle::BundleVersion,
+    keys::Scope,
     pczt::{UnsupportedBundleVersion, VerifyError},
 };
 use pczt::{
@@ -1854,15 +1855,16 @@ struct BundleRecords {
 const ZIP32_ACCOUNT_COMPONENT: usize = 2;
 
 /// The first of the seed's other accounts whose keys open the action's
-/// output, with the output's memo.
+/// output, with the note they open.
 fn declared_account(
     keys: &crate::viewing::AccountViewingKeys,
     action: &orchard::pczt::Action,
     bundle_version: BundleVersion,
-) -> Result<Option<(zip32::AccountId, [u8; crate::viewing::MEMO_SIZE])>, UnsupportedBundleVersion> {
+) -> Result<Option<(zip32::AccountId, crate::viewing::OtherAccountNote)>, UnsupportedBundleVersion>
+{
     for other in keys.other_accounts() {
-        if let Some(memo) = other.opens(action, bundle_version)? {
-            return Ok(Some((other.account(), memo)));
+        if let Some(note) = other.opens(action, bundle_version)? {
+            return Ok(Some((other.account(), note)));
         }
     }
     Ok(None)
@@ -2239,6 +2241,7 @@ fn convert_bundle(
         };
         let mut shown = false;
         let mut extension = None;
+        let mut declared_scope = None;
         let mut declared_user_address = None;
         if is_change {
             // Change gets no screen, and the device runs no further trial.
@@ -2247,7 +2250,7 @@ fn convert_bundle(
             if value == 0 {
                 out.zero_valued_change.push((section, index));
             }
-        } else if let Some((account, memo)) = declared {
+        } else if let Some((account, note)) = declared {
             let index_of = u32::from(account);
             // `own_account_path` refuses the account being spent.
             if zip32_derivation
@@ -2276,12 +2279,18 @@ fn convert_bundle(
             // and keeps the memo, like any displayed output.
             out.displayed_outputs += 1;
             out.displayed_memos
-                .push((section, index, memo_display(&memo)));
+                .push((section, index, memo_display(note.memo())));
             extension = Some(OutputExtension::DestinationAccount(index_of));
-            // The app refuses both tags on one output
-            // (`parse_output_extensions`), so the declaration takes the
-            // address's place, which it gives back to an app it does not reach.
-            declared_user_address = user_address.take();
+            declared_scope = Some(note.scope());
+            // The declaration goes first. Its user address is kept beside it,
+            // for `fit_extensions_to_device` to send after it to an app that
+            // accepts both, or in its place to one the declaration does not
+            // reach. Only for an external address: no user enters an internal
+            // one, and the app refuses a user address on an output paying one
+            // (`recognize_own_account_output`).
+            declared_user_address = user_address
+                .take()
+                .filter(|_| note.scope() == Scope::External);
         } else {
             // `transpose` rather than a flatten: the two comparisons below
             // read `None` (no keys were supplied) apart from `Some(None)`
@@ -2337,7 +2346,9 @@ fn convert_bundle(
                     .filter(|_| shown)
                     .map(OutputExtension::UserAddress)
             }),
+            declared_scope,
             declared_user_address,
+            paired_user_address: None,
         });
     }
 
