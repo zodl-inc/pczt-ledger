@@ -35,10 +35,10 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use pczt::{
     roles::{
-        signer::{Signer, SpendAuthSignature},
-        updater::Updater,
+        signer::{self, Signer, SpendAuthSignature},
+        updater::{TransparentError, Updater},
     },
-    Pczt,
+    ExtractError, Pczt,
 };
 
 use crate::apdu::decode::SPEND_AUTH_SIG_LEN;
@@ -130,6 +130,12 @@ impl DeviceSignatures {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyError {
+    /// librustzcash refused the PCZT's transaction-wide invariants
+    /// ([`pczt::ValidationError`]). A PCZT obtained from `pczt::Pczt::parse`
+    /// or a librustzcash role already satisfies them, so this is reachable
+    /// only for one that the Signer role's stricter checks refuse, such as a
+    /// spend that still carries its dummy spending key.
+    InvalidPczt(pczt::ValidationError),
     /// A transparent signature was shorter than the smallest possible DER
     /// header.
     DerTooShort {
@@ -220,6 +226,9 @@ pub enum ApplyError {
 impl core::fmt::Display for ApplyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            ApplyError::InvalidPczt(inner) => {
+                write!(f, "the PCZT is not a valid transaction: {inner}")
+            }
             ApplyError::DerTooShort { got } => write!(
                 f,
                 "a transparent signature of {got} byte(s) is shorter than the smallest possible \
@@ -289,6 +298,7 @@ impl core::error::Error for ApplyError {
             #[cfg(feature = "std")]
             ApplyError::DerInvalid(source) => Some(source),
             ApplyError::TransparentSignature { source, .. } => Some(source.as_ref()),
+            ApplyError::InvalidPczt(inner) => Some(inner),
             _ => None,
         }
     }
@@ -428,8 +438,9 @@ pub fn normalize_ledger_der(bytes: &[u8]) -> Result<secp256k1::ecdsa::Signature,
 /// # Errors
 ///
 /// [`ApplyError::MissingInputDerivation`] for an input that carries no
-/// `bip32_derivation`, and [`ApplyError::Updater`] when the `pczt` Updater role
-/// refuses the PCZT.
+/// `bip32_derivation`, [`ApplyError::InvalidPczt`] when the `pczt` Updater
+/// role refuses the PCZT as invalid, and [`ApplyError::Updater`] when it
+/// refuses it otherwise.
 pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
     if pczt.transparent().inputs().is_empty() {
         return Ok(pczt);
@@ -441,6 +452,7 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
     let mut precondition: Option<ApplyError> = None;
 
     let updated = Updater::new(pczt)
+        .map_err(ApplyError::InvalidPczt)?
         .update_transparent_with(|mut updater| {
             let pubkeys: Vec<Vec<[u8; 33]>> = updater
                 .bundle()
@@ -464,7 +476,10 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
             }
             Ok(())
         })
-        .map_err(|e| ApplyError::Updater(format!("hash160 preimage: {e:?}")))?;
+        .map_err(|e| match e {
+            TransparentError::InvalidPczt(inner) => ApplyError::InvalidPczt(inner),
+            other => ApplyError::Updater(format!("hash160 preimage: {other:?}")),
+        })?;
 
     match precondition {
         Some(e) => Err(e),
@@ -478,9 +493,17 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
 /// [`Signer::apply_orchard_spend_auth_signature`], so the Orchard and Ironwood
 /// bundles are addressed by the same call with no chance of crossing them.
 ///
+/// The PCZT's global proprietary fields are returned unchanged. This crate is
+/// built without librustzcash's `pq-key-request` feature, so it never answers
+/// a post-quantum key request the PCZT carries, and any answers already in it
+/// stay as they were. A wallet must not treat such an answer in a PCZT this
+/// function returns as coming from the Ledger.
+///
 /// # Errors
 ///
-/// As [`stamp_hash160_preimages`], plus
+/// As [`stamp_hash160_preimages`], plus [`ApplyError::InvalidPczt`] when the
+/// `pczt` Signer role refuses the PCZT's validity or signer-key checks (for
+/// example a spend that still carries its dummy spending key),
 /// [`ApplyError::TransparentSignature`] — naming the input — around everything
 /// [`normalize_ledger_der`] refuses, and [`ApplyError::Signer`] when the
 /// `pczt` Signer role rejects a signature: one that does not verify against
@@ -492,7 +515,10 @@ pub fn apply_device_signatures(
 ) -> Result<Pczt, ApplyError> {
     let pczt = stamp_hash160_preimages(pczt)?;
 
-    let mut signer = Signer::new(pczt).map_err(|e| ApplyError::Signer(format!("new: {e:?}")))?;
+    let mut signer = Signer::new(pczt).map_err(|e| match e {
+        signer::Error::Extract(ExtractError::InvalidPczt(inner)) => ApplyError::InvalidPczt(inner),
+        other => ApplyError::Signer(format!("new: {other:?}")),
+    })?;
 
     for (index, sig) in &signatures.orchard {
         signer
