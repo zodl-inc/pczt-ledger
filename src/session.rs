@@ -179,8 +179,11 @@ pub struct SessionParams {
     /// host cannot tell from a padding dummy without the key and which that
     /// app displays, against a budget the host counted without it. An app
     /// from v3.11.1 settles every zero-valued output by its commitment alone,
-    /// as a dummy, so such an output costs it nothing. Nothing is ever signed
-    /// in any of the refused cases.
+    /// as a dummy, and never shows it: with the key such an output is refused
+    /// for that app
+    /// ([`crate::limits::LimitViolation::ZeroValuedOutputNotReviewed`]), and
+    /// without it the output is streamed and signed unreviewed. Nothing is
+    /// ever signed in any of the refused cases.
     pub(crate) viewing_keys: Option<AccountViewingKeys>,
     /// Which bounds an app version this crate has not been checked against is
     /// held to, if such a device is to be accepted at all.

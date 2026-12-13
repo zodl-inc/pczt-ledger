@@ -992,8 +992,10 @@ pub struct Plan {
     /// is a dummy, never decrypted and never shown
     /// ([`crate::limits::DeviceBounds::zero_valued_outputs_reviewed`]), so
     /// [`validate_plan`] takes them out of the displayed count and the memo
-    /// budget for such an app. Empty for a plan built without viewing keys,
-    /// which cannot open them.
+    /// budget for such an app, and refuses each of them as an output that
+    /// would go unreviewed
+    /// ([`crate::limits::LimitViolation::ZeroValuedOutputNotReviewed`]).
+    /// Empty for a plan built without viewing keys, which cannot open them.
     pub(crate) zero_valued_displayed: Vec<(Section, usize)>,
     /// The zero-valued outputs among [`Self::shielded_change_outputs`]: those
     /// the account's internal IVK opens, as `(section, index)`.
@@ -1092,7 +1094,9 @@ impl Plan {
 
     /// The zero-valued outputs counted in [`Self::displayed_shielded_outputs`],
     /// as `(section, index)`: displayed by an app up to v3.11.0 and never by a
-    /// later one.
+    /// later one, for which [`validate_plan`] refuses each of them
+    /// ([`crate::limits::LimitViolation::ZeroValuedOutputNotReviewed`]).
+    /// Empty for a plan built without viewing keys.
     pub fn zero_valued_displayed_outputs(&self) -> &[(Section, usize)] {
         &self.zero_valued_displayed
     }
@@ -1148,7 +1152,9 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
 /// in the [`crate::apdu::encode::StreamPlan`] the device is sent; the memo
 /// retention budget and, on an app before v3.9.4, any memo the review would
 /// hash, for a plan built with viewing keys; a review with no output on it,
-/// likewise with keys; a consensus branch the app does not know; the device's
+/// likewise with keys; a zero-valued output the account's keys open on an app
+/// that does not review zero-valued outputs, likewise with keys; a consensus
+/// branch the app does not know; the device's
 /// change-output limit, whose
 /// shielded half is likewise counted from the PCZT and whose transparent half
 /// is read off the records; and the unmarked twin of a change output, which
@@ -1161,6 +1167,7 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
 /// [`LimitViolation::MemoRetentionBudgetExceeded`],
 /// [`LimitViolation::HashedMemoUnsupported`],
 /// [`LimitViolation::NoReviewableOutputs`],
+/// [`LimitViolation::ZeroValuedOutputNotReviewed`],
 /// [`LimitViolation::BranchIdUnsupportedByDevice`],
 /// [`LimitViolation::TooManyChangeOutputs`] and
 /// [`LimitViolation::UnmarkedChangeOutput`].
@@ -1169,6 +1176,16 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         Ok(()) => Vec::new(),
         Err(violations) => violations,
     };
+
+    // An app from v3.11.1 settles a zero-valued output as a dummy before any
+    // decryption, so one the account's external OVK opens — a note the wallet
+    // wrote, not padding — would be signed unseen, memo and all. See
+    // `LimitViolation::ZeroValuedOutputNotReviewed`.
+    if !bounds.zero_valued_outputs_fill_review {
+        out.extend(plan.zero_valued_displayed.iter().map(|&(section, index)| {
+            LimitViolation::ZeroValuedOutputNotReviewed { section, index }
+        }));
+    }
 
     // An app from v3.11.1 never decrypts a zero-valued output, so the ones the
     // OVK opens are not on its review and the ones the internal IVK opens are

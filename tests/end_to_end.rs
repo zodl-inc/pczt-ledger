@@ -1567,8 +1567,15 @@ fn synthetic_note(
     value: u64,
     version: NoteVersion,
 ) -> (Note, MerklePath, orchard::Anchor) {
-    let recipient = fvk.address_at(0u32, Scope::External);
+    synthetic_note_to(fvk.address_at(0u32, Scope::External), value, version)
+}
 
+/// [`synthetic_note`], paying `recipient`.
+fn synthetic_note_to(
+    recipient: orchard::Address,
+    value: u64,
+    version: NoteVersion,
+) -> (Note, MerklePath, orchard::Anchor) {
     let mut rho_bytes = [0u8; 32];
     rho_bytes[0] = 1;
     let rho = Option::<Rho>::from(Rho::from_bytes(&rho_bytes)).expect("valid rho");
@@ -4612,8 +4619,19 @@ fn a_zero_valued_output_under_the_accounts_ovk_claims_a_display_slot() {
             }
         )],
     );
-    validate_for_ledger_with_keys(&memo_only, &DeviceBounds::V3_11_1, Some(&keys))
-        .expect("an app from v3.11.1 shows the four nonzero outputs alone");
+    // An app from v3.11.1 shows the four nonzero outputs alone, and would sign
+    // the fifth unseen, so it is refused there.
+    let violations = validate_for_ledger_with_keys(&memo_only, &DeviceBounds::V3_11_1, Some(&keys))
+        .expect_err("an app from v3.11.1 does not show the zero-valued output");
+    assert_eq!(
+        violations,
+        vec![LedgerViolation::Limit(
+            LimitViolation::ZeroValuedOutputNotReviewed {
+                section: Section::Orchard,
+                index: zero_valued,
+            }
+        )],
+    );
 
     // No OVK: the device cannot open it, the dummy check passes, no slot.
     let unrecoverable = fixture_v5_four_recipients_plus_zero_valued(None).pczt();
@@ -10236,6 +10254,10 @@ mod destination_account_extension {
     /// only nonzero outputs is this crate's rule; the app checks a declared
     /// account before any dummy classification and would accept the
     /// declaration on an output that opens under that account.
+    ///
+    /// The account's external OVK opens it, so an app from v3.11.1 would sign
+    /// it unseen, and the session refuses it there; an app up to v3.11.0
+    /// reviews it through the OVK, undeclared.
     #[test]
     fn a_zero_valued_output_to_a_listed_account_is_not_declared() {
         let fixture = fixture_paying_values(
@@ -10245,19 +10267,35 @@ mod destination_account_extension {
             ],
             source_ovk(),
         );
-        let mut session = new_session(
-            &fixture,
-            PINNED_APP,
-            keys_with(vec![other_account(OTHER_ACCOUNT)]),
-        )
-        .expect("accepted");
+        let keys = || keys_with(vec![other_account(OTHER_ACCOUNT)]);
+        let zero_valued = fixture
+            .pczt()
+            .orchard()
+            .actions()
+            .iter()
+            .position(|a| a.output().value() == &Some(0))
+            .expect("one action pays nothing");
+        let err = new_session(&fixture, PINNED_APP, keys())
+            .expect_err("the pinned app would not show the zero-valued output");
+        assert_eq!(
+            violations(&err),
+            vec![LedgerViolation::Limit(
+                LimitViolation::ZeroValuedOutputNotReviewed {
+                    section: Section::Orchard,
+                    index: zero_valued,
+                }
+            )]
+        );
+
+        let mut session = new_session(&fixture, ACCOUNT_APP, keys()).expect("accepted");
         assert!(session
             .plan()
             .stream()
             .orchard_actions()
             .iter()
             .all(|a| a.extension().is_none()));
-        let mut device = pinned_device();
+        let mut device = FakeDevice::new();
+        device.version = ACCOUNT_APP;
         drive_until_ins(&mut session, &mut device, Ins::PcztSignTransparent.code());
         assert!(declared_accounts(device.wire()).is_empty());
     }
@@ -10878,5 +10916,303 @@ mod destination_account_extension {
                 account: account_id(OTHER_ACCOUNT)
             }]
         );
+    }
+}
+
+/// Zero-valued shielded outputs on an app that does not review them: one the
+/// account's external OVK opens is refused before the first APDU, and the
+/// zero-valued outputs ordinary transactions carry — padding, and the outputs
+/// a cross-address-restricted bundle pairs with each spend — are not.
+mod zero_valued_outputs {
+    use std::str::FromStr;
+
+    use zcash_protocol::memo::Memo;
+
+    use super::*;
+
+    /// The pinned app, which settles every zero-valued output as a dummy.
+    const PINNED_APP: (u8, u8, u8) = (3, 12, 0);
+    /// The last app that reviews a zero-valued output the account's external
+    /// OVK opens: the one before `MIN_VERSION_ZERO_VALUE_DUMMIES`.
+    const LAST_REVIEWING_APP: (u8, u8, u8) = (3, 11, 0);
+    /// The value of the transparent coin the fixtures spend.
+    const INPUT_VALUE: u64 = 1_000_000;
+    /// The value of the Orchard note [`fixture_orchard_change_note_to_ironwood`]
+    /// spends.
+    const SPENT_NOTE_VALUE: u64 = 1_000_000;
+    /// What the fixtures pay their external recipient.
+    const RECIPIENT_VALUE: u64 = 100_000;
+    /// The diversifier index of the zero-valued output's external address,
+    /// apart from the recipient's at index 0.
+    const MEMO_ADDRESS_INDEX: u32 = 1;
+    /// The text memo the zero-valued output carries.
+    const MEMO_TEXT: &str = "deposit reference 0001";
+    /// The ZIP 317 logical actions of a transparent input paying into an
+    /// Ironwood bundle of two actions.
+    const TRANSPARENT_TO_IRONWOOD_ACTIONS: usize = 3;
+    /// The ZIP 317 logical actions of
+    /// [`fixture_orchard_change_note_to_ironwood`]: two Orchard actions, the
+    /// spend's and its padding, and two Ironwood ones.
+    const ORCHARD_TO_IRONWOOD_ACTIONS: usize = 4;
+
+    fn caps_of(version: (u8, u8, u8)) -> DeviceCaps {
+        DeviceCaps::from_version(version.0, version.1, version.2)
+    }
+
+    /// The ZIP 317 fee for `logical_actions` logical actions, never fewer
+    /// than the grace actions, at the fixtures' target height.
+    fn fee(logical_actions: usize) -> u64 {
+        let marginal_fee = zip317::marginal_fee(&v6_network(), TARGET_HEIGHT.into());
+        let actions = u64::try_from(logical_actions.max(zip317::GRACE_ACTIONS)).expect("small");
+        marginal_fee.into_u64() * actions
+    }
+
+    /// A V6 builder for a transaction with an Ironwood bundle and, when an
+    /// Orchard anchor is given, an Orchard one.
+    fn v6_builder(orchard_anchor: Option<orchard::Anchor>) -> Builder<LocalNetwork, ()> {
+        Builder::new(
+            v6_network(),
+            TARGET_HEIGHT.into(),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor,
+                ironwood_anchor: Some(orchard::Anchor::empty_tree()),
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        )
+    }
+
+    fn transparent_fixture(build: impl FnOnce(&mut Builder<LocalNetwork, ()>)) -> Fixture {
+        let params = v6_network();
+        let t = transparent_keys(&params);
+        let (sk, _) = orchard_keys();
+        let mut builder = v6_builder(None);
+        builder
+            .add_transparent_p2pkh_input(
+                t.pubkey,
+                OutPoint::new([1u8; 32], 1),
+                TxOut::new(
+                    Zatoshis::const_from_u64(INPUT_VALUE),
+                    t.address.script().into(),
+                ),
+            )
+            .expect("transparent input");
+        build(&mut builder);
+        let parts = builder
+            .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+            .expect("build_for_pczt");
+        Fixture {
+            bytes: finish_fixture(parts, Some(t.pubkey.serialize())),
+            orchard_ask: SpendAuthorizingKey::from(&sk),
+            transparent_sk: Some(t.sk),
+            change_pubkey: t.change_pubkey.serialize(),
+            change_output_index: None,
+        }
+    }
+
+    /// V6, transparent input → one Ironwood recipient, plus a **zero-valued**
+    /// Ironwood output carrying a text memo to another external address,
+    /// encrypted under the account's external OVK.
+    fn fixture_zero_valued_output_with_memo() -> Fixture {
+        let (_, fvk) = orchard_keys();
+        let memo = MemoBytes::from(Memo::from_str(MEMO_TEXT).expect("a short text memo"));
+        transparent_fixture(|builder| {
+            builder
+                .add_ironwood_output::<zip317::FeeRule>(
+                    Some(fvk.to_ovk(Scope::External)),
+                    fvk.address_at(0u32, Scope::External),
+                    Zatoshis::const_from_u64(INPUT_VALUE - fee(TRANSPARENT_TO_IRONWOOD_ACTIONS)),
+                    MemoBytes::empty(),
+                )
+                .expect("ironwood recipient");
+            builder
+                .add_ironwood_output::<zip317::FeeRule>(
+                    Some(fvk.to_ovk(Scope::External)),
+                    fvk.address_at(MEMO_ADDRESS_INDEX, Scope::External),
+                    Zatoshis::ZERO,
+                    memo,
+                )
+                .expect("zero-valued ironwood output");
+        })
+    }
+
+    /// V6, transparent input → one Ironwood output to the account's internal
+    /// address: shielding.
+    fn fixture_shielding() -> Fixture {
+        let (_, fvk) = orchard_keys();
+        transparent_fixture(|builder| {
+            builder
+                .add_ironwood_output::<zip317::FeeRule>(
+                    Some(fvk.to_ovk(Scope::Internal)),
+                    fvk.address_at(0u32, Scope::Internal),
+                    // The bundle is padded to two actions.
+                    Zatoshis::const_from_u64(INPUT_VALUE - fee(TRANSPARENT_TO_IRONWOOD_ACTIONS)),
+                    MemoBytes::empty(),
+                )
+                .expect("ironwood shielding output");
+        })
+    }
+
+    /// V6, a real Orchard spend of a note to the account's **internal**
+    /// address → one Ironwood recipient and Ironwood change.
+    ///
+    /// A V6 Orchard bundle is under the cross-address restriction, so the
+    /// builder pairs the spend with a zero-valued output to the spent note's
+    /// own address, and for an internal-scope spend that output's ciphertext
+    /// opens under the account's internal IVK: zero-valued change.
+    fn fixture_orchard_change_note_to_ironwood() -> Fixture {
+        let params = v6_network();
+        let t = transparent_keys(&params);
+        let (sk, fvk) = orchard_keys();
+        let (note, merkle_path, anchor) = synthetic_note_to(
+            fvk.address_at(0u32, Scope::Internal),
+            SPENT_NOTE_VALUE,
+            NoteVersion::V2,
+        );
+        let mut builder = v6_builder(Some(anchor));
+        builder
+            .add_orchard_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path)
+            .expect("orchard spend");
+        builder
+            .add_ironwood_output::<zip317::FeeRule>(
+                Some(fvk.to_ovk(Scope::External)),
+                fvk.address_at(0u32, Scope::External),
+                Zatoshis::const_from_u64(RECIPIENT_VALUE),
+                MemoBytes::empty(),
+            )
+            .expect("ironwood recipient");
+        builder
+            .add_ironwood_output::<zip317::FeeRule>(
+                Some(fvk.to_ovk(Scope::Internal)),
+                fvk.address_at(0u32, Scope::Internal),
+                Zatoshis::const_from_u64(
+                    SPENT_NOTE_VALUE - RECIPIENT_VALUE - fee(ORCHARD_TO_IRONWOOD_ACTIONS),
+                ),
+                MemoBytes::empty(),
+            )
+            .expect("ironwood change");
+        let parts = builder
+            .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+            .expect("build_for_pczt");
+        Fixture {
+            bytes: finish_fixture(parts, None),
+            orchard_ask: SpendAuthorizingKey::from(&sk),
+            transparent_sk: None,
+            change_pubkey: t.change_pubkey.serialize(),
+            change_output_index: None,
+        }
+    }
+
+    /// The index of the zero-valued Ironwood action whose output pays
+    /// `address`.
+    fn zero_valued_action_to(pczt: &Pczt, address: orchard::Address) -> usize {
+        let recipient = address.to_raw_address_bytes();
+        pczt.ironwood()
+            .actions()
+            .iter()
+            .position(|a| {
+                a.output().value() == &Some(0) && a.output().recipient() == &Some(recipient)
+            })
+            .expect("the fixture pays the address nothing")
+    }
+
+    /// A zero-valued Ironwood output with a memo, which the account's external
+    /// OVK opens, is refused before the first APDU on the pinned app, which
+    /// would sign it without showing it or its memo. An app that reviews
+    /// zero-valued outputs is streamed it and counts it on the review.
+    #[test]
+    fn a_zero_valued_output_with_a_memo_is_refused_where_it_would_go_unreviewed() {
+        let fixture = fixture_zero_valued_output_with_memo();
+        let pczt = fixture.pczt();
+        let index = zero_valued_action_to(
+            &pczt,
+            orchard_keys()
+                .1
+                .address_at(MEMO_ADDRESS_INDEX, Scope::External),
+        );
+        let refusal = LedgerViolation::Limit(LimitViolation::ZeroValuedOutputNotReviewed {
+            section: Section::Ironwood,
+            index,
+        });
+
+        let err = LedgerSignSession::new(
+            &fixture.bytes,
+            caps_of(PINNED_APP),
+            fixture.params_with_keys(None, canned_viewing_keys()),
+        )
+        .expect_err("the session refuses it before any APDU is queued");
+        assert_eq!(err, SessionError::Validation(vec![refusal.clone()]));
+        assert_eq!(
+            validate_for_ledger_with_keys(
+                &pczt,
+                &DeviceBounds::V3_12_0,
+                Some(&canned_viewing_keys())
+            )
+            .expect_err("refused"),
+            vec![refusal]
+        );
+
+        let plan = LedgerSignSession::new(
+            &fixture.bytes,
+            caps_of(LAST_REVIEWING_APP),
+            fixture.params_with_keys(None, canned_viewing_keys()),
+        )
+        .expect("an app up to v3.11.0 shows the output and its memo")
+        .plan()
+        .clone();
+        assert!(caps_of(LAST_REVIEWING_APP)
+            .bounds()
+            .expect("a known version")
+            .zero_valued_outputs_reviewed());
+        assert_eq!(plan.displayed_shielded_outputs(), 2);
+        assert_eq!(
+            plan.zero_valued_displayed_outputs(),
+            &[(Section::Ironwood, index)]
+        );
+
+        // Without the keys it cannot be told from padding: the residual
+        // `LimitViolation::ZeroValuedOutputNotReviewed` documents.
+        LedgerSignSession::new(&fixture.bytes, caps_of(PINNED_APP), fixture.params(None))
+            .expect("blind, the output is indistinguishable from padding");
+    }
+
+    /// The zero-valued outputs ordinary transactions carry pass on the
+    /// pinned app with the account's keys: an Ironwood send with change, an
+    /// Ironwood spend beside an Orchard bundle of padding, shielding, and an
+    /// Orchard change note spent into Ironwood, whose paired zero-valued
+    /// output opens under the internal IVK.
+    #[test]
+    fn ordinary_transactions_pass_on_the_pinned_app() {
+        let migration = fixture_orchard_change_note_to_ironwood();
+        let plan =
+            build_plan_with_keys(&migration.pczt(), Some(&canned_viewing_keys())).expect("plans");
+        assert_eq!(
+            plan.shielded_change_outputs(),
+            Some(2),
+            "the Orchard spend's paired output and the Ironwood change"
+        );
+        assert!(plan.zero_valued_displayed_outputs().is_empty());
+
+        for (name, fixture) in [
+            (
+                "ironwood send with change",
+                fixture_v6_ironwood_with_change(),
+            ),
+            ("ironwood spend", fixture_v6_ironwood_spend()),
+            (
+                "ironwood spend beside orchard padding",
+                fixture_v6_ironwood_spend_with_orchard_padding(),
+            ),
+            ("shielding", fixture_shielding()),
+            ("orchard change note into ironwood", migration),
+        ] {
+            LedgerSignSession::new(
+                &fixture.bytes,
+                caps_of(PINNED_APP),
+                fixture.params_with_keys(None, canned_viewing_keys()),
+            )
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        }
     }
 }
