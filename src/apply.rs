@@ -493,11 +493,17 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
 /// [`Signer::apply_orchard_spend_auth_signature`], so the Orchard and Ironwood
 /// bundles are addressed by the same call with no chance of crossing them.
 ///
-/// The PCZT's global proprietary fields are returned unchanged. This crate is
-/// built without librustzcash's `pq-key-request` feature, so it never answers
-/// a post-quantum key request the PCZT carries, and any answers already in it
-/// stay as they were. A wallet must not treat such an answer in a PCZT this
-/// function returns as coming from the Ledger.
+/// This crate never writes an answer to a post-quantum key request the PCZT
+/// carries (librustzcash's `pq-key-request` extension, kept in the PCZT's
+/// global proprietary fields). What happens to answers already in the PCZT
+/// depends on the whole build, not on this crate, because Cargo enables a
+/// dependency's features for every crate that links it:
+/// - without `pczt/pq-key-request` anywhere in the build, the `pczt` Signer
+///   role returns the answers it received;
+/// - with it, the Signer role removes every answer when it takes the PCZT.
+///
+/// Either way, no answer in the PCZT this function returns comes from the
+/// Ledger, and a wallet must not treat one as such.
 ///
 /// # Errors
 ///
