@@ -115,7 +115,10 @@ impl GlobalFields {
     /// Mirrors `parse_global` in the device's `src/parser/pczt/common.rs`,
     /// which accepts only the two `(tx_version, version_group_id)` pairs
     /// [`TxFormat`] names; anything else is
-    /// [`PlanError::UnsupportedTxVersion`].
+    /// [`PlanError::UnsupportedTxVersion`]. Version 7
+    /// ([ZIP 248](https://zips.z.cash/zip-0248)) is the format that carries
+    /// post-quantum transparent inputs and outputs, which no Ledger Zcash app
+    /// can show or sign, so it is refused before anything reaches the device.
     ///
     /// # Errors
     ///
@@ -137,7 +140,15 @@ impl GlobalFields {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PlanError {
+    /// librustzcash refused the PCZT's transaction-wide invariants
+    /// ([`pczt::ValidationError`]); unreachable for a PCZT obtained from
+    /// `pczt::Pczt::parse` or a librustzcash role, which validate.
+    InvalidPczt(pczt::ValidationError),
     /// `tx_version` / `version_group_id` are not a V5 or V6 pair.
+    ///
+    /// Version 7 ([ZIP 248](https://zips.z.cash/zip-0248)) carries
+    /// post-quantum transparent inputs and outputs, which no Ledger Zcash app
+    /// can show or sign, so it is refused before anything reaches the device.
     UnsupportedTxVersion {
         /// The transaction version.
         tx_version: u32,
@@ -500,6 +511,9 @@ pub enum PlanError {
 impl core::fmt::Display for PlanError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            PlanError::InvalidPczt(inner) => {
+                write!(f, "the PCZT is not a valid transaction: {inner}")
+            }
             PlanError::UnsupportedTxVersion {
                 tx_version,
                 version_group_id,
@@ -681,7 +695,14 @@ impl core::fmt::Display for PlanError {
     }
 }
 
-impl core::error::Error for PlanError {}
+impl core::error::Error for PlanError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            PlanError::InvalidPczt(inner) => Some(inner),
+            _ => None,
+        }
+    }
+}
 
 /// How the device renders one displayed shielded output's memo, which is
 /// what its memo retention budget is counted over.
@@ -1233,8 +1254,9 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 ///
 /// # Errors
 ///
-/// Every [`PlanError`]: [`PlanError::SaplingPresent`] for a Sapling bundle;
-/// what [`read_global`], [`GlobalFields::format`] and [`check_branch_id`]
+/// Every [`PlanError`]: [`PlanError::InvalidPczt`] when the `pczt` Verifier
+/// role refuses the PCZT as invalid; [`PlanError::SaplingPresent`] for a
+/// Sapling bundle; what [`read_global`], [`GlobalFields::format`] and [`check_branch_id`]
 /// refuse in the `Global`; [`PlanError::TransparentParse`],
 /// [`PlanError::OrchardParse`] and [`PlanError::IronwoodParse`] when an
 /// upstream parser refuses a bundle; [`PlanError::IronwoodOnV5`] for Ironwood
@@ -1313,6 +1335,7 @@ pub fn build_plan_with_keys(
     // the `reserve_exact` discipline below covers this crate's own buffers
     // only.
     let verifier = Verifier::new(pczt.clone())
+        .map_err(PlanError::InvalidPczt)?
         .with_transparent::<PlanError, _>(|bundle| {
             for (index, input) in bundle.inputs().iter().enumerate() {
                 if input.required_time_lock_time().is_some()

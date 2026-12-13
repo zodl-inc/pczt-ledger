@@ -10,6 +10,9 @@ and this library adheres to Rust's notion of
 ### Added
 - `pczt_ledger::limits::BranchSupport`.
 - `pczt_ledger::limits::DeviceBounds::branch_support`.
+- `pczt_ledger::plan::PlanError::InvalidPczt`
+- `pczt_ledger::shape::ShapeError::InvalidPczt`
+- `pczt_ledger::apply::ApplyError::InvalidPczt`
 
 ### Changed
 - MSRV: 1.88 -> 1.91.
@@ -23,15 +26,15 @@ and this library adheres to Rust's notion of
   is `BranchSupport::RefusedAtHeader` on every known app version.
 - Dependencies move to the pre-release generation of the librustzcash crates on
   `main`: `pczt` 0.10.0-pre.0 -> 0.10, `zcash_protocol` 0.11.0-pre.0 ->
-  0.12.0-pre.1, `zcash_transparent` 0.11.0-pre.0 -> 0.13.0-pre.0,
-  `zcash_address` 0.14.0-pre.0 -> 0.15.0-pre.0, `zcash_encoding` 0.5 ->
-  0.6.0-pre.0 and `orchard` 0.16 -> =0.17.0-pre.0. New dependency:
-  `zcash_keys` 0.18.0-pre.0, which now provides the transparent account keys
-  that were in `zcash_transparent::keys`. For the tests, `zcash_primitives`
-  0.31.0-pre.0 -> 0.32.0-pre.0 and `sapling-crypto` 0.9 -> =0.10.0-pre.0.
+  0.12.0-pre.1, `zcash_transparent` 0.11.0-pre.0 -> 0.13.0-pre.1,
+  `zcash_address` 0.14.0-pre.0 -> 0.15.0-pre.1, `zcash_encoding` 0.5 -> 0.6 and
+  `orchard` 0.16 -> =0.17.0-pre.0. New dependency: `zcash_keys` 0.18.0-pre.1,
+  which now provides the transparent account keys that were in
+  `zcash_transparent::keys`. For the tests, `zcash_primitives` 0.31.0-pre.0 ->
+  0.32.0-pre.1 and `sapling-crypto` 0.9 -> =0.10.0-pre.0.
   `zcash_script` moves to 0.7.0-pre.0 through `zcash_transparent`. Until a
   `pczt` built on this generation is published, every librustzcash crate is
-  resolved from one librustzcash revision (`5cb957bc`) through
+  resolved from one librustzcash revision (`e7a3eb01`) through
   `[patch.crates-io]`, which is removed then. Types from these crates in this
   crate's API, such as `zcash_protocol::consensus::BranchId` and
   `zcash_address::unified::Address`, are the new versions'. The bytes sent to
@@ -52,6 +55,15 @@ and this library adheres to Rust's notion of
   the device sent it. Both were refused before, with
   `PairingError::UnifiedAddress` and `PairingError::UnifiedViewingKey`. The
   pinned app sends lowercase.
+- `pczt::Pczt::parse` now refuses a PCZT with a transaction version before 5
+  (`pczt::ParseError::UnsupportedTxVersion`, ahead of `PlanError::UnsupportedTxVersion`), two
+  transparent inputs that spend the same outpoint, and reserved `tx_modifiable` bits (both
+  `pczt::ParseError::InvalidPczt`). `LedgerSignSession::new` reports each as
+  `SessionError::Parse`.
+- `apply::apply_device_signatures` now returns `ApplyError::InvalidPczt` where it returned
+  `ApplyError::Signer` when the `pczt` Signer role refuses the PCZT as invalid, such as a spend
+  that still carries its dummy spending key. Every other Signer refusal is still
+  `ApplyError::Signer`.
 
 ## [0.1.0-pre.0] - 2026-10-02
 
