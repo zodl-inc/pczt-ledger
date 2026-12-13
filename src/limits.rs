@@ -305,7 +305,9 @@ pub struct DeviceBounds {
     /// Whether the zero-valued outputs the account's keys open count as
     /// outputs on the review, for the checks that ask whether the review holds
     /// anything ([`LimitViolation::NoReviewableOutputs`]) or anything external
-    /// ([`LimitViolation::TooManyRevealedChangeOutputs`]).
+    /// ([`LimitViolation::TooManyRevealedChangeOutputs`]), and whether such an
+    /// output can be reviewed at all
+    /// ([`LimitViolation::ZeroValuedOutputNotReviewed`]).
     ///
     /// The same as [`DeviceBounds::zero_valued_outputs_reviewed`] on the set of
     /// every app version. The two differ only on the sets that stand for every
@@ -427,8 +429,9 @@ impl DeviceBounds {
     }
 
     /// Whether a zero-valued shielded output the account's keys open counts
-    /// as an output on the review, for [`LimitViolation::NoReviewableOutputs`]
-    /// and [`LimitViolation::TooManyRevealedChangeOutputs`]. The same as
+    /// as an output on the review, for [`LimitViolation::NoReviewableOutputs`],
+    /// [`LimitViolation::TooManyRevealedChangeOutputs`] and
+    /// [`LimitViolation::ZeroValuedOutputNotReviewed`]. The same as
     /// [`DeviceBounds::zero_valued_outputs_reviewed`] on the set of every app
     /// version; `false` on [`DeviceBounds::MOST_RESTRICTIVE`] and `true` on
     /// [`DeviceBounds::MOST_PERMISSIVE`].
@@ -1677,6 +1680,32 @@ pub enum LimitViolation {
     /// streamed and the device decides. Only a degenerate or tampered PCZT
     /// has this shape; no wallet builds one to spend.
     NoReviewableOutputs,
+    /// A zero-valued shielded output that the account's external OVK opens
+    /// and its internal IVK does not, under bounds on which such an output is
+    /// not on the review ([`DeviceBounds::zero_valued_outputs_fill_review`]).
+    ///
+    /// From v3.11.1 the app settles every zero-valued output that declares no
+    /// account as a dummy by its note commitment alone, before any decryption
+    /// (`recognize_undeclared_orchard_output`,
+    /// `recognize_undeclared_ironwood_output`,
+    /// `validate_current_ironwood_dummy_output`), so it neither shows the
+    /// output nor its memo, and signs. The OVK opening it is what tells it from
+    /// a padding dummy, which no key of the account opens and which passes:
+    /// it is a note the wallet wrote, paying an address the user is not shown.
+    /// It is refused whatever its memo, since the output itself goes
+    /// unreviewed.
+    ///
+    /// A zero-valued output the internal IVK opens is change, which no app
+    /// shows whatever its value, and is not refused. Raised only for a plan
+    /// built with the account's viewing keys: without them such an output
+    /// cannot be told from a padding dummy
+    /// ([`crate::plan::Plan::zero_valued_displayed_outputs`]).
+    ZeroValuedOutputNotReviewed {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
     /// The connected app is too old for the Ironwood pool.
     IronwoodUnsupported {
         /// The version reported by the device.
@@ -2034,6 +2063,12 @@ impl core::fmt::Display for LimitViolation {
                  and every shielded output is padding the account's keys do not open, so its whole \
                  value would go to the fee; the device refuses it after the whole transaction has \
                  been streamed"
+            ),
+            LimitViolation::ZeroValuedOutputNotReviewed { section, index } => write!(
+                f,
+                "{section} {index} sends 0 ZEC to an address the account's keys open, and the \
+                 connected app does not show zero-valued outputs, so the output and any memo it \
+                 carries would be signed without being reviewed"
             ),
             LimitViolation::IronwoodUnsupported { version, required } => write!(
                 f,

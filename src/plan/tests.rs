@@ -358,7 +358,7 @@ fn a_split_sets_transparent_change_count_holds_no_shielded_change() {
 /// A long text memo on a zero-valued output fills the memo budget of an app
 /// up to v3.11.0, leaving none for the next displayed memo; an app from
 /// v3.11.1 never decrypts the zero-valued output and keeps the whole budget
-/// for the next one.
+/// for the next one, and the output is refused there as unreviewed alone.
 #[test]
 fn a_zero_valued_outputs_memo_spends_the_budget_only_up_to_v3_11_0() {
     let plan = crate::plan::Plan {
@@ -385,7 +385,14 @@ fn a_zero_valued_outputs_memo_spends_the_budget_only_up_to_v3_11_0() {
             max: MAX_RETAINED_MEMO_BYTES,
         }]
     );
-    assert_eq!(validate_plan(&plan, &DeviceBounds::V3_11_1), Ok(()));
+    assert_eq!(
+        validate_plan(&plan, &DeviceBounds::V3_11_1).unwrap_err(),
+        vec![LimitViolation::ZeroValuedOutputNotReviewed {
+            section: Section::Orchard,
+            index: 0,
+        }]
+    );
+    assert_eq!(validate_plan(&plan, &DeviceBounds::MOST_PERMISSIVE), Ok(()));
 }
 
 /// From v3.10.0 shielded change may be split up to the bound beside one
@@ -486,7 +493,7 @@ fn a_self_transfer_reveals_its_change_within_the_displayed_budget() {
 
 /// A zero-valued output the OVK opens takes a displayed slot and its memo a
 /// share of the budget up to v3.11.0, and neither from v3.11.1, which never
-/// decrypts it.
+/// decrypts it and is refused it as unreviewed instead.
 #[test]
 fn zero_valued_outputs_leave_the_review_from_v3_11_1() {
     let five_shown = crate::plan::Plan {
@@ -494,7 +501,17 @@ fn zero_valued_outputs_leave_the_review_from_v3_11_1() {
         displayed_memos: Some(vec![(Section::Orchard, 0, MemoDisplay::Hashed)]),
         ..plan_with_shielded_counts(MAX_DISPLAYED_SHIELDED_OUTPUTS + 1, 0)
     };
-    assert_eq!(validate_plan(&five_shown, &DeviceBounds::V3_11_1), Ok(()));
+    assert_eq!(
+        validate_plan(&five_shown, &DeviceBounds::V3_11_1).unwrap_err(),
+        vec![LimitViolation::ZeroValuedOutputNotReviewed {
+            section: Section::Orchard,
+            index: 0,
+        }]
+    );
+    assert_eq!(
+        validate_plan(&five_shown, &DeviceBounds::MOST_PERMISSIVE),
+        Ok(())
+    );
     let errs = validate_plan(&five_shown, &DeviceBounds::V3_10_0).unwrap_err();
     assert!(
         errs.contains(&LimitViolation::TooManyDisplayedShieldedOutputs {
@@ -581,10 +598,14 @@ fn a_zero_valued_output_fills_the_review_only_up_to_v3_11_0() {
         validate_plan(&alone, &DeviceBounds::MOST_PERMISSIVE),
         Ok(())
     );
+    let unreviewed = LimitViolation::ZeroValuedOutputNotReviewed {
+        section: Section::Orchard,
+        index: 0,
+    };
     for bounds in [DeviceBounds::V3_11_1, DeviceBounds::MOST_RESTRICTIVE] {
         assert_eq!(
             validate_plan(&alone, &bounds).unwrap_err(),
-            vec![LimitViolation::NoReviewableOutputs]
+            vec![unreviewed.clone(), LimitViolation::NoReviewableOutputs]
         );
     }
 
@@ -603,10 +624,98 @@ fn a_zero_valued_output_fills_the_review_only_up_to_v3_11_0() {
     );
     assert_eq!(
         validate_plan(&beside_change, &DeviceBounds::V3_11_1).unwrap_err(),
-        vec![revealed.clone()]
+        vec![unreviewed, revealed.clone()]
     );
     let errs = validate_plan(&beside_change, &DeviceBounds::MOST_RESTRICTIVE).unwrap_err();
     assert!(errs.contains(&revealed), "{errs:?}");
+}
+
+/// Every bounds set this crate knows, the two fallback sets included.
+const EVERY_SET: [DeviceBounds; 9] = [
+    DeviceBounds::V3_9_2,
+    DeviceBounds::V3_9_3,
+    DeviceBounds::V3_9_4,
+    DeviceBounds::V3_10_0,
+    DeviceBounds::V3_11_1,
+    DeviceBounds::V3_11_3,
+    DeviceBounds::V3_12_0,
+    DeviceBounds::MOST_RESTRICTIVE,
+    DeviceBounds::MOST_PERMISSIVE,
+];
+
+/// A zero-valued output the account's external OVK opens, beside a nonzero
+/// recipient, is refused exactly where zero-valued outputs are not on the
+/// review: on every set from v3.11.1 and on the restrictive set, whatever its
+/// memo. The same plan with the output as padding, which no key opens, or as
+/// zero-valued change, is refused nowhere.
+#[test]
+fn a_zero_valued_output_the_ovk_opens_is_refused_where_none_is_reviewed() {
+    for memo in [MemoDisplay::Empty, MemoDisplay::Text(1)] {
+        let opened = crate::plan::Plan {
+            zero_valued_displayed: vec![(Section::Ironwood, 1)],
+            displayed_memos: Some(vec![
+                (Section::Ironwood, 0, MemoDisplay::Empty),
+                (Section::Ironwood, 1, memo),
+            ]),
+            ..plan_with_shielded_counts(2, 0)
+        };
+        for bounds in EVERY_SET {
+            let verdict = validate_plan(&opened, &bounds);
+            if bounds.zero_valued_outputs_fill_review() {
+                assert_eq!(verdict, Ok(()), "{memo:?} {bounds:?}");
+            } else {
+                assert_eq!(
+                    verdict.unwrap_err(),
+                    vec![LimitViolation::ZeroValuedOutputNotReviewed {
+                        section: Section::Ironwood,
+                        index: 1,
+                    }],
+                    "{memo:?} {bounds:?}"
+                );
+            }
+        }
+    }
+    for bounds in [
+        DeviceBounds::V3_11_1,
+        DeviceBounds::V3_11_3,
+        DeviceBounds::V3_12_0,
+        DeviceBounds::MOST_RESTRICTIVE,
+    ] {
+        assert!(!bounds.zero_valued_outputs_fill_review(), "{bounds:?}");
+    }
+
+    let padding = crate::plan::Plan {
+        displayed_memos: Some(vec![(Section::Ironwood, 0, MemoDisplay::Empty)]),
+        ..plan_with_shielded_counts(1, 0)
+    };
+    let zero_valued_change = crate::plan::Plan {
+        displayed_memos: Some(vec![(Section::Ironwood, 0, MemoDisplay::Empty)]),
+        zero_valued_change: vec![(Section::Ironwood, 1)],
+        ..plan_with_shielded_counts(1, 1)
+    };
+    for bounds in EVERY_SET {
+        assert_eq!(validate_plan(&padding, &bounds), Ok(()), "{bounds:?}");
+        assert_eq!(
+            validate_plan(&zero_valued_change, &bounds),
+            Ok(()),
+            "{bounds:?}"
+        );
+    }
+}
+
+/// The refusal names the output and says what the user would miss.
+#[test]
+fn an_unreviewed_zero_valued_output_is_described_for_a_human() {
+    let shown = LimitViolation::ZeroValuedOutputNotReviewed {
+        section: Section::Ironwood,
+        index: 3,
+    }
+    .to_string();
+    assert!(
+        shown.starts_with("Ironwood action 3 sends 0 ZEC"),
+        "{shown}"
+    );
+    assert!(shown.contains("any memo it carries"), "{shown}");
 }
 
 /// A transparent output paying a third party: no derivation, and a script no

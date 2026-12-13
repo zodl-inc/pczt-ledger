@@ -18,6 +18,7 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::limits::{MIN_VERSION_ACCOUNT_WITH_USER_ADDRESS, MIN_VERSION_NU7, MIN_VERSION_NU8}`
 - `pczt_ledger::limits::DeviceCaps::branch_support`
 - `pczt_ledger::limits::LimitViolation::OrchardPoolClosedToDeposits`
+- `pczt_ledger::limits::LimitViolation::ZeroValuedOutputNotReviewed`
 - `pczt_ledger::limits::DeviceBounds::{retained_shielded_outputs, declared_accounts,
   user_address_extension, zero_valued_outputs_reviewed, zero_valued_outputs_fill_review,
   split_change}`
@@ -55,6 +56,11 @@ and this library adheres to Rust's notion of
 
 ### Changed
 - MSRV: 1.88 -> 1.91.
+- A zero-valued shielded output the account's external OVK opens, on an app
+  that does not review zero-valued outputs (from v3.11.1, and under
+  `DeviceBounds::MOST_RESTRICTIVE`), is now refused with
+  `LimitViolation::ZeroValuedOutputNotReviewed`, with or without a memo
+  (previously skipped from the review). Requires the account's viewing keys.
 - `pczt_ledger::limits::DeviceBounds::nu7_branch() -> bool` is replaced by
   `DeviceBounds::branch_support(BranchId::Nu7) -> BranchSupport`: `true` is
   `BranchSupport::Accepted` and `false` is `BranchSupport::RefusedAtHeader`.
