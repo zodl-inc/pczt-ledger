@@ -71,7 +71,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType},
-    constants::{V4_TX_VERSION, V4_VERSION_GROUP_ID},
+    constants::{V4_TX_VERSION, V4_VERSION_GROUP_ID, V7_TX_VERSION, V7_VERSION_GROUP_ID},
     local_consensus::LocalNetwork,
     memo::MemoBytes,
     value::Zatoshis,
@@ -7906,6 +7906,40 @@ fn a_pre_v5_transaction_version_is_refused_when_the_pczt_is_read() {
         Pczt::parse(&patched.serialize()),
         Err(pczt::ParseError::UnsupportedTxVersion(V4_TX_VERSION))
     ));
+}
+
+/// A V7 transaction (ZIP 248), the format that carries post-quantum transparent
+/// inputs and outputs, is refused by `build_plan`, by `preflight` and by
+/// `LedgerSignSession::new_from_pczt`: no Ledger Zcash app can show or sign it,
+/// so nothing reaches the device.
+#[test]
+fn a_v7_transaction_is_refused_before_any_apdu() {
+    let pczt = Creator::new_v7(
+        BranchId::Nu8,
+        BlockHeight::from_u32(TARGET_HEIGHT),
+        FIXTURE_COIN_TYPE,
+    )
+    .expect("a V7 creator for a branch that supports V7")
+    .build()
+    .expect("an empty V7 PCZT builds in memory");
+    let refusal = PlanError::UnsupportedTxVersion {
+        tx_version: V7_TX_VERSION,
+        version_group_id: V7_VERSION_GROUP_ID,
+    };
+    let params = SessionParams::new(Network::Test, fake_device_identity(), account());
+
+    assert_eq!(build_plan(&pczt).expect_err("V7 is refused"), refusal);
+
+    let preflight_err =
+        pczt_ledger::session::preflight(&pczt, caps(), &params).expect_err("preflight refuses V7");
+    let Err(session_err) = LedgerSignSession::new_from_pczt(pczt, caps(), params) else {
+        panic!("a session is never built for V7");
+    };
+    assert_eq!(preflight_err, session_err);
+    assert_eq!(
+        preflight_err,
+        SessionError::Validation(vec![LedgerViolation::Plan(refusal)])
+    );
 }
 
 /// A PCZT that breaks a transaction-wide invariant is refused when it is read,
