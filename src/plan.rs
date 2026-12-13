@@ -115,7 +115,10 @@ impl GlobalFields {
     /// Mirrors `parse_global` in the device's `src/parser/pczt/common.rs`,
     /// which accepts only the two `(tx_version, version_group_id)` pairs
     /// [`TxFormat`] names; anything else is
-    /// [`PlanError::UnsupportedTxVersion`].
+    /// [`PlanError::UnsupportedTxVersion`]. Version 7
+    /// ([ZIP 248](https://zips.z.cash/zip-0248)) is the format that carries
+    /// post-quantum transparent inputs and outputs, which no Ledger Zcash app
+    /// can show or sign, so it is refused before anything reaches the device.
     ///
     /// # Errors
     ///
@@ -142,6 +145,10 @@ pub enum PlanError {
     /// `pczt::Pczt::parse` or a librustzcash role, which validate.
     InvalidPczt(pczt::ValidationError),
     /// `tx_version` / `version_group_id` are not a V5 or V6 pair.
+    ///
+    /// Version 7 ([ZIP 248](https://zips.z.cash/zip-0248)) carries
+    /// post-quantum transparent inputs and outputs, which no Ledger Zcash app
+    /// can show or sign, so it is refused before anything reaches the device.
     UnsupportedTxVersion {
         /// The transaction version.
         tx_version: u32,
