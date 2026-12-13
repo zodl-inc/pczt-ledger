@@ -35,7 +35,10 @@ use alloc::{
     vec::Vec,
 };
 
-use pczt::{roles::updater::Updater, Pczt};
+use pczt::{
+    roles::updater::{TransparentError, Updater},
+    Pczt,
+};
 use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 use zip32::AccountId;
 
@@ -772,7 +775,7 @@ pub fn shape_for_device(pczt: Pczt, params: &ShapeParams) -> Result<Shaped, Shap
                     Ok(())
                 })
             })
-            .map_err(|e| ShapeError::Updater(format!("transparent change: {e:?}")))?;
+            .map_err(|e| transparent_update_error("transparent change", e))?;
     }
 
     // ---- 5. check the encoding version -------------------------------------
@@ -857,6 +860,15 @@ fn survey_pool(
     }
 }
 
+/// Maps a transparent Updater refusal to a [`ShapeError`], keeping an
+/// invalid PCZT typed so shape and apply report it alike.
+fn transparent_update_error(context: &str, error: TransparentError) -> ShapeError {
+    match error {
+        TransparentError::InvalidPczt(inner) => ShapeError::InvalidPczt(inner),
+        other => ShapeError::Updater(format!("{context}: {other:?}")),
+    }
+}
+
 /// Checks the fingerprints on the transparent records' `bip32_derivation`s —
 /// the inputs' signing-key locators, and any change output the PCZT arrived
 /// with — against the agreed one, and hands the Updater back.
@@ -888,7 +900,7 @@ fn survey_transparent(
             }
             Ok(())
         })
-        .map_err(|e| ShapeError::Updater(format!("transparent survey: {e:?}")))?;
+        .map_err(|e| transparent_update_error("transparent survey", e))?;
 
     match violation {
         Some(e) => Err(e),
