@@ -1,6 +1,10 @@
+use core::error::Error;
+
 use crate::apdu::encode::*;
+use crate::apply::ApplyError;
 use crate::limits::*;
-use crate::plan::validate_plan;
+use crate::plan::{validate_plan, PlanError};
+use crate::shape::ShapeError;
 use crate::test_support::{p2pkh_script, transparent_derivation, v5_plan};
 
 /// Two transparent change outputs are refused with no viewing key at all: the
@@ -237,5 +241,33 @@ fn memos_are_classified_the_way_the_device_renders_them() {
         memo_display(&memo),
         MemoDisplay::Hashed,
         "the empty tag followed by anything nonzero is not an empty memo"
+    );
+}
+
+/// Each layer's refusal of an invalid PCZT names the upstream validation
+/// failure it carries, and exposes it as its `source`.
+#[test]
+fn invalid_pczt_errors_name_the_validation_failure() {
+    let failure = pczt::ValidationError::RepeatedOutpoint;
+    let named = failure.to_string();
+
+    let plan = PlanError::InvalidPczt(failure.clone());
+    let shape = ShapeError::InvalidPczt(failure.clone());
+    let apply = ApplyError::InvalidPczt(failure.clone());
+
+    assert!(plan.to_string().contains(&named), "{plan}");
+    assert!(shape.to_string().contains(&named), "{shape}");
+    assert!(apply.to_string().contains(&named), "{apply}");
+    assert_eq!(
+        plan.source().map(ToString::to_string).as_deref(),
+        Some(named.as_str())
+    );
+    assert_eq!(
+        shape.source().map(ToString::to_string).as_deref(),
+        Some(named.as_str())
+    );
+    assert_eq!(
+        apply.source().map(ToString::to_string).as_deref(),
+        Some(named.as_str())
     );
 }

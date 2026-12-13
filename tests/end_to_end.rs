@@ -71,6 +71,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType},
+    constants::{V4_TX_VERSION, V4_VERSION_GROUP_ID},
     local_consensus::LocalNetwork,
     memo::MemoBytes,
     value::Zatoshis,
@@ -262,6 +263,7 @@ fn fixture_change_index() -> u32 {
 fn orchard_fingerprints(pczt: Pczt) -> Vec<Option<[u8; 32]>> {
     let mut out = Vec::new();
     Updater::new(pczt)
+        .expect("a valid PCZT")
         .update_orchard_with(|updater| {
             out = updater
                 .bundle()
@@ -286,6 +288,7 @@ fn orchard_fingerprints(pczt: Pczt) -> Vec<Option<[u8; 32]>> {
 fn transparent_output_fingerprint(pczt: Pczt, index: usize) -> Option<[u8; 32]> {
     let mut out = None;
     Updater::new(pczt)
+        .expect("a valid PCZT")
         .update_transparent_with(|updater| {
             out = updater.bundle().outputs()[index]
                 .bip32_derivation()
@@ -397,6 +400,7 @@ fn redact_signer_view_full(pczt: Pczt) -> Pczt {
     }
 
     Redactor::new(pczt)
+        .expect("a valid PCZT")
         .redact_orchard_with(redact)
         .redact_ironwood_with(redact)
         .finish()
@@ -417,6 +421,7 @@ fn stamp_transparent_input_derivations(pczt: Pczt, pubkey: [u8; 33]) -> Pczt {
     ];
 
     Updater::new(pczt)
+        .expect("a valid PCZT")
         .update_transparent_with(|mut updater| {
             let count = updater.bundle().inputs().len();
             for index in 0..count {
@@ -807,6 +812,7 @@ fn fixture_v5_orchard_spend_two_transparent_change() -> Fixture {
     let derivation = zcash_transparent::pczt::Bip32Derivation::parse(SEED_FINGERPRINT, path)
         .expect("valid derivation");
     let stamped = Updater::new(Pczt::parse(&bytes).expect("parses"))
+        .expect("a valid PCZT")
         .update_transparent_with(|mut updater| {
             updater.update_output_with(1, |mut output| {
                 output.set_bip32_derivation(second_pubkey.serialize(), derivation);
@@ -2847,6 +2853,7 @@ fn shaping_rejects_non_uniform_derivation_paths() {
     // Stamp action 0 with a *different* account than the session will use.
     let foreign = vec![32 | HARDENED, FIXTURE_COIN_TYPE | HARDENED, 7 | HARDENED];
     let pczt = Updater::new(fixture.pczt())
+        .expect("a valid PCZT")
         .update_orchard_with(|mut updater| {
             let derivation = orchard::pczt::Zip32Derivation::parse(SEED_FINGERPRINT, foreign)
                 .expect("valid derivation");
@@ -2888,6 +2895,7 @@ fn shaping_rejects_non_uniform_seed_fingerprints() {
     // An Orchard spend with no transparent input, so the only fingerprints in
     // the PCZT are the two stamped here.
     let pczt = Updater::new(fixture_v5_orchard_spend().pczt())
+        .expect("a valid PCZT")
         .update_orchard_with(|mut u| {
             for (index, fingerprint) in [(0, [0x11u8; 32]), (1, [0x22u8; 32])] {
                 let derivation = orchard::pczt::Zip32Derivation::parse(fingerprint, path.clone())
@@ -3010,6 +3018,7 @@ fn shaping_rejects_a_non_uniform_ironwood_derivation_path() {
     let fixture = fixture_v6_ironwood();
     let foreign = vec![32 | HARDENED, FIXTURE_COIN_TYPE | HARDENED, 7 | HARDENED];
     let pczt = Updater::new(fixture.pczt())
+        .expect("a valid PCZT")
         .update_ironwood_with(|mut updater| {
             let derivation = orchard::pczt::Zip32Derivation::parse(SEED_FINGERPRINT, foreign)
                 .expect("valid derivation");
@@ -3142,6 +3151,7 @@ fn a_pczt_without_spend_fvk_is_refused_before_the_first_apdu() {
     assert!(!real_spends.is_empty(), "the fixture has a real spend");
 
     let stripped = Redactor::new(fixture.pczt())
+        .expect("a valid PCZT")
         .redact_orchard_with(|mut r| r.redact_actions(|mut a| a.clear_spend_fvk()))
         .finish();
 
@@ -4328,6 +4338,7 @@ fn output_recovery_uses_the_domain_of_the_bundle_version() {
     let mut opened = 0;
     let mut opened_in_the_other_pool = 0;
     Verifier::new(fixture_v5_orchard_spend().pczt())
+        .expect("a valid PCZT")
         .with_orchard::<(), _>(|bundle| {
             let bundle_version = *bundle.bundle_version();
             for action in bundle.actions() {
@@ -4358,6 +4369,7 @@ fn output_recovery_uses_the_domain_of_the_bundle_version() {
     let mut opened = 0;
     let mut opened_in_the_other_pool = 0;
     Verifier::new(fixture_v6_ironwood_with_change().pczt())
+        .expect("a valid PCZT")
         .with_ironwood::<(), _>(|bundle| {
             let bundle_version = *bundle.bundle_version();
             for action in bundle.actions() {
@@ -5517,6 +5529,7 @@ fn every_transparent_input_is_signed_at_its_own_index() {
     let signed = Pczt::parse(outcome.pczt_with_sigs()).expect("parses");
     let mut signatures = 0usize;
     Verifier::new(signed)
+        .expect("a valid PCZT")
         .with_transparent::<(), _>(|bundle| {
             assert_eq!(bundle.inputs().len(), 2);
             for input in bundle.inputs() {
@@ -5774,6 +5787,7 @@ fn a_foreign_coin_type_in_an_input_path_is_refused_before_streaming() {
 /// `TransparentDerivationCount` long before the account is looked at.
 fn restamp_transparent_input_path(pczt: Pczt, path: Vec<u32>) -> Pczt {
     Updater::new(pczt)
+        .expect("a valid PCZT")
         .update_transparent_with(|mut updater| {
             let keys: Vec<[u8; 33]> = updater
                 .bundle()
@@ -5823,6 +5837,7 @@ fn stamp_transparent_output_path(
     path: Vec<u32>,
 ) -> Pczt {
     Updater::new(pczt)
+        .expect("a valid PCZT")
         .update_transparent_with(|mut updater| {
             let derivation =
                 zcash_transparent::pczt::Bip32Derivation::parse(SEED_FINGERPRINT, path)
@@ -6028,6 +6043,7 @@ fn a_pump_step_redacts_the_packet_in_debug() {
     // The record keeps `alpha` to itself; the PCZT's parsed view has it.
     let mut alpha = [0u8; 32];
     Verifier::new(session.shaped_pczt().clone())
+        .expect("a valid PCZT")
         .with_orchard::<(), _>(|bundle| {
             alpha =
                 ff::PrimeField::to_repr(&bundle.actions()[index].spend().alpha().expect("alpha"));
@@ -6767,6 +6783,7 @@ fn applying_signatures_stamps_the_hash160_preimages() {
     // `hash160_preimages` and `partial_signatures`.
     let mut checked = 0usize;
     Verifier::new(signed)
+        .expect("a valid PCZT")
         .with_transparent::<(), _>(|bundle| {
             for input in bundle.inputs() {
                 let pubkey = *input
@@ -7025,6 +7042,7 @@ fn assert_wire_matches(name: &str, wire: &Wire, pczt: &Pczt, plan: &pczt_ledger:
     // The derivations, through the parsed view — the only place the
     // fingerprint and path are readable.
     let verifier = Verifier::new(pczt.clone())
+        .expect("a valid PCZT")
         .with_transparent::<(), _>(|bundle| {
             for (i, input) in bundle.inputs().iter().enumerate() {
                 assert_eq!(
@@ -7322,6 +7340,7 @@ fn a_transparent_record_with_other_than_one_derivation_is_refused() {
     ];
     let stamp_twice = |pczt: Pczt, on_output: bool| {
         Updater::new(pczt)
+            .expect("a valid PCZT")
             .update_transparent_with(|mut updater| {
                 for pubkey in [[0x02u8; 33], [0x03u8; 33]] {
                     let derivation = zcash_transparent::pczt::Bip32Derivation::parse(
@@ -7443,22 +7462,46 @@ fn a_required_lock_time_on_an_input_is_refused() {
     }
 }
 
-/// A transaction version before V5 is refused by the plan itself, before the
-/// device would.
+/// A transaction version before V5 is refused when the PCZT is read: librustzcash
+/// rejects it in `Pczt::parse`, before pczt-ledger's own
+/// `PlanError::UnsupportedTxVersion` check, which stays as a backstop.
 #[test]
-fn a_pre_v5_transaction_version_is_refused() {
-    const V4_VERSION_GROUP_ID: u32 = 0x892F_2085;
-    let pczt = patch_json(fixture_v5_transparent_only_with(None).pczt(), |v| {
-        v["global"]["tx_version"] = serde_json::json!(4);
-        v["global"]["version_group_id"] = serde_json::json!(V4_VERSION_GROUP_ID);
-    });
-    assert_eq!(
-        build_plan(&pczt).expect_err("refused"),
-        PlanError::UnsupportedTxVersion {
-            tx_version: 4,
-            version_group_id: V4_VERSION_GROUP_ID,
-        }
-    );
+fn a_pre_v5_transaction_version_is_refused_when_the_pczt_is_read() {
+    let v2 = pczt::v2::Pczt::try_from(fixture_v5_transparent_only_with(None).pczt())
+        .expect("encodes as PCZT v2");
+    let mut value = serde_json::to_value(&v2).expect("a PCZT without transparent maps is JSON");
+    value["global"]["tx_version"] = serde_json::json!(V4_TX_VERSION);
+    value["global"]["version_group_id"] = serde_json::json!(V4_VERSION_GROUP_ID);
+    let patched: pczt::v2::Pczt = serde_json::from_value(value).expect("the patched form parses");
+
+    assert!(matches!(
+        Pczt::parse(&patched.serialize()),
+        Err(pczt::ParseError::UnsupportedTxVersion(V4_TX_VERSION))
+    ));
+}
+
+/// A PCZT that breaks a transaction-wide invariant is refused when it is read,
+/// so no role, and no pczt-ledger layer above one, ever holds it: the
+/// `InvalidPczt` variants of `PlanError`, `ShapeError` and `ApplyError` are the
+/// typed fallback for a role constructor that reports the same failure.
+#[test]
+fn a_repeated_transparent_outpoint_is_refused_when_the_pczt_is_read() {
+    let v2 = pczt::v2::Pczt::try_from(fixture_v5_transparent_only_with(None).pczt())
+        .expect("encodes as PCZT v2");
+    let mut value = serde_json::to_value(&v2).expect("a PCZT without transparent maps is JSON");
+    let inputs = value["transparent"]["inputs"]
+        .as_array_mut()
+        .expect("the transparent bundle has inputs");
+    let first = inputs[0].clone();
+    inputs.push(first);
+    let patched: pczt::v2::Pczt = serde_json::from_value(value).expect("the patched form parses");
+
+    assert!(matches!(
+        Pczt::parse(&patched.serialize()),
+        Err(pczt::ParseError::InvalidPczt(
+            pczt::ValidationError::RepeatedOutpoint
+        ))
+    ));
 }
 
 /// A zero-valued spend with no `spend_auth_sig` — the shape the post-NU6.3
@@ -7475,6 +7518,7 @@ fn an_unsigned_zero_valued_spend_is_refused_as_a_classification_mismatch() {
         .expect("the bundle is padded");
 
     let unsigned = Redactor::new(pczt)
+        .expect("a valid PCZT")
         .redact_orchard_with(|mut r| r.redact_action(dummy, |mut a| a.clear_spend_auth_sig()))
         .finish();
     assert_eq!(
@@ -7517,6 +7561,7 @@ fn a_pre_signed_real_spend_is_refused_as_a_classification_mismatch() {
 #[test]
 fn a_v5_bundle_without_an_anchor_is_refused_at_parse() {
     let stripped = Redactor::new(fixture_v5_orchard_spend().pczt())
+        .expect("a valid PCZT")
         .redact_orchard_with(|mut r| r.clear_anchor())
         .finish();
     let err = build_plan(&stripped).expect_err("refused");
@@ -7533,6 +7578,7 @@ fn a_v5_bundle_without_an_anchor_is_refused_at_parse() {
 #[test]
 fn a_deferred_v6_anchor_is_refused_as_missing() {
     let stripped = Redactor::new(fixture_v6_ironwood_spend().pczt())
+        .expect("a valid PCZT")
         .redact_ironwood_with(|mut r| r.clear_anchor())
         .finish();
     let err = build_plan(&stripped).expect_err("refused");
@@ -7565,6 +7611,18 @@ fn a_spend_with_its_dummy_key_is_refused() {
             section: Section::Orchard,
             index: with_dummy_sk,
         }
+    );
+}
+
+/// Applying signatures to a PCZT that still carries a dummy spending key is
+/// refused with the librustzcash validation error, not a flattened string: the
+/// `pczt` Signer role refuses such a PCZT when it is constructed.
+#[test]
+fn applying_signatures_to_a_pczt_with_a_dummy_key_names_the_validation_error() {
+    let unfinalized = Creator::build_from_parts(orchard_spend_parts().pczt_parts).expect("creator");
+    assert_eq!(
+        apply_device_signatures(unfinalized, &DeviceSignatures::default()).expect_err("refused"),
+        ApplyError::InvalidPczt(pczt::ValidationError::DummySpendKey)
     );
 }
 
@@ -7703,6 +7761,7 @@ fn a_cross_address_transfer_in_a_restricted_bundle_is_refused() {
 #[test]
 fn an_action_missing_a_wire_field_is_refused_by_name() {
     let stripped = Redactor::new(fixture_v5_orchard_spend().pczt())
+        .expect("a valid PCZT")
         .redact_orchard_with(|mut r| r.redact_action(1, |mut a| a.clear_output_value()))
         .finish();
     assert_eq!(
