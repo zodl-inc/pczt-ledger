@@ -77,7 +77,7 @@ and this library adheres to Rust's notion of
   0.32.0-pre.1 and `sapling-crypto` 0.9 -> =0.10.0-pre.0.
   `zcash_script` moves to 0.7.0-pre.0 through `zcash_transparent`. Until a
   `pczt` built on this generation is published, every librustzcash crate is
-  resolved from one librustzcash revision (`e7a3eb01`) through
+  resolved from one librustzcash revision (`d067be10`) through
   `[patch.crates-io]`, which is removed then. Types from these crates in this
   crate's API, such as `zcash_protocol::consensus::BranchId` and
   `zcash_address::unified::Address`, are the new versions'. The bytes sent to

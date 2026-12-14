@@ -70,7 +70,7 @@ use zcash_primitives::transaction::{
     fees::zip317,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, NetworkType},
+    consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade},
     constants::{V4_TX_VERSION, V4_VERSION_GROUP_ID, V7_TX_VERSION, V7_VERSION_GROUP_ID},
     local_consensus::LocalNetwork,
     memo::MemoBytes,
@@ -125,29 +125,26 @@ use pczt_ledger::{
 
 /// A regtest network stopping at NU6.2, so the builder emits V5 transactions.
 fn v5_network() -> LocalNetwork {
-    LocalNetwork {
-        overwinter: Some(BlockHeight::from_u32(1)),
-        sapling: Some(BlockHeight::from_u32(2)),
-        blossom: Some(BlockHeight::from_u32(3)),
-        heartwood: Some(BlockHeight::from_u32(4)),
-        canopy: Some(BlockHeight::from_u32(5)),
-        nu5: Some(BlockHeight::from_u32(6)),
-        nu6: Some(BlockHeight::from_u32(7)),
-        nu6_1: Some(BlockHeight::from_u32(8)),
-        nu6_2: Some(BlockHeight::from_u32(9)),
-        nu6_3: None,
-        nu7: None,
-        nu8: None,
-    }
+    LocalNetwork::new(&[
+        (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
+        (NetworkUpgrade::Sapling, BlockHeight::from_u32(2)),
+        (NetworkUpgrade::Blossom, BlockHeight::from_u32(3)),
+        (NetworkUpgrade::Heartwood, BlockHeight::from_u32(4)),
+        (NetworkUpgrade::Canopy, BlockHeight::from_u32(5)),
+        (NetworkUpgrade::Nu5, BlockHeight::from_u32(6)),
+        (NetworkUpgrade::Nu6, BlockHeight::from_u32(7)),
+        (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(8)),
+        (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(9)),
+    ])
+    .expect("the heights rise in upgrade order")
 }
 
 /// A regtest network with NU6.3 active, so the builder emits V6 transactions
 /// and the Ironwood pool exists.
 fn v6_network() -> LocalNetwork {
-    LocalNetwork {
-        nu6_3: Some(BlockHeight::from_u32(10)),
-        ..v5_network()
-    }
+    v5_network()
+        .activating_through(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(10))
+        .expect("the heights rise in upgrade order")
 }
 
 /// The coin type both regtest networks report, and therefore the one the
