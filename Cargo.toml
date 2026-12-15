@@ -1,12 +1,12 @@
 [package]
 name = "pczt_ledger"
-version = "0.1.0-pre.0"
+version = "0.1.0-pre.1"
 authors = [
     "Kris Nuttycombe <kris@electriccoin.co>",
     "John Boyd <john@coldnoise.net>",
 ]
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.91"
 # The MSRV-aware resolver: `cargo update` prefers dependency releases whose
 # `rust-version` this crate's MSRV meets, so a lockfile refresh cannot quietly
 # raise the MSRV.
@@ -105,3 +105,15 @@ sapling_crypto = { package = "sapling-crypto", version = "0.9" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Temporary: pins the librustzcash crates this graph uses, one copy of each, to
+# the revision of the NU8 backport for the 0.1.0-pre.1 maintenance release,
+# because the crates.io releases do not know NU8. Remove this block (and the
+# matching `allow-git` entry in deny.toml) once those crates are on crates.io.
+[patch.crates-io]
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "39f34953b88c54302d71ee3a1aae5140a28f3bdd" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "39f34953b88c54302d71ee3a1aae5140a28f3bdd" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "39f34953b88c54302d71ee3a1aae5140a28f3bdd" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "39f34953b88c54302d71ee3a1aae5140a28f3bdd" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "39f34953b88c54302d71ee3a1aae5140a28f3bdd" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "39f34953b88c54302d71ee3a1aae5140a28f3bdd" }

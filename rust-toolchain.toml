@@ -3,5 +3,5 @@
 # SemVer-breaking change: move it together with `rust-version` in Cargo.toml
 # and the README.
 [toolchain]
-channel = "1.88"
+channel = "1.91"
 components = ["clippy", "rustfmt"]
