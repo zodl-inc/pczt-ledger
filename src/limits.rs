@@ -821,10 +821,12 @@ pub enum LimitViolation {
         index: usize,
     },
     /// `consensus_branch_id` is a branch this crate knows and the connected
-    /// app does not: NU7 (`0x77190AD9`), on every known version. The app
-    /// refuses it at the header APDU (`BranchId::try_from` in `parse_global`,
-    /// `src/parser/pczt/common.rs`), so nothing would be signed; this pulls
-    /// the refusal before the first APDU. See [`DeviceBounds::nu7_branch`].
+    /// app does not: NU7 (`0x77190AD9`) and NU8 (`0x42E13092`), on every
+    /// known version. The app refuses it at the header APDU
+    /// (`BranchId::try_from` in `parse_global`, `src/parser/pczt/common.rs`),
+    /// so nothing would be signed; this pulls the refusal before the first
+    /// APDU. NU7 is refused per [`DeviceBounds::nu7_branch`]; NU8 is refused
+    /// under every bounds, since no app version signs it.
     BranchIdUnsupportedByDevice {
         /// The value in the PCZT.
         got: u32,
