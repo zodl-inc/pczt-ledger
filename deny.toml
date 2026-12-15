@@ -44,3 +44,7 @@ wildcards = "deny"
 # where the signing path's code comes from, and wants a review of its own.
 unknown-registry = "deny"
 unknown-git = "deny"
+# The librustzcash crates are pinned by revision to the NU8 backport for the
+# 0.1.0-pre.1 maintenance release. Remove this entry together with the
+# `[patch.crates-io]` block in Cargo.toml once those crates are on crates.io.
+allow-git = ["https://github.com/zcash/librustzcash"]
