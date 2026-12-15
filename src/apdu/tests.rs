@@ -111,6 +111,26 @@ fn groups_never_share_a_packet() {
     assert_eq!(packets[1].len(), 10);
 }
 
+/// A group's end is the packet that carries its last byte: past every
+/// packet of a group that spans several, and on the one packet of a group
+/// that is empty.
+#[test]
+fn each_group_ends_at_its_last_packet() {
+    let spanning = vec![0xAA; 2 * MAX_APDU_DATA + 1];
+    let groups = [vec![0xBB; 1], spanning, Vec::new(), vec![0xCC; 1]];
+    let (packets, ends) = pack_groups_marking_ends(&groups);
+    assert_eq!(packets, pack_groups(&groups));
+    assert_eq!(ends, vec![0, 3, 4, 5]);
+
+    let (apdus, command_ends) =
+        chunk_command_marking_ends(Ins::PcztOrchardAction, &groups, Finish::Finished);
+    assert_eq!(
+        apdus,
+        chunk_command(Ins::PcztOrchardAction, &groups, Finish::Finished)
+    );
+    assert_eq!(command_ends, ends);
+}
+
 // ---------------------------------------------------------------------------
 // Status words
 // ---------------------------------------------------------------------------

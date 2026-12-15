@@ -18,7 +18,7 @@ use crate::apdu::Ins;
 use crate::pairing::PairingError;
 use crate::session::{
     Deadline, LedgerSignSession, PumpStep, SessionError, SessionStatus, SignOutcome, Stage,
-    MAX_CMD_NOT_ACCEPTED_RETRIES,
+    UserAction, MAX_CMD_NOT_ACCEPTED_RETRIES,
 };
 use crate::transport::{Transport, TransportError};
 
@@ -116,19 +116,31 @@ impl std::error::Error for CeremonyError {
 /// # Which exchanges wait on the user
 ///
 /// The deadline for each exchange comes from
-/// [`LedgerSignSession::next_deadline`]: [`Deadline::UserReview`] from the
-/// packet carrying `P2_PCZT_FINISHED` — whose reply arrives only once the
-/// transaction review is approved or rejected — through the end of the
-/// session, since the `PCZT_SIGN_*` commands on the far side of the review may
-/// be gated on further confirmations depending on how the app is built.
+/// [`LedgerSignSession::next_deadline`], which answers [`Deadline::UserReview`]
+/// in two places:
 ///
-/// `on_review` is called once, just before the review packet goes out, so the
-/// caller can tell the user to look at the device.
+/// - each stream packet that carries the first declaration of another account
+///   of the seed, whose reply arrives only once the user allows or rejects the
+///   app's account check, mid-stream in [`Stage::Streaming`];
+/// - the packet carrying `P2_PCZT_FINISHED`, whose reply arrives only once the
+///   transaction review is approved or rejected, and every exchange after it,
+///   since the `PCZT_SIGN_*` commands on the far side of the review may be
+///   gated on further confirmations depending on how the app is built.
+///
+/// `on_user_action` is called once for each of those prompts, with
+/// [`LedgerSignSession::pending_user_action`]'s answer, just before the packet
+/// that raises it goes out, so the caller can tell the user to look at the
+/// device: [`UserAction::CheckAccount`] for each account check, then
+/// [`UserAction::ReviewTransaction`]. A `0x6901` resend of that packet is the
+/// same prompt and is not announced again. A rejection of either ends the call
+/// with [`CeremonyError::Session`] carrying
+/// [`SessionError::UserRejected`] in [`Stage::Streaming`].
 ///
 /// # Blocking
 ///
-/// From the review packet onward this call has no timeout and cannot be
-/// interrupted: every exchange runs under [`Deadline::UserReview`], which the
+/// An account check's exchange and, from the review packet onward, every
+/// exchange have no timeout and cannot be interrupted: they run under
+/// [`Deadline::UserReview`], which the
 /// crate's transports honour by blocking until the device answers or
 /// disconnects, and `transport` is borrowed for the whole call. A device that
 /// stops answering without disconnecting — a firmware fault, a hub that stops
@@ -165,19 +177,14 @@ impl std::error::Error for CeremonyError {
 /// a reply, or had already failed, with whether a fresh session is worth
 /// building; [`CeremonyError::NotResumable`] for a session left with a command
 /// outstanding by an earlier call, or one that stopped without completing.
-pub fn run_session<F: FnMut()>(
+pub fn run_session<F: FnMut(UserAction)>(
     transport: &mut dyn Transport,
     session: &mut LedgerSignSession,
-    mut on_review: F,
+    mut on_user_action: F,
 ) -> Result<(), CeremonyError> {
+    // Whether the command at the cursor is going out again after a `0x6901`.
+    let mut resending = false;
     loop {
-        // Announce the review before its packet goes out, and only once: a
-        // `0x6901` resend of the review packet is the same review, which
-        // `is_past_review` already reports.
-        if session.pending_user_action().is_some() && !session.is_past_review() {
-            on_review();
-        }
-
         // The command's bytes carry the action secrets and the reply may
         // carry an address or a key chunk; both are wiped at the end of the
         // iteration, which is what `Apdu::to_bytes` asks of its caller.
@@ -194,6 +201,16 @@ pub fn run_session<F: FnMut()>(
             }
             PumpStep::Done => break,
         });
+
+        // Announce each prompt once the command that raises it is handed out
+        // and before it goes on the wire, and only once: a `0x6901` resend of
+        // that command is the same prompt. The cursor stays on a handed-out
+        // command until its reply is processed, so the session still names it.
+        if !resending {
+            if let Some(action) = session.pending_user_action() {
+                on_user_action(action);
+            }
+        }
         let deadline = session.next_deadline();
 
         let reply = transport.exchange_with(&apdu, deadline).map_err(|source| {
@@ -213,6 +230,7 @@ pub fn run_session<F: FnMut()>(
             }
         };
 
+        resending = status == SessionStatus::RetrySameApdu;
         match status {
             SessionStatus::Complete => break,
             // A `0x6901`: `next_step` will hand out the same command again,
@@ -257,12 +275,12 @@ pub fn run_session<F: FnMut()>(
 /// Whatever [`run_session`] returns, and [`CeremonyError::Session`] wrapping
 /// what `finish` refuses, which is not restartable: by then the device has
 /// answered everything.
-pub fn sign<F: FnMut()>(
+pub fn sign<F: FnMut(UserAction)>(
     transport: &mut dyn Transport,
     mut session: LedgerSignSession,
-    on_review: F,
+    on_user_action: F,
 ) -> Result<SignOutcome, CeremonyError> {
-    run_session(transport, &mut session, on_review)?;
+    run_session(transport, &mut session, on_user_action)?;
     session.finish().map_err(|source| CeremonyError::Session {
         source,
         // `finish` runs after the device has answered everything, so there is
