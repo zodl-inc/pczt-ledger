@@ -24,17 +24,16 @@ and this library adheres to Rust's notion of
   `LimitViolation::BranchIdUnsupportedByDevice`; it used to be refused with
   `PlanError::UnknownBranchId`. `DeviceBounds::branch_support(BranchId::Nu8)`
   is `BranchSupport::RefusedAtHeader` on every known app version.
-- Dependencies move to the pre-release generation of the librustzcash crates on
-  `main`: `pczt` 0.10.0-pre.0 -> 0.10, `zcash_protocol` 0.11.0-pre.0 ->
-  0.12.0-pre.1, `zcash_transparent` 0.11.0-pre.0 -> 0.13.0-pre.1,
-  `zcash_address` 0.14.0-pre.0 -> 0.15.0-pre.1, `zcash_encoding` 0.5 -> 0.6 and
-  `orchard` 0.16 -> =0.17.0-pre.0. New dependency: `zcash_keys` 0.18.0-pre.1,
-  which now provides the transparent account keys that were in
-  `zcash_transparent::keys`. For the tests, `zcash_primitives` 0.31.0-pre.0 ->
-  0.32.0-pre.1 and `sapling-crypto` 0.9 -> =0.10.0-pre.0.
-  `zcash_script` moves to 0.7.0-pre.0 through `zcash_transparent`. Until a
-  `pczt` built on this generation is published, every librustzcash crate is
-  resolved from one librustzcash revision (`d067be10`) through
+- Dependencies move to the generation of the librustzcash crates on `main`:
+  `pczt` 0.10.0-pre.0 -> 0.10, `zcash_protocol` 0.11.0-pre.0 -> 0.12,
+  `zcash_transparent` 0.11.0-pre.0 -> 0.13, `zcash_address` 0.14.0-pre.0 ->
+  0.15, `zcash_encoding` 0.5 -> 0.6 and `orchard` 0.16 -> 0.17. New
+  dependency: `zcash_keys` 0.18, which now provides the transparent account
+  keys that were in `zcash_transparent::keys`. For the tests,
+  `zcash_primitives` 0.31.0-pre.0 -> 0.32 and `sapling-crypto` 0.9 -> 0.10.
+  `zcash_script` moves to 0.7 through `zcash_transparent`. Until a `pczt`
+  built on this generation is published, every librustzcash crate is
+  resolved from one librustzcash revision (`46dd0a78`) through
   `[patch.crates-io]`, which is removed then. Types from these crates in this
   crate's API, such as `zcash_protocol::consensus::BranchId` and
   `zcash_address::unified::Address`, are the new versions'. The bytes sent to
