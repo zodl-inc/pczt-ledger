@@ -133,6 +133,7 @@ fn v5_network() -> LocalNetwork {
         nu6_2: Some(BlockHeight::from_u32(9)),
         nu6_3: None,
         nu7: None,
+        nu8: None,
     }
 }
 
@@ -3307,6 +3308,44 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
         PlanError::CrossAddressTransferDisallowed {
             section: Section::Orchard
         },
+    );
+}
+
+/// NU8, like NU7, is a branch the extractor accepts for a v6 transaction and
+/// no known app's header parser does, so it is refused by the same
+/// `BranchIdUnsupportedByDevice` violation before any APDU is queued.
+#[test]
+fn an_nu8_pczt_is_refused_before_the_first_apdu() {
+    let nu8 = u32::from(BranchId::Nu8);
+    assert_eq!(nu8, 0x42E1_3092);
+    let v6 = fixture_v6_ironwood();
+    let retagged = patch_branch_id(v6.bytes.clone(), nu8);
+    let pczt = Pczt::parse(&retagged).expect("parses");
+    let plan = build_plan(&pczt).expect("the extractor's branch check accepts NU8 for v6");
+    for bounds in [
+        DeviceBounds::V3_9_2,
+        DeviceBounds::V3_9_3,
+        DeviceBounds::V3_9_4,
+        DeviceBounds::MOST_PERMISSIVE,
+    ] {
+        let violations = validate_plan(&plan, &bounds).expect_err("no app knows NU8");
+        assert!(
+            violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu8 }),
+            "{violations:?}"
+        );
+    }
+    let err = LedgerSignSession::new(&retagged, caps(), v6.params(None))
+        .expect_err("the session refuses it before any APDU is queued");
+    assert!(
+        matches!(
+            &err,
+            SessionError::Validation(v) if v.iter().any(|x| matches!(
+                x,
+                LedgerViolation::Limit(LimitViolation::BranchIdUnsupportedByDevice { got })
+                    if *got == nu8
+            ))
+        ),
+        "unexpected error: {err}"
     );
 }
 

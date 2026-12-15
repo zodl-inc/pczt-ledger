@@ -1115,6 +1115,8 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
 /// Spelled out per branch, without a catch-all, so that a branch a newer
 /// `zcash_protocol` adds is a compile error here until someone decides
 /// whether the app knows it.
+///
+/// NU8 is refused for every device: no Ledger app version signs it.
 const fn device_knows_branch(branch: BranchId, bounds: &DeviceBounds) -> bool {
     match branch {
         BranchId::Sprout
@@ -1129,6 +1131,8 @@ const fn device_knows_branch(branch: BranchId, bounds: &DeviceBounds) -> bool {
         | BranchId::Nu6_2
         | BranchId::Nu6_3 => true,
         BranchId::Nu7 => bounds.nu7_branch,
+        // No Ledger app version signs NU8.
+        BranchId::Nu8 => false,
     }
 }
 
