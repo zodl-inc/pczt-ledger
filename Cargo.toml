@@ -46,17 +46,17 @@ pczt = { version = "0.10", default-features = false, features = [
     "transparent",
     "signer",
 ] }
-zcash_protocol = { version = "0.12.0-pre.0", default-features = false }
+zcash_protocol = { version = "0.12", default-features = false }
 # Without the proving stack: no `circuit` (halo2) or `multicore` (rayon).
-orchard = { version = "=0.17.0-pre.0", default-features = false }
-zcash_transparent = { version = "0.13.0-pre.0", default-features = false, features = [
+orchard = { version = "0.17", default-features = false }
+zcash_transparent = { version = "0.13", default-features = false, features = [
     "transparent-inputs",
 ] }
-zcash_address = { version = "0.15.0-pre.0", default-features = false }
-zcash_encoding = { version = "0.6.0-pre.0", default-features = false }
+zcash_address = { version = "0.15", default-features = false }
+zcash_encoding = { version = "0.6", default-features = false }
 # The transparent account keys (`AccountPubKey`, `NonHardenedChildIndex`, ...)
 # live here since `zcash_transparent` 0.12; only the transparent half is used.
-zcash_keys = { version = "0.18.0-pre.0", default-features = false, features = [
+zcash_keys = { version = "0.18", default-features = false, features = [
     "transparent-inputs",
 ] }
 zip32 = { version = "0.3", default-features = false }
@@ -103,11 +103,11 @@ pczt = { version = "0.10", default-features = false, features = [
     "tx-extractor",
     "zcp-builder",
 ] }
-zcash_primitives = { version = "0.32.0-pre.0", features = ["transparent-inputs"] }
-zcash_transparent = { version = "0.13.0-pre.0", features = ["transparent-inputs"] }
-zcash_protocol = { version = "0.12.0-pre.0", features = ["local-consensus"] }
+zcash_primitives = { version = "0.32", features = ["transparent-inputs"] }
+zcash_transparent = { version = "0.13", features = ["transparent-inputs"] }
+zcash_protocol = { version = "0.12", features = ["local-consensus"] }
 rand = "0.10"
-sapling_crypto = { package = "sapling-crypto", version = "=0.10.0-pre.0" }
+sapling_crypto = { package = "sapling-crypto", version = "0.10" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -117,17 +117,18 @@ serde_json = "1"
 # and `orchard` 0.16. A `pczt` from git brings its sibling crates from git too
 # (`Cargo.lock` takes `equihash` and `f4jumble` from the revision with no patch
 # entry), so every librustzcash crate in the graph is taken from one revision
-# of zcash/librustzcash `main`, `d067be10`, to keep one copy of each (see the
+# of zcash/librustzcash `main`, `46dd0a78`, to keep one copy of each (see the
 # note above `pczt`). Remove this block, and the `allow-git` entry in
 # `deny.toml`, once a `pczt` built on this generation is on crates.io and the
-# requirements above resolve to it. `orchard` 0.17.0-pre.0 and
-# `sapling-crypto` 0.10.0-pre.0 are crates.io pre-releases, pinned with `=`;
-# they move to their releases along with the rest.
+# requirements above resolve to it. The requirements name the released
+# versions the revision carries, so each entry here applies (a patch whose
+# version does not match a requirement is silently ignored); `orchard` 0.17
+# and `sapling-crypto` 0.10 come from crates.io.
 [patch.crates-io]
-pczt = { git = "https://github.com/zcash/librustzcash", rev = "d067be10aa638488749d715bc5d09df71a4dd7d3" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "d067be10aa638488749d715bc5d09df71a4dd7d3" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "d067be10aa638488749d715bc5d09df71a4dd7d3" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "d067be10aa638488749d715bc5d09df71a4dd7d3" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "d067be10aa638488749d715bc5d09df71a4dd7d3" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "d067be10aa638488749d715bc5d09df71a4dd7d3" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "d067be10aa638488749d715bc5d09df71a4dd7d3" }
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
