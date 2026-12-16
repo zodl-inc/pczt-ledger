@@ -117,7 +117,7 @@ serde_json = "1"
 # and `orchard` 0.16. A `pczt` from git brings its sibling crates from git too
 # (`Cargo.lock` takes `equihash` and `f4jumble` from the revision with no patch
 # entry), so every librustzcash crate in the graph is taken from one revision
-# of zcash/librustzcash `main`, `46dd0a78`, to keep one copy of each (see the
+# of zcash/librustzcash `main`, `3479db43`, to keep one copy of each (see the
 # note above `pczt`). Remove this block, and the `allow-git` entry in
 # `deny.toml`, once a `pczt` built on this generation is on crates.io and the
 # requirements above resolve to it. The requirements name the released
@@ -125,10 +125,10 @@ serde_json = "1"
 # version does not match a requirement is silently ignored); `orchard` 0.17
 # and `sapling-crypto` 0.10 come from crates.io.
 [patch.crates-io]
-pczt = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
-zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
-zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
-zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
-zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
-zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
-zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "46dd0a784fa718b42dab5394b3ec5c16f2e11017" }
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }

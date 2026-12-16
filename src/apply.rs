@@ -43,6 +43,7 @@ use pczt::{
 
 use crate::apdu::decode::SPEND_AUTH_SIG_LEN;
 use crate::apdu::encode::SIGHASH_ALL;
+use crate::limits::Network;
 
 /// Everything the device produced during one ceremony.
 ///
@@ -512,16 +513,26 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
 /// example a spend that still carries its dummy spending key),
 /// [`ApplyError::TransparentSignature`] — naming the input — around everything
 /// [`normalize_ledger_der`] refuses, and [`ApplyError::Signer`] when the
-/// `pczt` Signer role rejects a signature: one that does not verify against
-/// the action's `rk` or the input's pubkey, or one for an index the PCZT does
-/// not have.
+/// PCZT's coin type names no network, when the `pczt` Signer role refuses an
+/// output's `user_address` (not an address of that network holding the
+/// output's receiver), or when it rejects a signature: one that does not
+/// verify against the action's `rk` or the input's pubkey, or one for an index
+/// the PCZT does not have.
 pub fn apply_device_signatures(
     pczt: Pczt,
     signatures: &DeviceSignatures,
 ) -> Result<Pczt, ApplyError> {
     let pczt = stamp_hash160_preimages(pczt)?;
 
-    let mut signer = Signer::new(pczt).map_err(|e| match e {
+    // The Signer role checks each output's `user_address` against a network.
+    // The PCZT's own coin type names it, as in `plan`: the device signs only
+    // for the coin type it was built for, and refuses any other at the header.
+    let coin_type = *pczt.global().coin_type();
+    let network = Network::from_coin_type(coin_type)
+        .map(Network::network_type)
+        .ok_or_else(|| ApplyError::Signer(format!("new: unknown coin_type {coin_type}")))?;
+
+    let mut signer = Signer::new(pczt, network).map_err(|e| match e {
         signer::Error::Extract(ExtractError::InvalidPczt(inner)) => ApplyError::InvalidPczt(inner),
         other => ApplyError::Signer(format!("new: {other:?}")),
     })?;

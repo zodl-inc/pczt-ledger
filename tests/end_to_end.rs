@@ -68,6 +68,7 @@ use zcash_keys::keys::transparent::{AccountPrivKey, IncomingViewingKey, NonHarde
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding, PcztResult},
     fees::zip317,
+    TxVersion,
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade},
@@ -78,7 +79,7 @@ use zcash_protocol::{
 };
 use zcash_transparent::{
     address::TransparentAddress,
-    bundle::{OutPoint, TxOut},
+    bundle::{pq, OutPoint, TxOut},
 };
 #[cfg(feature = "std")]
 use zeroize::Zeroizing;
@@ -2652,7 +2653,7 @@ fn canned_signatures(
     let plan = build_plan(shaped).expect("shaped PCZT plans");
 
     for &index in plan.orchard_real_spends() {
-        let mut signer = Signer::new(shaped.clone()).expect("signer");
+        let mut signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         signer
             .sign_orchard(rand::rng(), index, &fixture.orchard_ask)
             .expect("host-side orchard signature");
@@ -2662,7 +2663,7 @@ fn canned_signatures(
             .insert(index as u8, orchard_sig(&signed, index, false));
     }
     for &index in plan.ironwood_real_spends() {
-        let mut signer = Signer::new(shaped.clone()).expect("signer");
+        let mut signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         signer
             .sign_ironwood(rand::rng(), index, &fixture.orchard_ask)
             .expect("host-side ironwood signature");
@@ -2673,7 +2674,7 @@ fn canned_signatures(
     }
 
     if let Some(sk) = &fixture.transparent_sk {
-        let signer = Signer::new(shaped.clone()).expect("signer");
+        let signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         for index in 0..plan.stream().transparent_inputs().len() {
             let sighash = signer.transparent_sighash(index).expect("sighash");
             let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest(sighash), sk);
@@ -7267,7 +7268,7 @@ fn a_signature_for_the_wrong_action_is_rejected() {
     let plan = build_plan(shaped.pczt()).expect("plans");
     let real = plan.orchard_real_spends()[0];
 
-    let mut signer = Signer::new(shaped.pczt().clone()).expect("signer");
+    let mut signer = Signer::new(shaped.pczt().clone(), NetworkType::Test).expect("signer");
     signer
         .sign_orchard(rand::rng(), real, &fixture.orchard_ask)
         .expect("sign");
@@ -7957,6 +7958,91 @@ fn a_v7_transaction_is_refused_before_any_apdu() {
     );
 }
 
+/// A V7 PCZT that carries a post-quantum transparent output is refused like an empty one:
+/// no Ledger Zcash app can show or sign post-quantum transparent data.
+#[test]
+fn a_v7_pczt_with_a_post_quantum_output_is_refused_before_any_apdu() {
+    /// The value of the coin the transaction spends.
+    const FUNDING_VALUE: Zatoshis = Zatoshis::const_from_u64(1_000_000);
+    /// The value the post-quantum output receives.
+    const PQ_OUTPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(500_000);
+    /// The change, which leaves the fee of one input and two outputs.
+    const CHANGE_VALUE: Zatoshis = Zatoshis::const_from_u64(497_000);
+    /// The byte every byte of the post-quantum recipient's public key repeats.
+    const PQ_RECIPIENT_FILL: u8 = 3;
+    /// The height at which the regtest network activates NU8.
+    const NU8_ACTIVATION_HEIGHT: u32 = 11;
+
+    let params = v6_network()
+        .activating_through(
+            NetworkUpgrade::Nu8,
+            BlockHeight::from_u32(NU8_ACTIVATION_HEIGHT),
+        )
+        .expect("the heights rise in upgrade order");
+    let t = transparent_keys(&params);
+    let mut builder = Builder::new(
+        params,
+        TARGET_HEIGHT.into(),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding {
+                bundle_required: false,
+                pad_to_minimum: None,
+            },
+            ironwood_padding: BundlePadding {
+                bundle_required: false,
+                pad_to_minimum: None,
+            },
+        },
+    );
+    builder
+        .propose_version::<zip317::FeeRule>(TxVersion::V7)
+        .expect("NU8 is active, so V7 is proposable");
+    builder
+        .add_transparent_p2pkh_input(
+            t.pubkey,
+            OutPoint::new([1u8; 32], 1),
+            TxOut::new(FUNDING_VALUE, t.address.script().into()),
+        )
+        .expect("transparent input");
+    let recipient =
+        pq::bonsai::PublicKey::from_array([PQ_RECIPIENT_FILL; pq::bonsai::PUBLIC_KEY_BYTES]);
+    builder.add_transparent_pq_output(pq::Output::new(
+        PQ_OUTPUT_VALUE,
+        pq::Scheme::BONSAI,
+        pq::Commitment::from_body(&recipient.single_key_body()),
+    ));
+    builder
+        .add_transparent_output(&t.change_address, CHANGE_VALUE)
+        .expect("transparent change output");
+    let parts = builder
+        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .expect("build_for_pczt");
+    let pczt = Creator::build_from_parts(parts.pczt_parts).expect("creator");
+
+    assert!(!pczt.transparent().pq_outputs().is_empty());
+    let refusal = PlanError::UnsupportedTxVersion {
+        tx_version: V7_TX_VERSION,
+        version_group_id: V7_VERSION_GROUP_ID,
+    };
+    let params = SessionParams::new(Network::Test, fake_device_identity(), account());
+
+    assert_eq!(build_plan(&pczt).expect_err("V7 is refused"), refusal);
+
+    let preflight_err =
+        pczt_ledger::session::preflight(&pczt, caps(), &params).expect_err("preflight refuses V7");
+    let Err(session_err) = LedgerSignSession::new_from_pczt(pczt, caps(), params) else {
+        panic!("a session is never built for V7");
+    };
+    assert_eq!(preflight_err, session_err);
+    assert_eq!(
+        preflight_err,
+        SessionError::Validation(vec![LedgerViolation::Plan(refusal)])
+    );
+}
+
 /// A PCZT that breaks a transaction-wide invariant is refused when it is read,
 /// so no role, and no pczt-ledger layer above one, ever holds it: the
 /// `InvalidPczt` variants of `PlanError`, `ShapeError` and `ApplyError` are the
@@ -8017,7 +8103,7 @@ fn a_pre_signed_real_spend_is_refused_as_a_classification_mismatch() {
     let pczt = fixture.pczt();
     let real = build_plan(&pczt).expect("plans").orchard_real_spends()[0];
 
-    let mut signer = Signer::new(pczt).expect("signer");
+    let mut signer = Signer::new(pczt, NetworkType::Test).expect("signer");
     signer
         .sign_orchard(rand::rng(), real, &fixture.orchard_ask)
         .expect("host-side signature");

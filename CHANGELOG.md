@@ -76,7 +76,7 @@ and this library adheres to Rust's notion of
   `zcash_primitives` 0.31.0-pre.0 -> 0.32 and `sapling-crypto` 0.9 -> 0.10.
   `zcash_script` moves to 0.7 through `zcash_transparent`. Until a `pczt`
   built on this generation is published, every librustzcash crate is
-  resolved from one librustzcash revision (`46dd0a78`) through
+  resolved from one librustzcash revision (`3479db43`) through
   `[patch.crates-io]`, which is removed then. Types from these crates in this
   crate's API, such as `zcash_protocol::consensus::BranchId` and
   `zcash_address::unified::Address`, are the new versions'. The bytes sent to
@@ -199,6 +199,16 @@ and this library adheres to Rust's notion of
   `ApplyError::Signer` when the `pczt` Signer role refuses the PCZT as invalid, such as a spend
   that still carries its dummy spending key. Every other Signer refusal is still
   `ApplyError::Signer`.
+- `apply::apply_device_signatures` now returns `ApplyError::Signer` for a PCZT whose `coin_type`
+  names no network, and for one with an output whose ZIP 374 `user_address` is not an address of
+  the PCZT's network holding the output's receiver: the `pczt` Signer role of librustzcash
+  `3479db43` checks every `user_address` against the network it is given, which here is the one
+  the PCZT's `coin_type` names. A plan already refuses both, so only a PCZT that skipped the plan
+  reaches them.
+- `apply::apply_device_signatures` now also checks, in the `pczt` Signer role of librustzcash
+  `3479db43`, the note commitment of an output with a `user_address`, and returns
+  `ApplyError::Signer` when it does not match. A plan already refuses the PCZTs that could fail it,
+  so only a PCZT that skipped the plan reaches it.
 
 ### Fixed
 - `session::LedgerSignSession::pending_user_action` now returns `None` once the session has ended
