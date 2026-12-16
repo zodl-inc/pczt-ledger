@@ -2652,7 +2652,7 @@ fn canned_signatures(
     let plan = build_plan(shaped).expect("shaped PCZT plans");
 
     for &index in plan.orchard_real_spends() {
-        let mut signer = Signer::new(shaped.clone()).expect("signer");
+        let mut signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         signer
             .sign_orchard(rand::rng(), index, &fixture.orchard_ask)
             .expect("host-side orchard signature");
@@ -2662,7 +2662,7 @@ fn canned_signatures(
             .insert(index as u8, orchard_sig(&signed, index, false));
     }
     for &index in plan.ironwood_real_spends() {
-        let mut signer = Signer::new(shaped.clone()).expect("signer");
+        let mut signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         signer
             .sign_ironwood(rand::rng(), index, &fixture.orchard_ask)
             .expect("host-side ironwood signature");
@@ -2673,7 +2673,7 @@ fn canned_signatures(
     }
 
     if let Some(sk) = &fixture.transparent_sk {
-        let signer = Signer::new(shaped.clone()).expect("signer");
+        let signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         for index in 0..plan.stream().transparent_inputs().len() {
             let sighash = signer.transparent_sighash(index).expect("sighash");
             let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest(sighash), sk);
@@ -7267,7 +7267,7 @@ fn a_signature_for_the_wrong_action_is_rejected() {
     let plan = build_plan(shaped.pczt()).expect("plans");
     let real = plan.orchard_real_spends()[0];
 
-    let mut signer = Signer::new(shaped.pczt().clone()).expect("signer");
+    let mut signer = Signer::new(shaped.pczt().clone(), NetworkType::Test).expect("signer");
     signer
         .sign_orchard(rand::rng(), real, &fixture.orchard_ask)
         .expect("sign");
@@ -8017,7 +8017,7 @@ fn a_pre_signed_real_spend_is_refused_as_a_classification_mismatch() {
     let pczt = fixture.pczt();
     let real = build_plan(&pczt).expect("plans").orchard_real_spends()[0];
 
-    let mut signer = Signer::new(pczt).expect("signer");
+    let mut signer = Signer::new(pczt, NetworkType::Test).expect("signer");
     signer
         .sign_orchard(rand::rng(), real, &fixture.orchard_ask)
         .expect("host-side signature");
