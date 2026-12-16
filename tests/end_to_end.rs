@@ -68,6 +68,7 @@ use zcash_keys::keys::transparent::{AccountPrivKey, IncomingViewingKey, NonHarde
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding, PcztResult},
     fees::zip317,
+    TxVersion,
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade},
@@ -78,7 +79,7 @@ use zcash_protocol::{
 };
 use zcash_transparent::{
     address::TransparentAddress,
-    bundle::{OutPoint, TxOut},
+    bundle::{pq, OutPoint, TxOut},
 };
 #[cfg(feature = "std")]
 use zeroize::Zeroizing;
@@ -7937,6 +7938,93 @@ fn a_v7_transaction_is_refused_before_any_apdu() {
     .expect("a V7 creator for a branch that supports V7")
     .build()
     .expect("an empty V7 PCZT builds in memory");
+    let refusal = PlanError::UnsupportedTxVersion {
+        tx_version: V7_TX_VERSION,
+        version_group_id: V7_VERSION_GROUP_ID,
+    };
+    let params = SessionParams::new(Network::Test, fake_device_identity(), account());
+
+    assert_eq!(build_plan(&pczt).expect_err("V7 is refused"), refusal);
+
+    let preflight_err =
+        pczt_ledger::session::preflight(&pczt, caps(), &params).expect_err("preflight refuses V7");
+    let Err(session_err) = LedgerSignSession::new_from_pczt(pczt, caps(), params) else {
+        panic!("a session is never built for V7");
+    };
+    assert_eq!(preflight_err, session_err);
+    assert_eq!(
+        preflight_err,
+        SessionError::Validation(vec![LedgerViolation::Plan(refusal)])
+    );
+}
+
+/// A V7 PCZT that carries a post-quantum transparent output is refused like an empty one:
+/// no Ledger Zcash app can show or sign post-quantum transparent data.
+#[test]
+fn a_v7_pczt_with_a_post_quantum_output_is_refused_before_any_apdu() {
+    /// The value of the coin the transaction spends.
+    const FUNDING_VALUE: Zatoshis = Zatoshis::const_from_u64(1_000_000);
+    /// The value the post-quantum output receives.
+    const PQ_OUTPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(500_000);
+    /// The change, which leaves the fee of one input and two outputs.
+    const CHANGE_VALUE: Zatoshis = Zatoshis::const_from_u64(497_000);
+    /// The byte every byte of the post-quantum recipient's public key repeats.
+    const PQ_RECIPIENT_FILL: u8 = 3;
+    /// The height at which the regtest network activates NU8.
+    const NU8_ACTIVATION_HEIGHT: u32 = 11;
+
+    let params = v5_network()
+        .activating_through(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(10))
+        .expect("the heights rise in upgrade order")
+        .activating_through(
+            NetworkUpgrade::Nu8,
+            BlockHeight::from_u32(NU8_ACTIVATION_HEIGHT),
+        )
+        .expect("the heights rise in upgrade order");
+    let t = transparent_keys(&params);
+    let mut builder = Builder::new(
+        params,
+        TARGET_HEIGHT.into(),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding {
+                bundle_required: false,
+                pad_to_minimum: None,
+            },
+            ironwood_padding: BundlePadding {
+                bundle_required: false,
+                pad_to_minimum: None,
+            },
+        },
+    );
+    builder
+        .propose_version::<zip317::FeeRule>(TxVersion::V7)
+        .expect("NU8 is active, so V7 is proposable");
+    builder
+        .add_transparent_p2pkh_input(
+            t.pubkey,
+            OutPoint::new([1u8; 32], 1),
+            TxOut::new(FUNDING_VALUE, t.address.script().into()),
+        )
+        .expect("transparent input");
+    let recipient =
+        pq::bonsai::PublicKey::from_array([PQ_RECIPIENT_FILL; pq::bonsai::PUBLIC_KEY_BYTES]);
+    builder.add_transparent_pq_output(pq::Output::new(
+        PQ_OUTPUT_VALUE,
+        pq::Scheme::BONSAI,
+        pq::Commitment::from_body(&recipient.single_key_body()),
+    ));
+    builder
+        .add_transparent_output(&t.change_address, CHANGE_VALUE)
+        .expect("transparent change output");
+    let parts = builder
+        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .expect("build_for_pczt");
+    let pczt = Creator::build_from_parts(parts.pczt_parts).expect("creator");
+
+    assert!(!pczt.transparent().pq_outputs().is_empty());
     let refusal = PlanError::UnsupportedTxVersion {
         tx_version: V7_TX_VERSION,
         version_group_id: V7_VERSION_GROUP_ID,
