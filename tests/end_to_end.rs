@@ -7973,9 +7973,7 @@ fn a_v7_pczt_with_a_post_quantum_output_is_refused_before_any_apdu() {
     /// The height at which the regtest network activates NU8.
     const NU8_ACTIVATION_HEIGHT: u32 = 11;
 
-    let params = v5_network()
-        .activating_through(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(10))
-        .expect("the heights rise in upgrade order")
+    let params = v6_network()
         .activating_through(
             NetworkUpgrade::Nu8,
             BlockHeight::from_u32(NU8_ACTIVATION_HEIGHT),
