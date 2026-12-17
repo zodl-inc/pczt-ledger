@@ -1,8 +1,11 @@
-use crate::shape::{
-    hash160, ChangeDeriveError, ChangeInfo, ShapeParams, TRANSPARENT_INTERNAL_SCOPE,
-};
-use zcash_transparent::keys::{
+use pczt::roles::updater::TransparentError;
+use zcash_keys::keys::transparent::{
     AccountPrivKey, IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope,
+};
+
+use crate::shape::{
+    hash160, transparent_update_error, ChangeDeriveError, ChangeInfo, ShapeError, ShapeParams,
+    TRANSPARENT_INTERNAL_SCOPE,
 };
 
 /// The shaping parameters print everything but the seed fingerprint, a
@@ -29,7 +32,7 @@ fn shape_params_redact_the_seed_fingerprint_in_debug() {
 // Change derivation
 // ---------------------------------------------------------------------------
 
-fn fvk() -> zcash_transparent::keys::AccountPubKey {
+fn fvk() -> zcash_keys::keys::transparent::AccountPubKey {
     AccountPrivKey::from_seed(
         &zcash_protocol::consensus::TEST_NETWORK,
         &[1u8; 32],
@@ -126,4 +129,29 @@ fn a_pubkey_that_does_not_pay_the_script_is_refused() {
     for rendered in [format!("{err}"), format!("{err:?}")] {
         assert!(!rendered.contains(&script_hash), "{rendered}");
     }
+}
+
+/// Tested on the helper directly: `shape_for_device` validates the PCZT when it
+/// creates the Updater, so this case is unreachable through it.
+#[test]
+fn an_invalid_pczt_from_the_transparent_updater_is_a_typed_shape_error() {
+    let failure = pczt::ValidationError::RepeatedOutpoint;
+    assert_eq!(
+        transparent_update_error(
+            "transparent change",
+            TransparentError::InvalidPczt(failure.clone())
+        ),
+        ShapeError::InvalidPczt(failure),
+    );
+}
+
+#[test]
+fn other_transparent_updater_errors_keep_their_context() {
+    assert_eq!(
+        transparent_update_error(
+            "transparent survey",
+            TransparentError::Updater(zcash_transparent::pczt::UpdaterError::InvalidIndex),
+        ),
+        ShapeError::Updater("transparent survey: Updater(InvalidIndex)".to_string()),
+    );
 }

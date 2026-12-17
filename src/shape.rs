@@ -35,8 +35,11 @@ use alloc::{
     vec::Vec,
 };
 
-use pczt::{roles::updater::Updater, Pczt};
-use zcash_transparent::keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
+use pczt::{
+    roles::updater::{TransparentError, Updater},
+    Pczt,
+};
+use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 use zip32::AccountId;
 
 use crate::apdu::encode::TxFormat;
@@ -442,6 +445,10 @@ impl core::fmt::Debug for Shaped {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ShapeError {
+    /// librustzcash refused the PCZT's transaction-wide invariants
+    /// ([`pczt::ValidationError`]); unreachable for a PCZT obtained from
+    /// `pczt::Pczt::parse` or a librustzcash role, which validate.
+    InvalidPczt(pczt::ValidationError),
     /// The PCZT's global fields could not be read, or describe an unsupported
     /// transaction version.
     Plan(PlanError),
@@ -547,6 +554,9 @@ impl core::fmt::Display for ShapeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ShapeError::Plan(inner) => write!(f, "{inner}"),
+            ShapeError::InvalidPczt(inner) => {
+                write!(f, "the PCZT is not a valid transaction: {inner}")
+            }
             ShapeError::CoinTypeMismatch { pczt, params } => write!(
                 f,
                 "the PCZT's coin type ({pczt}) disagrees with the session's ({params}); the PCZT \
@@ -610,6 +620,7 @@ impl core::error::Error for ShapeError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             ShapeError::Plan(inner) => Some(inner),
+            ShapeError::InvalidPczt(inner) => Some(inner),
             _ => None,
         }
     }
@@ -655,8 +666,9 @@ impl From<PlanError> for ShapeError {
 /// [`ShapeError::ChangeOutputHashMismatch`]; from the survey,
 /// [`ShapeError::NonUniformPath`] and
 /// [`ShapeError::NonUniformSeedFingerprint`]; [`ShapeError::Plan`] when the
-/// `Global` cannot be read; [`ShapeError::Updater`] when the `pczt` Updater
-/// role refuses; and [`ShapeError::EncodingVersionMismatch`] when the PCZT's
+/// `Global` cannot be read; [`ShapeError::InvalidPczt`] when the `pczt` Updater
+/// role refuses the PCZT as invalid; [`ShapeError::Updater`] when it refuses
+/// otherwise; and [`ShapeError::EncodingVersionMismatch`] when the PCZT's
 /// content needs an encoding other than the one the device assumes for the
 /// transaction version.
 pub fn shape_for_device(pczt: Pczt, params: &ShapeParams) -> Result<Shaped, ShapeError> {
@@ -716,7 +728,7 @@ pub fn shape_for_device(pczt: Pczt, params: &ShapeParams) -> Result<Shaped, Shap
     }
 
     let expected_path = params.shielded_account_path();
-    let mut updater = Updater::new(pczt);
+    let mut updater = Updater::new(pczt).map_err(ShapeError::InvalidPczt)?;
 
     // ---- 2. survey the derivations already present -------------------------
     let mut agreed_fingerprint = params.seed_fingerprint;
@@ -763,7 +775,7 @@ pub fn shape_for_device(pczt: Pczt, params: &ShapeParams) -> Result<Shaped, Shap
                     Ok(())
                 })
             })
-            .map_err(|e| ShapeError::Updater(format!("transparent change: {e:?}")))?;
+            .map_err(|e| transparent_update_error("transparent change", e))?;
     }
 
     // ---- 5. check the encoding version -------------------------------------
@@ -848,6 +860,15 @@ fn survey_pool(
     }
 }
 
+/// Maps a transparent Updater refusal to a [`ShapeError`], keeping an
+/// invalid PCZT typed so shape and apply report it alike.
+fn transparent_update_error(context: &str, error: TransparentError) -> ShapeError {
+    match error {
+        TransparentError::InvalidPczt(inner) => ShapeError::InvalidPczt(inner),
+        other => ShapeError::Updater(format!("{context}: {other:?}")),
+    }
+}
+
 /// Checks the fingerprints on the transparent records' `bip32_derivation`s —
 /// the inputs' signing-key locators, and any change output the PCZT arrived
 /// with — against the agreed one, and hands the Updater back.
@@ -879,7 +900,7 @@ fn survey_transparent(
             }
             Ok(())
         })
-        .map_err(|e| ShapeError::Updater(format!("transparent survey: {e:?}")))?;
+        .map_err(|e| transparent_update_error("transparent survey", e))?;
 
     match violation {
         Some(e) => Err(e),

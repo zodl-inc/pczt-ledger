@@ -1,11 +1,11 @@
 //! APDU layer: constants, command framing and the ≤255-byte chunker.
 //!
 //! Every constant and rule in this module is pinned to `LedgerHQ/app-zcash`
-//! commit `1a0f649` (v3.9.4, `main`); nothing it covers differs from
-//! `22dc385` (v3.9.3), which the citations below name. v3.9.3 and v3.9.2
-//! (`0e048bb`) are still supported; where they differ, the difference is
-//! version-gated through [`crate::limits::DeviceBounds`] rather than
-//! recompiled.
+//! v3.12.0, commit `3cabb65` ([`crate::limits::FIRMWARE_PIN`]); a citation
+//! that names an older commit gives the one its claim was read at. Where a
+//! supported version differs, the difference is version-gated through
+//! [`crate::limits::DeviceBounds`] and [`crate::limits::DeviceCaps`] rather
+//! than recompiled.
 //!
 //! - `docs/APDU.md` — instruction table, P1/P2 semantics, response shapes.
 //! - `docs/PCZT_APDU.md` — PCZT payload framing and the packet-sequence rules.
@@ -127,8 +127,9 @@ pub const STATUS_WORD_LEN: usize = 2;
 pub enum Deadline {
     /// The transport's configured per-call timeout.
     Normal,
-    /// The device is showing a review screen. Wait indefinitely: the only thing
-    /// that ends the wait is the user, or unplugging the device.
+    /// The device is showing a screen that waits for the user: a review, or a
+    /// confirmation it asks for before replying. Wait indefinitely: the only
+    /// thing that ends the wait is the user, or unplugging the device.
     UserReview,
 }
 
@@ -384,10 +385,32 @@ pub fn chunk_bytes(data: &[u8]) -> Vec<&[u8]> {
 /// this crate builds is empty: every group opens with a `CompactSize` or a
 /// fixed field.
 pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    pack(groups, None)
+}
+
+/// [`pack_groups`], with the index of the packet that ends each group, in
+/// group order.
+///
+/// The device parses a group once its last packet is in, so a prompt raised
+/// while parsing the group holds back that packet's reply.
+pub(crate) fn pack_groups_marking_ends(groups: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<usize>) {
+    let mut ends = Vec::with_capacity(groups.len());
+    let packets = pack(groups, Some(&mut ends));
+    (packets, ends)
+}
+
+/// [`pack_groups`], pushing the index of the packet that ends each group onto
+/// `ends` when the caller wants them.
+fn pack(groups: &[Vec<u8>], mut ends: Option<&mut Vec<usize>>) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     for group in groups {
         for chunk in chunk_bytes(group) {
             packets.push(chunk.to_vec());
+        }
+        if let Some(ends) = ends.as_mut() {
+            // `chunk_bytes` yields at least one chunk, so a packet was just
+            // pushed.
+            ends.push(packets.len() - 1);
         }
     }
     if packets.is_empty() {
@@ -409,9 +432,24 @@ pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// transparent commands ignore P2 and the crate's encoders pass
 /// [`Finish::Continue`] for them.
 pub fn chunk_command(ins: Ins, groups: &[Vec<u8>], finish: Finish) -> Vec<Apdu> {
-    let packets = pack_groups(groups);
-    let total = packets.len();
+    sequence_packets(ins, pack_groups(groups), finish)
+}
 
+/// [`chunk_command`], with the index of the APDU that ends each group, as
+/// [`pack_groups_marking_ends`] gives it.
+pub(crate) fn chunk_command_marking_ends(
+    ins: Ins,
+    groups: &[Vec<u8>],
+    finish: Finish,
+) -> (Vec<Apdu>, Vec<usize>) {
+    let (packets, ends) = pack_groups_marking_ends(groups);
+    (sequence_packets(ins, packets, finish), ends)
+}
+
+/// The APDUs of one command from its packed packets, with the P1 sequence
+/// and the [`Finish`] marker [`chunk_command`] documents.
+fn sequence_packets(ins: Ins, packets: Vec<Vec<u8>>, finish: Finish) -> Vec<Apdu> {
+    let total = packets.len();
     packets
         .into_iter()
         .enumerate()
@@ -457,6 +495,12 @@ pub enum StatusWord {
     /// `0x9000` — success.
     Ok,
     /// `0x6985` — `AppSW::Deny`, the user rejected the review or the address.
+    ///
+    /// From v3.11.1 it also answers the packet where the review would start
+    /// when the app refused a shielded output it could not verify: the app
+    /// holds that refusal back (`defer_output_refusal`) and shows
+    /// `Transaction cannot be verified`, whose buttons both answer `Deny`
+    /// (`docs/APDU.md`, "Status words").
     ///
     /// Note the app's own comment: 0x6985 is *user denial* here, and the ISO
     /// "conditions of use not satisfied" meaning moved to the adjacent

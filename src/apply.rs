@@ -35,14 +35,15 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use pczt::{
     roles::{
-        signer::{Signer, SpendAuthSignature},
-        updater::Updater,
+        signer::{self, Signer, SpendAuthSignature},
+        updater::{TransparentError, Updater},
     },
-    Pczt,
+    ExtractError, Pczt,
 };
 
 use crate::apdu::decode::SPEND_AUTH_SIG_LEN;
 use crate::apdu::encode::SIGHASH_ALL;
+use crate::limits::Network;
 
 /// Everything the device produced during one ceremony.
 ///
@@ -130,6 +131,12 @@ impl DeviceSignatures {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyError {
+    /// librustzcash refused the PCZT's transaction-wide invariants
+    /// ([`pczt::ValidationError`]). A PCZT obtained from `pczt::Pczt::parse`
+    /// or a librustzcash role already satisfies them, so this is reachable
+    /// only for one that the Signer role's stricter checks refuse, such as a
+    /// spend that still carries its dummy spending key.
+    InvalidPczt(pczt::ValidationError),
     /// A transparent signature was shorter than the smallest possible DER
     /// header.
     DerTooShort {
@@ -220,6 +227,9 @@ pub enum ApplyError {
 impl core::fmt::Display for ApplyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            ApplyError::InvalidPczt(inner) => {
+                write!(f, "the PCZT is not a valid transaction: {inner}")
+            }
             ApplyError::DerTooShort { got } => write!(
                 f,
                 "a transparent signature of {got} byte(s) is shorter than the smallest possible \
@@ -289,6 +299,7 @@ impl core::error::Error for ApplyError {
             #[cfg(feature = "std")]
             ApplyError::DerInvalid(source) => Some(source),
             ApplyError::TransparentSignature { source, .. } => Some(source.as_ref()),
+            ApplyError::InvalidPczt(inner) => Some(inner),
             _ => None,
         }
     }
@@ -428,8 +439,9 @@ pub fn normalize_ledger_der(bytes: &[u8]) -> Result<secp256k1::ecdsa::Signature,
 /// # Errors
 ///
 /// [`ApplyError::MissingInputDerivation`] for an input that carries no
-/// `bip32_derivation`, and [`ApplyError::Updater`] when the `pczt` Updater role
-/// refuses the PCZT.
+/// `bip32_derivation`, [`ApplyError::InvalidPczt`] when the `pczt` Updater
+/// role refuses the PCZT as invalid, and [`ApplyError::Updater`] when it
+/// refuses it otherwise.
 pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
     if pczt.transparent().inputs().is_empty() {
         return Ok(pczt);
@@ -441,6 +453,7 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
     let mut precondition: Option<ApplyError> = None;
 
     let updated = Updater::new(pczt)
+        .map_err(ApplyError::InvalidPczt)?
         .update_transparent_with(|mut updater| {
             let pubkeys: Vec<Vec<[u8; 33]>> = updater
                 .bundle()
@@ -464,7 +477,10 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
             }
             Ok(())
         })
-        .map_err(|e| ApplyError::Updater(format!("hash160 preimage: {e:?}")))?;
+        .map_err(|e| match e {
+            TransparentError::InvalidPczt(inner) => ApplyError::InvalidPczt(inner),
+            other => ApplyError::Updater(format!("hash160 preimage: {other:?}")),
+        })?;
 
     match precondition {
         Some(e) => Err(e),
@@ -478,21 +494,48 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
 /// [`Signer::apply_orchard_spend_auth_signature`], so the Orchard and Ironwood
 /// bundles are addressed by the same call with no chance of crossing them.
 ///
+/// This crate never writes an answer to a post-quantum key request the PCZT
+/// carries (librustzcash's `pq-key-request` extension, kept in the PCZT's
+/// global proprietary fields). What happens to answers already in the PCZT
+/// depends on the whole build, not on this crate, because Cargo enables a
+/// dependency's features for every crate that links it:
+/// - without `pczt/pq-key-request` anywhere in the build, the `pczt` Signer
+///   role returns the answers it received;
+/// - with it, the Signer role removes every answer when it takes the PCZT.
+///
+/// Either way, no answer in the PCZT this function returns comes from the
+/// Ledger, and a wallet must not treat one as such.
+///
 /// # Errors
 ///
-/// As [`stamp_hash160_preimages`], plus
+/// As [`stamp_hash160_preimages`], plus [`ApplyError::InvalidPczt`] when the
+/// `pczt` Signer role refuses the PCZT's validity or signer-key checks (for
+/// example a spend that still carries its dummy spending key),
 /// [`ApplyError::TransparentSignature`] — naming the input — around everything
 /// [`normalize_ledger_der`] refuses, and [`ApplyError::Signer`] when the
-/// `pczt` Signer role rejects a signature: one that does not verify against
-/// the action's `rk` or the input's pubkey, or one for an index the PCZT does
-/// not have.
+/// PCZT's coin type names no network, when the `pczt` Signer role refuses an
+/// output's `user_address` (not an address of that network holding the
+/// output's receiver), or when it rejects a signature: one that does not
+/// verify against the action's `rk` or the input's pubkey, or one for an index
+/// the PCZT does not have.
 pub fn apply_device_signatures(
     pczt: Pczt,
     signatures: &DeviceSignatures,
 ) -> Result<Pczt, ApplyError> {
     let pczt = stamp_hash160_preimages(pczt)?;
 
-    let mut signer = Signer::new(pczt).map_err(|e| ApplyError::Signer(format!("new: {e:?}")))?;
+    // The Signer role checks each output's `user_address` against a network.
+    // The PCZT's own coin type names it, as in `plan`: the device signs only
+    // for the coin type it was built for, and refuses any other at the header.
+    let coin_type = *pczt.global().coin_type();
+    let network = Network::from_coin_type(coin_type)
+        .map(Network::network_type)
+        .ok_or_else(|| ApplyError::Signer(format!("new: unknown coin_type {coin_type}")))?;
+
+    let mut signer = Signer::new(pczt, network).map_err(|e| match e {
+        signer::Error::Extract(ExtractError::InvalidPczt(inner)) => ApplyError::InvalidPczt(inner),
+        other => ApplyError::Signer(format!("new: {other:?}")),
+    })?;
 
     for (index, sig) in &signatures.orchard {
         signer

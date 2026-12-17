@@ -72,9 +72,12 @@ pub(crate) fn header_vector() -> HeaderRecord {
 /// - `enc_ciphertext`: CompactSize(580) + 580 = 583 bytes;
 /// - `out_ciphertext`: CompactSize(80) + 80 = 81 bytes;
 /// - output metadata: `recipient` (43), `value` (u64 LE), `rseed` (32), `rcv`
-///   (32) = 115 bytes, the only length `parse_orchard_output_metadata` accepts.
+///   (32) = 115 bytes, which `parse_orchard_output_metadata` reads before an
+///   optional extension block (none here); Orchard carries no version byte,
+///   which the parser would read as an extension tag.
 pub(crate) fn orchard_action_vector() -> ShieldedActionRecord {
     ShieldedActionRecord {
+        extension: None,
         cv_net: [0x01; 32],
         nullifier: [0x02; 32],
         rk: [0x03; 32],
@@ -96,6 +99,9 @@ pub(crate) fn orchard_action_vector() -> ShieldedActionRecord {
         rseed: [0x0E; 32],
         rcv: [0x0F; 32],
         note_plaintext_version: None,
+        declared_scope: None,
+        declared_user_address: None,
+        paired_user_address: None,
     }
 }
 
