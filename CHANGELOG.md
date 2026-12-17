@@ -58,6 +58,13 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::apply::ApplyError::InvalidPczt`
 
 ### Changed
+- Requires `pczt` 0.11 (was 0.10). The `pczt::Pczt` and `zcash_*` types in this
+  crate's API now come from the librustzcash release generation that `pczt`
+  0.11 builds on (`zcash_protocol` 0.12.1, `zcash_transparent` 0.13.1,
+  `zcash_address` 0.15.1, `zcash_keys` 0.18.1, `zcash_encoding` 0.6,
+  `zcash_primitives` 0.32.1, `orchard` 0.17). A consumer must resolve those
+  crates to the same versions, or the types do not interconvert. No
+  `pczt_ledger` signature changes.
 - MSRV: 1.88 -> 1.91.
 - A zero-valued shielded output the account's external OVK opens, on an app
   that does not review zero-valued outputs (from v3.11.1, and under
