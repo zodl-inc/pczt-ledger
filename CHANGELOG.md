@@ -67,19 +67,16 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::limits::DeviceBounds::nu7_branch() -> bool` is replaced by
   `DeviceBounds::branch_support(BranchId::Nu7) -> BranchSupport`: `true` is
   `BranchSupport::Accepted` and `false` is `BranchSupport::RefusedAtHeader`.
-- Dependencies move to the generation of the librustzcash crates on `main`:
-  `pczt` 0.10.0-pre.0 -> 0.10, `zcash_protocol` 0.11.0-pre.0 -> 0.12,
+- Requires `pczt` 0.11, and with it one generation of the librustzcash crates:
+  `pczt` 0.10.0-pre.0 -> 0.11, `zcash_protocol` 0.11.0-pre.0 -> 0.12,
   `zcash_transparent` 0.11.0-pre.0 -> 0.13, `zcash_address` 0.14.0-pre.0 ->
   0.15, `zcash_encoding` 0.5 -> 0.6 and `orchard` 0.16 -> 0.17. New
   dependency: `zcash_keys` 0.18, which now provides the transparent account
   keys that were in `zcash_transparent::keys`. For the tests,
   `zcash_primitives` 0.31.0-pre.0 -> 0.32 and `sapling-crypto` 0.9 -> 0.10.
-  `zcash_script` moves to 0.7 through `zcash_transparent`. Until a `pczt`
-  built on this generation is published, every librustzcash crate is
-  resolved from one librustzcash revision (`794d6269`) through
-  `[patch.crates-io]`, which is removed then. Moving to librustzcash
-  `794d6269` changes nothing this crate uses: `pczt` and the
-  transaction crates are unchanged at `794d6269`. Types from these crates in this
+  `zcash_script` moves to 0.7 through `zcash_transparent`. A consumer must
+  resolve these crates to the same versions as this crate does, or their types
+  do not interconvert. Types from these crates in this
   crate's API, such as `zcash_protocol::consensus::BranchId` and
   `zcash_address::unified::Address`, are the new versions'. The bytes sent to
   the device are unchanged, but what the pairing parsers accept from the device
@@ -203,12 +200,12 @@ and this library adheres to Rust's notion of
   `ApplyError::Signer`.
 - `apply::apply_device_signatures` now returns `ApplyError::Signer` for a PCZT whose `coin_type`
   names no network, and for one with an output whose ZIP 374 `user_address` is not an address of
-  the PCZT's network holding the output's receiver: the `pczt` Signer role of librustzcash
-  `794d6269` checks every `user_address` against the network it is given, which here is the one
+  the PCZT's network holding the output's receiver: the `pczt` Signer role checks
+  every `user_address` against the network it is given, which here is the one
   the PCZT's `coin_type` names. A plan already refuses both, so only a PCZT that skipped the plan
   reaches them.
-- `apply::apply_device_signatures` now also checks, in the `pczt` Signer role of librustzcash
-  `794d6269`, the note commitment of an output with a `user_address`, and returns
+- `apply::apply_device_signatures` now also checks, in the `pczt` Signer role,
+  the note commitment of an output with a `user_address`, and returns
   `ApplyError::Signer` when it does not match. A plan already refuses the PCZTs that could fail it,
   so only a PCZT that skipped the plan reaches it.
 
