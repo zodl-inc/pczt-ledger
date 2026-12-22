@@ -15,6 +15,10 @@ and this library adheres to Rust's notion of
 - `shape::ShapeError::Encoding` and `shape::PcztEncodingReason`.
 - `limits::LimitViolation::{ShieldedPathMismatch, ShieldedValueSumMismatch}`.
 - `limits::LimitViolation::{ShieldedOutputAuthenticationRequired, ZeroValuedOutputNotReviewed}`.
+- `limits::{BranchSupport, FIRMWARE_PIN, MIN_VERSION_NU7, MIN_VERSION_NU8,
+  MIN_VERSION_SPLIT_CHANGE, MIN_VERSION_USER_ADDRESS}`,
+  `limits::DeviceBounds::{branch_support, V3_12_0}`, and
+  `limits::DeviceCaps::{account_extension, user_address_extension}`.
 
 ### Changed
 
@@ -32,8 +36,7 @@ and this library adheres to Rust's notion of
   in Revision 0, and rejects invalid lengths or receiver combinations.
 - V7 transactions are refused before streaming, including transactions with
   post-quantum transparent components. V5 and V6 must fit their respective
-  PCZT encodings. NU8, now recognized by the dependencies, is refused by the
-  supported Ledger firmware.
+  PCZT encodings.
 - Record and PCZT preflight enforce the transaction version's consensus branch,
   reject Orchard deposits from NU6.3, and validate derivation paths according
   to their record section. Sessions check the stamped path when shaping
@@ -46,6 +49,17 @@ and this library adheres to Rust's notion of
   `user_address` or nonempty authenticated internal memo identifies a payment
   that would go unreviewed. Preflight also refuses all-zero shielded reviews
   without transparent outputs even when no viewing keys were supplied.
+- Signing profiles track exact Ledger Zcash app releases from v3.9.2
+  through v3.12.0 (`3cabb654`), including NU7 from v3.10.0 and NU8 from
+  v3.12.0. The legacy profile retains compatibility with v3.6.0 through
+  the pre-v3.9.2 range and recognizes branches through NU6.2. Newer gaps
+  and versions above the pin require explicit fallback bounds, limited by
+  historical introductions. `MOST_RESTRICTIVE` covers branches through
+  NU6.2 only; select a later profile for V6 or a later consensus branch.
+- App v3.11.1 and later use authenticated shielded change and exclude zero-value
+  outputs from review. A final-review `Deny` still returns
+  `session::SessionError::UserRejected`; the message now reflects that the
+  user may have declined or the device may have refused.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

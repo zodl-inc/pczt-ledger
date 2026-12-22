@@ -28,6 +28,52 @@ fn device_caps_thresholds() {
 }
 
 #[test]
+fn output_extension_capabilities_follow_their_firmware_introductions() {
+    for (version, account, address) in [
+        (MIN_VERSION_MEMO_HASH_FIX, false, false),
+        (MIN_VERSION_SPLIT_CHANGE, true, false),
+        (MIN_VERSION_USER_ADDRESS, true, true),
+        (FIRMWARE_PIN, true, true),
+        ((3, 12, 1), true, true),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        assert_eq!(caps.account_extension(), account, "{version:?}");
+        assert_eq!(caps.user_address_extension(), address, "{version:?}");
+    }
+}
+
+#[test]
+fn fallback_bounds_cannot_cross_historical_introductions() {
+    let permissive = DeviceBounds::V3_12_0;
+    for (version, expected) in [
+        ((3, 9, 5), DeviceBounds::V3_9_4),
+        ((3, 10, 1), DeviceBounds::NU7),
+        ((3, 11, 4), DeviceBounds::AUTHENTICATED_NU7),
+        ((3, 12, 1), DeviceBounds::V3_12_0),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        assert_eq!(caps.bounds(), None, "{version:?}");
+        assert_eq!(
+            permissive.for_unknown_version(version),
+            expected,
+            "{version:?}"
+        );
+        let strictest = DeviceBounds::MOST_RESTRICTIVE;
+        assert_eq!(
+            strictest.for_unknown_version(version),
+            DeviceBounds {
+                rules: DeviceRules {
+                    shielded_output_policy: expected.shielded_output_policy(),
+                    ..strictest.rules
+                },
+                ..strictest
+            },
+            "{version:?}"
+        );
+    }
+}
+
+#[test]
 fn standard_script_detection() {
     assert!(is_standard_output_script(&p2pkh_script()));
 
@@ -120,11 +166,13 @@ fn the_wire_header_requires_a_known_branch_that_carries_its_transaction_version(
     let nu8 = u32::from(BranchId::Nu8);
     v6.header.consensus_branch_id = nu8;
     assert_eq!(
-        validate_records(&v6, &DeviceBounds::MOST_PERMISSIVE),
+        validate_records(&v6, &DeviceBounds::NU7),
         Err(vec![LimitViolation::BranchIdUnsupportedByDevice {
             got: nu8
         }])
     );
+    validate_records(&v6, &DeviceBounds::V3_12_0)
+        .expect("v3.12.0 accepts the NU8 header on the standard stream");
 }
 
 #[test]
@@ -320,6 +368,7 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
         ("3.9.2", DeviceBounds::V3_9_2),
         ("3.9.3", DeviceBounds::V3_9_3),
         ("3.9.4", DeviceBounds::V3_9_4),
+        ("3.12.0", DeviceBounds::V3_12_0),
         ("most restrictive", DeviceBounds::MOST_RESTRICTIVE),
         ("most permissive", DeviceBounds::MOST_PERMISSIVE),
     ] {
@@ -391,9 +440,12 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
 #[test]
 fn the_fallback_bounds_bracket_every_real_set() {
     let real = [
+        DeviceBounds::V3_6_0,
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
         DeviceBounds::V3_9_4,
+        DeviceBounds::NU7,
+        DeviceBounds::V3_12_0,
     ];
     let most = DeviceBounds::MOST_PERMISSIVE;
     let strictest = DeviceBounds::MOST_RESTRICTIVE;
@@ -422,13 +474,28 @@ fn the_fallback_bounds_bracket_every_real_set() {
         strictest.hashed_memo_review(),
         real.iter().all(DeviceBounds::hashed_memo_review)
     );
-    // Likewise a branch: NU7 is known to no real app, so to neither set.
-    assert_eq!(most.nu7_branch(), real.iter().any(DeviceBounds::nu7_branch));
-    assert_eq!(
-        strictest.nu7_branch(),
-        real.iter().all(DeviceBounds::nu7_branch)
-    );
-    assert!(!most.nu7_branch());
+    for branch in [
+        BranchId::Sprout,
+        BranchId::Overwinter,
+        BranchId::Sapling,
+        BranchId::Blossom,
+        BranchId::Heartwood,
+        BranchId::Canopy,
+        BranchId::Nu5,
+        BranchId::Nu6,
+        BranchId::Nu6_1,
+        BranchId::Nu6_2,
+        BranchId::Nu6_3,
+        BranchId::Nu7,
+        BranchId::Nu8,
+    ] {
+        let accepts =
+            |bounds: &DeviceBounds| bounds.branch_support(branch) == BranchSupport::Accepted;
+        assert_eq!(accepts(&most), real.iter().any(accepts), "{branch:?}");
+        assert_eq!(accepts(&strictest), real.iter().all(accepts), "{branch:?}");
+    }
+    assert!(most.nu7_branch());
+    assert!(!strictest.nu7_branch());
 
     for bounds in [most, strictest].iter().chain(real.iter()) {
         assert_eq!(
@@ -436,7 +503,7 @@ fn the_fallback_bounds_bracket_every_real_set() {
             MAX_DISPLAYED_SHIELDED_OUTPUTS
         );
         assert_eq!(bounds.retained_memo_bytes(), MAX_RETAINED_MEMO_BYTES);
-        // One change output on every known version (`is_change_found`).
+        // The standard stream limits change to one output.
         assert_eq!(bounds.change_outputs(), MAX_CHANGE_OUTPUTS);
     }
     assert_eq!(MAX_CHANGE_OUTPUTS, 1);

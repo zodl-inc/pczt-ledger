@@ -123,10 +123,7 @@ fn a_review_with_no_outputs_is_refused_with_viewing_keys() {
 #[test]
 fn modern_review_limits_exclude_zero_change_and_memos_but_refuse_zero_payments() {
     let legacy = DeviceBounds::V3_9_3;
-    let modern = DeviceBounds {
-        shielded_output_policy: ShieldedOutputPolicy::AuthenticatedChange,
-        ..legacy
-    };
+    let modern = DeviceBounds::V3_12_0;
     let plan_with = |output| {
         let mut plan = v5_plan_with_outputs(Vec::new());
         plan.shielded_outputs.orchard = vec![output];
@@ -166,10 +163,7 @@ fn modern_review_limits_exclude_zero_change_and_memos_but_refuse_zero_payments()
 #[test]
 fn modern_review_detects_all_zero_shielded_outputs_without_viewing_keys() {
     let legacy = DeviceBounds::V3_9_4;
-    let modern = DeviceBounds {
-        shielded_output_policy: ShieldedOutputPolicy::AuthenticatedChange,
-        ..legacy
-    };
+    let modern = DeviceBounds::V3_12_0;
     let mut plan = v5_plan_with_outputs(Vec::new());
     assert!(validate_plan(&plan, &modern).is_ok());
     plan.shielded_outputs.orchard =

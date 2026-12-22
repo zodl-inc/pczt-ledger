@@ -70,7 +70,8 @@ use crate::apdu::encode::{
 use crate::apdu::{Apdu, StatusClass, StatusWord};
 use crate::apply::{apply_device_signatures_to_bytes, ApplyError, DeviceSignatures};
 use crate::limits::{
-    path_compliance_error, validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation, Section,
+    path_compliance_error, validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation,
+    Section, MIN_VERSION_PCZT,
 };
 use crate::pairing::{device_identity_path, DeviceIdentity};
 use crate::plan::{
@@ -154,38 +155,31 @@ pub struct SessionParams {
     pub(crate) transparent_account_key: Option<TransparentAccountKey>,
     /// The account's shielded viewing keys, if the caller has them.
     ///
-    /// They change nothing about what is streamed. They let the display-budget
-    /// and change-output checks reach the device's own answer instead of an
-    /// approximation of it — see
-    /// [`crate::plan::Plan::displayed_shielded_outputs`] — and they are what
-    /// makes three more of the device's checks possible at all: the
-    /// undecryptable-output refusal, the memo retention budget
-    /// ([`crate::plan::Plan::displayed_memos`]) and the binding of the key
-    /// itself to every real spend. `None` refuses some transactions the device
-    /// would have taken (split change), and lets shapes through that the
-    /// device refuses mid-stream (a zero-valued output encrypted under the
-    /// account's own OVK, which the host cannot tell from a padding dummy
-    /// without the key; a nonzero output no key opens; memos past the
-    /// retention budget); nothing is ever signed in any of these cases.
+    /// The keys make change and display-budget accounting exact and let the
+    /// host verify recoverability, count retained memos, and bind real spends
+    /// to the account. Without them, preflight can refuse a transaction the
+    /// device accepts or miss a condition the device refuses.
+    ///
+    /// Preserve a zero-valued payment's `user_address` so preflight can
+    /// require evidence that the device will show it. On older apps, the
+    /// account's viewing keys can establish this through sender recovery.
+    /// From v3.11.1, the app skips undeclared zero-valued shielded outputs
+    /// even when the sender could recover them.
     pub(crate) viewing_keys: Option<AccountViewingKeys>,
     /// Which bounds an app version this crate has not been checked against is
     /// held to, if such a device is to be accepted at all.
     ///
-    /// [`DeviceCaps::bounds`] answers `None` for a version above the newer
-    /// firmware pin: a newer app is not assumed to be at least as permissive,
-    /// and this crate has not read its constants either, so there is no set
-    /// to derive. `None` here refuses such a device before any transaction
-    /// byte goes out ([`SessionError::UnknownDeviceVersion`]); `Some` takes
-    /// the choice explicitly, and the two sets that make it are
-    /// [`DeviceBounds::MOST_RESTRICTIVE`] — the strictest combination of every
-    /// known set, so a plan that passes is one every known app would take —
-    /// and [`DeviceBounds::MOST_PERMISSIVE`].
+    /// [`DeviceCaps::bounds`] answers `None` for unrecognized releases.
+    /// `None` here refuses such a device before any transaction byte goes
+    /// out ([`SessionError::UnknownDeviceVersion`]); `Some` sets the fallback
+    /// explicitly, for example to [`DeviceBounds::V3_12_0`].
     ///
-    /// It selects record bounds and nothing else. The session's first command
-    /// still reads the connected device's version and refuses to continue
-    /// unless it derives the session's [`DeviceCaps`]
-    /// ([`SessionError::CapsMismatch`]), and every other rule — the instruction
-    /// gating, the field shapes, the review budgets — is unchanged.
+    /// Historical introductions cap the selected record limits, memo-hash
+    /// support and branch support. The reported firmware determines how
+    /// shielded outputs are classified for review. The session's first
+    /// command still reads the connected device's version and refuses to
+    /// continue unless it derives the session's [`DeviceCaps`]
+    /// ([`SessionError::CapsMismatch`]).
     pub(crate) unknown_version_bounds: Option<DeviceBounds>,
 }
 
@@ -257,10 +251,9 @@ impl SessionParams {
     /// Sets the bounds an app version this crate has not been checked against
     /// is held to; see [`SessionParams::unknown_version_bounds`].
     ///
-    /// `Some(DeviceBounds::MOST_RESTRICTIVE)` is the conservative choice,
-    /// though not a promise about the newer app's own bounds (see
-    /// [`DeviceBounds::MOST_RESTRICTIVE`]). `None`, the default, refuses such a
-    /// device instead.
+    /// Select a profile that covers the intended consensus branch.
+    /// [`DeviceBounds::MOST_RESTRICTIVE`] accepts branches through NU6.2 only.
+    /// `None`, the default, refuses a device whose version has no known profile.
     pub fn with_unknown_version_bounds(mut self, bounds: Option<DeviceBounds>) -> Self {
         self.unknown_version_bounds = bounds;
         self
@@ -369,14 +362,11 @@ impl core::error::Error for LedgerViolation {
 /// # Choosing `bounds`
 ///
 /// A caller that has run `GET_FIRMWARE_VERSION` passes what
-/// [`DeviceCaps::bounds`] returned. A caller that has not — a pre-flight run
-/// before any device is opened — passes [`DeviceBounds::MOST_PERMISSIVE`], so
-/// that a transaction only a newer app can take is not refused before its
-/// version has been read; the version-gated check then runs inside
-/// [`LedgerSignSession::new`]. [`DeviceBounds::MOST_RESTRICTIVE`] is the
-/// conservative choice, for a caller that will never learn the version or that
-/// reads a version above the newer firmware pin, for which
-/// [`DeviceCaps::bounds`] returns `None` rather than choosing.
+/// [`DeviceCaps::bounds`] returned. Before probing, callers can use
+/// [`DeviceBounds::MOST_PERMISSIVE`] to check the largest known limits. This
+/// still uses legacy shielded-output rules, which can count a zero-valued
+/// output a newer app skips. Use [`preflight`] with the reported version and
+/// session parameters for the version-specific result.
 ///
 /// # Errors
 ///
@@ -408,7 +398,7 @@ pub fn validate_for_ledger_with_keys(
     bounds: &DeviceBounds,
     keys: Option<&AccountViewingKeys>,
 ) -> Result<Plan, Vec<LedgerViolation>> {
-    validate_pczt(pczt, bounds, keys, None)
+    validate_pczt(pczt, bounds, keys, None, None)
 }
 
 fn validate_pczt(
@@ -416,11 +406,21 @@ fn validate_pczt(
     bounds: &DeviceBounds,
     keys: Option<&AccountViewingKeys>,
     replacement_change: Option<&ChangeInfo>,
+    caps: Option<&DeviceCaps>,
 ) -> Result<Plan, Vec<LedgerViolation>> {
     let plan = build_plan_for_bounds(pczt, keys, bounds).map_err(|e| match e {
         PlanError::SaplingPresent => vec![LedgerViolation::SaplingPresent],
         other => vec![LedgerViolation::Plan(other)],
     })?;
+
+    if let Some(caps) = caps {
+        validate_against_caps(plan.stream(), caps).map_err(|violations| {
+            violations
+                .into_iter()
+                .map(LedgerViolation::Limit)
+                .collect::<Vec<_>>()
+        })?;
+    }
 
     if let Err(mut violations) = validate_plan(&plan, bounds) {
         // The plan carries the original output's sole derivation entry. The
@@ -494,9 +494,9 @@ impl core::fmt::Display for Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAction {
     /// The next APDU carries `P2_PCZT_FINISHED`, which triggers the on-device
-    /// review. Its reply arrives only once the user approves or rejects, so a
-    /// transport should lift its timeout and tell the user to look at the
-    /// device.
+    /// review. Its reply can wait for the user to approve the transaction,
+    /// reject it or dismiss a refusal, so a transport should lift its timeout
+    /// and tell the user to look at the device.
     ReviewTransaction,
 }
 
@@ -566,7 +566,12 @@ pub enum SessionError {
         /// The index that does not fit.
         index: usize,
     },
-    /// The user declined on the device (`0x6985`, `AppSW::Deny`).
+    /// The device returned the cancellation status (`0x6985`, `AppSW::Deny`).
+    ///
+    /// At final review the user may have declined the transaction or, from
+    /// v3.11.0, its review warning. From v3.11.1 the app also returns this
+    /// status when it refuses the transaction itself. The status cannot
+    /// distinguish that refusal from a user rejection.
     UserRejected {
         /// Which command was outstanding.
         stage: Stage,
@@ -574,12 +579,10 @@ pub enum SessionError {
     /// The device reports an app version this crate has not been checked
     /// against, and no bounds were chosen for such a version.
     ///
-    /// [`DeviceCaps::bounds`] answers `None` above the newer firmware pin
-    /// rather than assuming a newer app is at least as permissive. Set
-    /// [`SessionParams::unknown_version_bounds`] — to
-    /// [`DeviceBounds::MOST_RESTRICTIVE`], the strictest combination of every
-    /// known set, or to [`DeviceBounds::MOST_PERMISSIVE`] — to accept such a
-    /// device.
+    /// [`DeviceCaps::bounds`] answers `None` for gaps and versions beyond
+    /// the firmware pin. Set
+    /// [`SessionParams::with_unknown_version_bounds`] to a profile that
+    /// covers the intended consensus branch to accept such a device.
     UnknownDeviceVersion {
         /// The app version the session was built for, `(major, minor, patch)`.
         version: (u8, u8, u8),
@@ -746,11 +749,15 @@ impl core::fmt::Display for SessionError {
             ),
             SessionError::UnknownDeviceVersion { version } => write!(
                 f,
-                "app v{}.{}.{} is newer than any version this crate has been checked against, \
-                 and no bounds were chosen for such a version; pass \
-                 SessionParams::with_unknown_version_bounds to hold it to the most restrictive \
-                 or the most permissive known set",
+                "app v{}.{}.{} has no known profile and no fallback bounds were chosen; use \
+                 SessionParams::with_unknown_version_bounds with a profile that covers the \
+                 intended consensus branch",
                 version.0, version.1, version.2
+            ),
+            SessionError::UserRejected {
+                stage: Stage::Streaming,
+            } => f.write_str(
+                "the device denied the transaction: the user declined or the device could not verify it",
             ),
             SessionError::UserRejected { stage } => {
                 write!(f, "the user declined on the device during {stage}")
@@ -1065,16 +1072,22 @@ fn prepare(
     caps: &DeviceCaps,
     params: &SessionParams,
 ) -> Result<(crate::shape::Shaped, Plan), SessionError> {
-    // Against the *connected* app's bounds, which is what makes a
-    // transaction of eleven actions refused here for a v3.9.2 device and
-    // accepted for a v3.9.3 one. A version above the newer firmware pin has
-    // no set of its own, and this crate does not choose one on the caller's
-    // behalf: either the caller said which bounds such a device is held to,
-    // or the session refuses it before the first APDU.
+    if !caps.pczt() {
+        return Err(SessionError::Validation(vec![LedgerViolation::Limit(
+            LimitViolation::PcztUnsupported {
+                version: caps.version(),
+                required: MIN_VERSION_PCZT,
+            },
+        )]));
+    }
+
+    // The reported release determines the known bounds. For an unknown
+    // release, fallback is explicit and cannot bypass an introduction.
     let bounds = match caps.bounds() {
         Some(bounds) => bounds,
         None => params
             .unknown_version_bounds
+            .map(|bounds| bounds.for_unknown_version(caps.version()))
             .ok_or(SessionError::UnknownDeviceVersion {
                 version: caps.version(),
             })?,
@@ -1084,6 +1097,7 @@ fn prepare(
         &bounds,
         params.viewing_keys.as_ref(),
         params.change.as_ref(),
+        Some(caps),
     )
     .map_err(|violations| {
         // Preserve the session's path error when only path violations remain.
@@ -1141,10 +1155,6 @@ fn prepare(
     validate_plan(&plan, &bounds).map_err(|v| {
         SessionError::Validation(v.into_iter().map(LedgerViolation::Limit).collect())
     })?;
-    validate_against_caps(plan.stream(), caps).map_err(|v| {
-        SessionError::Validation(v.into_iter().map(LedgerViolation::Limit).collect())
-    })?;
-
     Ok((shaped, plan))
 }
 
@@ -1306,7 +1316,8 @@ impl LedgerSignSession {
     /// worth building:
     ///
     /// - **`true`** after a user rejection — the user may approve on a second
-    ///   pass — and after a device refusal whose status word
+    ///   pass. At final review, the same status can also mean a device
+    ///   refusal. Also `true` after a device refusal whose status word
     ///   [`StatusWord::is_transient`]: a device condition (`MemoryProblem`, a
     ///   `BadState` from a desynchronized transport, a locked device, a spent
     ///   `0x6901` budget) that clears with the context.
@@ -1471,7 +1482,7 @@ impl LedgerSignSession {
             StatusClass::UserCancel => {
                 return Err(self.fail(SessionError::UserRejected {
                     stage: kind.stage(),
-                }))
+                }));
             }
             StatusClass::WrongApp => return Err(self.fail(SessionError::WrongApp { status })),
             StatusClass::Fatal => {

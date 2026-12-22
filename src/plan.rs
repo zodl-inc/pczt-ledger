@@ -168,8 +168,8 @@ pub enum PlanError {
     /// The device refuses it at the header (`BranchId::try_from` in
     /// `parse_global`, `src/parser/pczt/common.rs` @ `22dc385`) and the `pczt`
     /// extractor refuses it in the return path (`UnknownConsensusBranchId`).
-    /// The device's set is smaller: every known app also refuses NU7 and NU8;
-    /// those refusals are
+    /// The device's set can be smaller: older app versions also refuse newer
+    /// consensus branches this crate knows; that refusal is
     /// [`crate::limits::LimitViolation::BranchIdUnsupportedByDevice`].
     UnknownBranchId {
         /// The value in the PCZT.
@@ -774,8 +774,7 @@ fn check_user_address(
 /// How the device renders one displayed shielded output's memo, which is
 /// what its memo retention budget is counted over.
 ///
-/// Mirrors `memo_display` in `src/parser/pczt.rs` @ `1a0f649`, which
-/// classifies memos as `22dc385` did. The budget
+/// Mirrors `memo_display` in `src/parser/pczt.rs` @ `3cabb654`. The budget
 /// itself is applied in [`validate_plan`], in stream order,
 /// because whether a text memo is kept as text depends on what the earlier
 /// outputs retained.
@@ -1060,7 +1059,7 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         Err(violations) => violations,
     };
 
-    let policy = bounds.shielded_output_policy;
+    let policy = bounds.shielded_output_policy();
     for (section, index, review) in plan.reviews(policy) {
         match review {
             Review::UnreviewedPayment => {
@@ -1106,7 +1105,7 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
                 }
                 // An app before v3.9.4 hashes it with an uninitialized
                 // context; see `DeviceBounds::hashed_memo_review`.
-                if !bounds.hashed_memo_review {
+                if !bounds.hashed_memo_review() {
                     out.push(LimitViolation::HashedMemoUnsupported { section, index });
                 }
                 retained += MEMO_HASH_DISPLAY_LEN;
@@ -1329,7 +1328,7 @@ pub(crate) fn build_plan_for_bounds(
     keys: Option<&crate::viewing::AccountViewingKeys>,
     bounds: &DeviceBounds,
 ) -> Result<Plan, PlanError> {
-    build_with_policy(pczt, keys, bounds.shielded_output_policy, None)
+    build_with_policy(pczt, keys, bounds.shielded_output_policy(), None)
 }
 
 /// Rebuilds the validated plan after the shaping Updater. `pczt` must be the

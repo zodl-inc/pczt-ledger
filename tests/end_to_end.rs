@@ -104,7 +104,11 @@ use pczt_ledger::{
         Ins, StatusWord,
     },
     apply::{apply_device_signatures, normalize_ledger_der, ApplyError, DeviceSignatures},
-    limits::{DeviceBounds, DeviceCaps, LimitViolation, Section},
+    limits::{
+        BranchSupport, DeviceBounds, DeviceCaps, LimitViolation, Section, FIRMWARE_PIN,
+        MIN_VERSION_IRONWOOD, MIN_VERSION_MEMO_HASH_FIX, MIN_VERSION_NU7, MIN_VERSION_NU8,
+        MIN_VERSION_PCZT, MIN_VERSION_RAISED_BOUNDS, MIN_VERSION_USER_ADDRESS,
+    },
     pairing::{self, VkStep},
     plan::{build_plan, build_plan_with_keys, validate_plan, PlanError, UserAddressRefusal},
     session::{
@@ -542,8 +546,18 @@ fn fixture_v5_transparent_only() -> Fixture {
 /// unstamped when `stamp_pubkey` is `None` — the shape a PCZT has before the
 /// wallet's own Updater pass, and the one whose transparent maps are empty.
 fn fixture_v5_transparent_only_with(stamp_pubkey: Option<[u8; 33]>) -> Fixture {
-    let params = v5_network();
+    fixture_v5_transparent_only_for(v5_network(), stamp_pubkey)
+}
+
+fn fixture_v5_transparent_only_for(
+    params: LocalNetwork,
+    stamp_pubkey: Option<[u8; 33]>,
+) -> Fixture {
+    const INPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(1_000_000);
     let t = transparent_keys(&params);
+    let fee_rule = zip317::FeeRule::standard();
+    let fee = (fee_rule.marginal_fee(&params, TARGET_HEIGHT.into()) * fee_rule.grace_actions())
+        .expect("one input and one output are within the grace actions");
 
     let mut builder = Builder::new(
         params,
@@ -563,22 +577,24 @@ fn fixture_v5_transparent_only_with(stamp_pubkey: Option<[u8; 33]>) -> Fixture {
         },
     );
     builder
+        .propose_version::<zip317::FeeError>(TxVersion::V5)
+        .expect("a transparent-only V5 transaction is valid in this branch");
+    builder
         .add_transparent_p2pkh_input(
             t.pubkey,
             OutPoint::new([1u8; 32], 1),
-            TxOut::new(
-                Zatoshis::const_from_u64(1_000_000),
-                t.address.script().into(),
-            ),
+            TxOut::new(INPUT_VALUE, t.address.script().into()),
         )
         .expect("transparent input");
-    // 1_000_000 less the ZIP 317 fee for one input and one output.
     builder
-        .add_transparent_output(&t.change_address, Zatoshis::const_from_u64(990_000))
+        .add_transparent_output(
+            &t.change_address,
+            (INPUT_VALUE - fee).expect("output value"),
+        )
         .expect("transparent output");
 
     let parts = builder
-        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .build_for_pczt(rand::rng(), &fee_rule)
         .expect("build_for_pczt");
 
     Fixture {
@@ -897,9 +913,17 @@ fn fixture_v5_orchard_spend_change_paid_twice() -> Fixture {
 /// the Ironwood bundle carries the padding actions plus the trailer that
 /// receives the `P2_PCZT_FINISHED` marker.
 fn fixture_v6_ironwood() -> Fixture {
-    let params = v6_network();
+    fixture_v6_ironwood_for(v6_network())
+}
+
+fn fixture_v6_ironwood_for(params: LocalNetwork) -> Fixture {
+    const INPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(1_000_000);
+    const LOGICAL_ACTIONS: usize = 3; // One transparent input and two padded Ironwood actions.
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
+    let fee_rule = zip317::FeeRule::standard();
+    let fee = (fee_rule.marginal_fee(&params, TARGET_HEIGHT.into()) * LOGICAL_ACTIONS)
+        .expect("transaction fee");
 
     let mut builder = Builder::new(
         params,
@@ -916,23 +940,20 @@ fn fixture_v6_ironwood() -> Fixture {
         .add_transparent_p2pkh_input(
             t.pubkey,
             OutPoint::new([1u8; 32], 1),
-            TxOut::new(
-                Zatoshis::const_from_u64(1_000_000),
-                t.address.script().into(),
-            ),
+            TxOut::new(INPUT_VALUE, t.address.script().into()),
         )
         .expect("transparent input");
     builder
         .add_ironwood_output::<zip317::FeeRule>(
             Some(fvk.to_ovk(Scope::External)),
             fvk.address_at(0u32, Scope::External),
-            Zatoshis::const_from_u64(985_000),
+            (INPUT_VALUE - fee).expect("output value"),
             MemoBytes::empty(),
         )
         .expect("ironwood output");
 
     let parts = builder
-        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .build_for_pczt(rand::rng(), &fee_rule)
         .expect("build_for_pczt");
 
     Fixture {
@@ -3282,42 +3303,6 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
         PlanError::UnknownBranchId { got: unknown },
     );
 
-    // NU7: a branch this crate's `zcash_protocol` knows and the extractor
-    // accepts for a v6 transaction, but no known app's header parser does
-    // (`zcash_protocol` 0.10.4 without `zcash_unstable = "nu7"`). The plan
-    // builds; validation against the device's bounds refuses it, before any
-    // APDU is queued.
-    let v6 = fixture_v6_ironwood();
-    for got in [u32::from(BranchId::Nu7), u32::from(BranchId::Nu8)] {
-        let retagged = patch_branch_id(v6.bytes.clone(), got);
-        let pczt = Pczt::parse(&retagged).expect("parses");
-        let plan = build_plan(&pczt).expect("the extractor accepts this branch for V6");
-        for bounds in [
-            DeviceBounds::V3_9_2,
-            DeviceBounds::V3_9_3,
-            DeviceBounds::V3_9_4,
-            DeviceBounds::MOST_PERMISSIVE,
-        ] {
-            let violations =
-                validate_plan(&plan, &bounds).expect_err("no pinned app knows this branch");
-            assert!(
-                violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got }),
-                "{violations:?}"
-            );
-        }
-        let err = LedgerSignSession::new(&retagged, caps(), v6.params(None))
-            .expect_err("the session refuses it before any APDU is queued");
-        assert!(
-            matches!(
-                &err,
-                SessionError::Validation(v) if v.contains(&LedgerViolation::Limit(
-                    LimitViolation::BranchIdUnsupportedByDevice { got }
-                ))
-            ),
-            "unexpected error: {err}"
-        );
-    }
-
     // A v5 transaction under NU6.3 is one the extractor accepts at the branch
     // check. What refuses this one is the Orchard pool's post-NU6.3 rule,
     // which the retag brings with it: the bundle becomes `orchard_v3`, and
@@ -3332,6 +3317,160 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
             section: Section::Orchard
         },
     );
+}
+
+#[test]
+fn nu6_3_is_not_sent_to_the_legacy_profile_even_in_v5() {
+    let network = v6_network();
+    let fixture = fixture_v5_transparent_only_for(
+        network,
+        Some(transparent_keys(&network).pubkey.serialize()),
+    );
+    let params = fixture.params(fixture.change_info());
+    let compatible = fixture_v5_transparent_only();
+    for (major, minor, patch) in [MIN_VERSION_PCZT, (3, 9, 1)] {
+        let old = DeviceCaps::from_version(major, minor, patch);
+        LedgerSignSession::new(
+            &compatible.bytes,
+            old,
+            compatible.params(compatible.change_info()),
+        )
+        .expect("the legacy profile accepts compatible transactions without fallback");
+
+        let err = LedgerSignSession::new(
+            &fixture.bytes,
+            old,
+            params
+                .clone()
+                .with_unknown_version_bounds(Some(DeviceBounds::V3_12_0)),
+        )
+        .expect_err("fallback cannot override the legacy profile's branch limit");
+        assert_eq!(
+            err,
+            SessionError::Validation(vec![LedgerViolation::Limit(
+                LimitViolation::BranchIdUnsupportedByDevice {
+                    got: u32::from(BranchId::Nu6_3),
+                },
+            )]),
+        );
+    }
+    LedgerSignSession::new(&fixture.bytes, caps(), params).expect("v3.9.2 recognizes NU6.3");
+}
+
+/// The first release that recognizes each branch accepts a transaction built
+/// for that branch in either supported format; a known older app and an
+/// explicitly opted-in version gap both refuse it before queuing an APDU.
+#[test]
+fn nu7_and_nu8_are_gated_before_streaming_in_v5_and_v6() {
+    /// The test network starts NU7 one block after NU6.3.
+    const NU7_ACTIVATION: BlockHeight = BlockHeight::from_u32(11);
+    /// The test network starts NU8 one block after NU7.
+    const NU8_ACTIVATION: BlockHeight = BlockHeight::from_u32(12);
+
+    for (branch, first, older, gap, nu8) in [
+        (
+            BranchId::Nu7,
+            MIN_VERSION_NU7,
+            MIN_VERSION_MEMO_HASH_FIX,
+            (3, 9, 5),
+            None,
+        ),
+        (
+            BranchId::Nu8,
+            MIN_VERSION_NU8,
+            (3, 11, 3),
+            (3, 11, 4),
+            Some(NU8_ACTIVATION),
+        ),
+    ] {
+        let network = v6_network()
+            .activating_through(NetworkUpgrade::Nu7, NU7_ACTIVATION)
+            .expect("ordered activations");
+        let network = match nu8 {
+            Some(height) => network
+                .activating_through(NetworkUpgrade::Nu8, height)
+                .expect("ordered activations"),
+            None => network,
+        };
+        let pubkey = transparent_keys(&network).pubkey.serialize();
+        for (fixture, format) in [
+            (
+                fixture_v5_transparent_only_for(network, Some(pubkey)),
+                TxFormat::V5,
+            ),
+            (fixture_v6_ironwood_for(network), TxFormat::V6),
+        ] {
+            let params = fixture.params(fixture.change_info());
+            for version in [older, gap] {
+                let err = LedgerSignSession::new(
+                    &fixture.bytes,
+                    DeviceCaps::from_version(version.0, version.1, version.2),
+                    params
+                        .clone()
+                        .with_unknown_version_bounds(Some(DeviceBounds::V3_12_0)),
+                )
+                .expect_err("the app's header parser does not know the branch");
+                assert!(
+                    matches!(
+                        &err,
+                        SessionError::Validation(v) if v.contains(&LedgerViolation::Limit(
+                            LimitViolation::BranchIdUnsupportedByDevice { got: u32::from(branch) },
+                        ))
+                    ),
+                    "{branch:?} on {version:?}: {err}"
+                );
+            }
+
+            let caps = DeviceCaps::from_version(first.0, first.1, first.2);
+            let mut session = LedgerSignSession::new(&fixture.bytes, caps, params.clone())
+                .expect("the introduction release supports the branch");
+            assert_eq!(session.plan().format(), format);
+            assert_eq!(session.plan().global().consensus_branch_id(), branch);
+            let mut device = FakeDevice::new();
+            device.version = first;
+            canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
+            run_session(&mut session, &mut device).expect("the standard stream completes");
+            assert_eq!(
+                device.log[..3]
+                    .iter()
+                    .map(|(ins, _, _)| *ins)
+                    .collect::<Vec<_>>(),
+                [
+                    Ins::GetFirmwareVersion.code(),
+                    Ins::GetWalletPublicKey.code(),
+                    Ins::PcztHeader.code(),
+                ],
+                "both authoritative probes precede the first transaction packet"
+            );
+            session.finish().expect("the detached signatures apply");
+
+            let (major, minor, patch) = FIRMWARE_PIN;
+            let forward = DeviceCaps::from_version(major, minor, patch + 1);
+            LedgerSignSession::new(
+                &fixture.bytes,
+                forward,
+                params
+                    .clone()
+                    .with_unknown_version_bounds(Some(DeviceBounds::V3_12_0)),
+            )
+            .expect("the pinned profile remains an explicit choice for forward versions");
+            let err = LedgerSignSession::new(
+                &fixture.bytes,
+                forward,
+                params.with_unknown_version_bounds(Some(DeviceBounds::MOST_RESTRICTIVE)),
+            )
+            .expect_err("forward versions cannot widen the selected fallback");
+            assert!(
+                matches!(
+                    &err,
+                    SessionError::Validation(v) if v.contains(&LedgerViolation::Limit(
+                        LimitViolation::BranchIdUnsupportedByDevice { got: u32::from(branch) },
+                    ))
+                ),
+                "{branch:?} on {forward:?}: {err}"
+            );
+        }
+    }
 }
 
 /// The app has no PCZT Sapling command at all, so a Sapling bundle would be
@@ -3476,34 +3615,31 @@ fn the_orchard_action_bound_moves_with_the_app_version() {
         .expect("11 actions are within a v3.9.3 app's bound of 32");
 }
 
-/// A session for an app version above the newer firmware pin refuses to build
+/// A session for an unknown app version refuses to build
 /// unless the caller says which bounds that version is held to. Nothing is
 /// chosen silently, and nothing is more permissive by default: the default,
 /// no choice at all, is a refusal before the first APDU.
 #[test]
 fn an_unrecognised_app_version_needs_an_explicit_choice_of_bounds() {
     let fixture = fixture_v5_transparent_only();
-    // One patch above the newer pin: `DeviceCaps::bounds` answers `None`.
-    let newer = DeviceCaps::from_version(3, 9, 5);
-    assert_eq!(newer.bounds(), None);
-
     let params = fixture.params(fixture.change_info());
     assert_eq!(params.unknown_version_bounds(), None);
-    assert_eq!(
-        LedgerSignSession::new(&fixture.bytes, newer, params.clone())
-            .expect_err("no bounds were chosen for an unrecognised version"),
-        SessionError::UnknownDeviceVersion { version: (3, 9, 5) }
-    );
+    let (major, minor, patch) = FIRMWARE_PIN;
+    for version in [(3, 9, 5), (major, minor, patch + 1)] {
+        let unknown = DeviceCaps::from_version(version.0, version.1, version.2);
+        assert_eq!(unknown.bounds(), None);
+        assert_eq!(
+            LedgerSignSession::new(&fixture.bytes, unknown, params.clone())
+                .expect_err("no bounds were chosen for an unrecognised version"),
+            SessionError::UnknownDeviceVersion { version }
+        );
 
-    // Either choice builds a session; each is the caller's, and made by name.
-    for bounds in [
-        DeviceBounds::MOST_RESTRICTIVE,
-        DeviceBounds::MOST_PERMISSIVE,
-    ] {
-        let chosen = params.clone().with_unknown_version_bounds(Some(bounds));
-        assert_eq!(chosen.unknown_version_bounds(), Some(bounds));
-        LedgerSignSession::new(&fixture.bytes, newer, chosen)
-            .expect("the caller chose the bounds for this version");
+        for bounds in [DeviceBounds::MOST_RESTRICTIVE, DeviceBounds::V3_12_0] {
+            let chosen = params.clone().with_unknown_version_bounds(Some(bounds));
+            assert_eq!(chosen.unknown_version_bounds(), Some(bounds));
+            LedgerSignSession::new(&fixture.bytes, unknown, chosen)
+                .expect("the caller chose the bounds for this version");
+        }
     }
 
     // A version the crate does know needs no choice, and ignores one.
@@ -3511,49 +3647,60 @@ fn an_unrecognised_app_version_needs_an_explicit_choice_of_bounds() {
         .expect("a recognised version derives its own bounds");
 }
 
-/// The bounds are derived from the version the device reported, and a version
-/// above the newer pin gets no set at all rather than a silently chosen one.
+/// Versions in the pre-Ironwood range share legacy bounds; newer versions
+/// get bounds only for exact releases.
 #[test]
 fn device_bounds_are_derived_from_the_reported_version() {
-    assert_eq!(
-        DeviceCaps::from_version(3, 9, 2).bounds(),
-        Some(DeviceBounds::V3_9_2)
-    );
-    assert_eq!(
-        DeviceCaps::from_version(3, 9, 3).bounds(),
-        Some(DeviceBounds::V3_9_3)
-    );
-    assert_eq!(
-        DeviceCaps::from_version(3, 9, 4).bounds(),
-        Some(DeviceBounds::V3_9_4)
-    );
-    // A version above the pin is one this crate has not been checked against:
-    // it is not assumed to keep the raised bounds, and it is not assumed into
-    // the strictest set either. The caller makes that choice.
-    for v in [(3, 9, 5), (3, 10, 0), (4, 0, 0)] {
+    for (version, bounds) in [
+        (MIN_VERSION_PCZT, DeviceBounds::MOST_RESTRICTIVE),
+        ((3, 6, 1), DeviceBounds::MOST_RESTRICTIVE),
+        ((3, 8, 9), DeviceBounds::MOST_RESTRICTIVE),
+        ((3, 9, 0), DeviceBounds::MOST_RESTRICTIVE),
+        ((3, 9, 1), DeviceBounds::MOST_RESTRICTIVE),
+        (MIN_VERSION_IRONWOOD, DeviceBounds::V3_9_2),
+        (MIN_VERSION_RAISED_BOUNDS, DeviceBounds::V3_9_3),
+        (MIN_VERSION_MEMO_HASH_FIX, DeviceBounds::V3_9_4),
+        (MIN_VERSION_NU8, DeviceBounds::V3_12_0),
+    ] {
         assert_eq!(
-            DeviceCaps::from_version(v.0, v.1, v.2).bounds(),
+            DeviceCaps::from_version(version.0, version.1, version.2).bounds(),
+            Some(bounds),
+            "{version:?}"
+        );
+    }
+    for version in [
+        MIN_VERSION_NU7,
+        MIN_VERSION_USER_ADDRESS,
+        (3, 11, 1),
+        (3, 11, 2),
+        (3, 11, 3),
+    ] {
+        let bounds = DeviceCaps::from_version(version.0, version.1, version.2)
+            .bounds()
+            .expect("known release");
+        assert!(bounds.nu7_branch(), "{version:?}");
+        assert_eq!(
+            bounds.branch_support(BranchId::Nu8),
+            BranchSupport::RefusedAtHeader,
+            "{version:?}"
+        );
+    }
+    for version in [
+        (2, 0, 0),
+        (3, 9, 5),
+        (3, 10, 1),
+        (3, 11, 4),
+        (3, 12, 1),
+        (4, 0, 0),
+    ] {
+        assert_eq!(
+            DeviceCaps::from_version(version.0, version.1, version.2).bounds(),
             None,
-            "v{}.{}.{}",
-            v.0,
-            v.1,
-            v.2
+            "{version:?}"
         );
     }
-    // Everything older is the pre-3.9.3 set.
-    for v in [(3, 9, 0), (3, 8, 9), (3, 6, 0), (2, 0, 0)] {
-        assert_eq!(
-            DeviceCaps::from_version(v.0, v.1, v.2).bounds(),
-            Some(DeviceBounds::V3_9_2),
-            "v{}.{}.{}",
-            v.0,
-            v.1,
-            v.2
-        );
-    }
-    // `MOST_RESTRICTIVE`, the conservative choice for such a version, is the
-    // strictest combination of the known sets: no count and no budget above
-    // either set's.
+    // `MOST_RESTRICTIVE` uses the smallest known record and review budgets.
+    // Its branch ceiling is NU6.2, including when used as fallback bounds.
     for known in [
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
@@ -4205,6 +4352,45 @@ fn a_zero_valued_output_under_the_accounts_ovk_claims_a_display_slot() {
     assert_eq!(exact.displayed_shielded_outputs(), 4);
     validate_for_ledger_with_keys(&unrecoverable, &DeviceBounds::V3_9_3, Some(&keys))
         .expect("an output no key opens takes no slot");
+}
+
+/// A firmware profile changes the interpretation of a zero-valued output
+/// even when the caller opts in with bounds from a different release.
+#[test]
+fn zero_valued_payment_checks_follow_the_review_firmware() {
+    let ovk = orchard_keys().1.to_ovk(Scope::External);
+    let fixture = fixture_v5_four_recipients_plus_zero_valued(Some(ovk));
+    let pczt = fixture.pczt();
+    for (version, fallback, authenticated) in [
+        (MIN_VERSION_USER_ADDRESS, None, false),
+        ((3, 10, 1), Some(DeviceBounds::V3_12_0), false),
+        ((3, 11, 1), None, true),
+        (FIRMWARE_PIN, None, true),
+        ((3, 12, 1), Some(DeviceBounds::MOST_RESTRICTIVE), true),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        let params = fixture
+            .params_with_keys(None, canned_viewing_keys())
+            .with_unknown_version_bounds(fallback);
+        let err = preflight(&pczt, caps, &params).expect_err("refused before streaming");
+        assert_eq!(
+            LedgerSignSession::new(&fixture.bytes, caps, params)
+                .expect_err("session uses the same preflight rules"),
+            err,
+        );
+        let SessionError::Validation(violations) = err else {
+            panic!("{version:?}: {err}");
+        };
+        match violations.as_slice() {
+            [LedgerViolation::Limit(LimitViolation::ZeroValuedOutputNotReviewed {
+                section: Section::Orchard,
+                ..
+            })] if authenticated => {}
+            [LedgerViolation::Limit(LimitViolation::TooManyDisplayedShieldedOutputs { .. })]
+                if !authenticated => {}
+            _ => panic!("{version:?}: {violations:?}"),
+        }
+    }
 }
 
 /// The host's change test is the device's first decryption trial, not an
@@ -4934,40 +5120,44 @@ fn v6_session_moves_the_finished_marker_to_ironwood() {
     assert_eq!(signed.transparent().inputs().len(), 1);
 }
 
-/// A user rejection mid-ceremony surfaces as a typed error, kills the session,
-/// and is restartable — from `PCZT_HEADER`, never by resending.
+/// The final review refusal is cancellation-like on every release. From
+/// v3.11.1 it doesn't establish whether the user rejected the review or the
+/// device declined to present it.
 #[test]
-fn user_rejection_kills_the_session_and_is_restartable() {
+fn final_review_deny_uses_the_cancellation_error() {
     let fixture = fixture_v5_orchard_spend();
-    let mut session = LedgerSignSession::new(
-        &fixture.bytes,
-        caps(),
-        fixture.params(fixture.change_info()),
-    )
-    .expect("session");
+    let user_rejected = SessionError::UserRejected {
+        stage: Stage::Streaming,
+    };
 
-    let mut device = FakeDevice::new();
-    canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
+    for version in [
+        MIN_VERSION_IRONWOOD,
+        MIN_VERSION_USER_ADDRESS,
+        (3, 11, 1),
+        FIRMWARE_PIN,
+    ] {
+        let mut session = LedgerSignSession::new(
+            &fixture.bytes,
+            DeviceCaps::from_version(version.0, version.1, version.2),
+            fixture.params(fixture.change_info()),
+        )
+        .expect("session");
+        let mut device = FakeDevice::new();
+        device.version = version;
+        device.fail_at = Some((review_exchange_index(&session), StatusWord::Deny.to_u16()));
 
-    // The review happens on the last packet of the PCZT payload, which is the
-    // one carrying `P2_PCZT_FINISHED`. Deny that one.
-    device.fail_at = Some((review_exchange_index(&session), StatusWord::Deny.to_u16()));
-
-    let err = run_session(&mut session, &mut device).expect_err("the user declined");
-    assert!(
-        matches!(
-            err,
-            SessionError::UserRejected {
-                stage: Stage::Streaming
-            }
-        ),
-        "unexpected error: {err:?}"
-    );
-    assert_eq!(session.stage(), Stage::Failed);
-    assert!(session.is_restartable());
-    // A dead session hands out nothing more, and never re-offers the same APDU.
-    assert_eq!(session.next_step(), PumpStep::Done);
-    assert!(session.finish().is_err());
+        let err = run_session(&mut session, &mut device).expect_err("review was denied");
+        assert_eq!(err, user_rejected, "{version:?}");
+        assert!(
+            err.to_string()
+                .contains("the user declined or the device could not verify it"),
+            "{version:?}: {err}"
+        );
+        assert_eq!(session.stage(), Stage::Failed);
+        assert!(session.is_restartable());
+        assert_eq!(session.next_step(), PumpStep::Done);
+        assert!(session.finish().is_err());
+    }
 }
 
 /// A `BadState` reply is fatal: the device tore down its transaction context,
@@ -6429,7 +6619,7 @@ fn a_v6_session_is_not_created_for_a_pre_ironwood_device() {
     let fixture = fixture_v6_ironwood();
     let err = LedgerSignSession::new(
         &fixture.bytes,
-        DeviceCaps::from_version(3, 8, 0),
+        DeviceCaps::from_version(MIN_VERSION_PCZT.0, MIN_VERSION_PCZT.1, MIN_VERSION_PCZT.2),
         fixture.params(None),
     )
     .expect_err("too old for Ironwood");
