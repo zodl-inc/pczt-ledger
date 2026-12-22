@@ -52,6 +52,11 @@ The wallet owns transaction construction, proving, and broadcast.
   supplied, the app's own per-run key-derivation budget, a change output the
   wallet did not declare — and the crate documentation names each such case
   where it arises.
+- **V5 and V6 transactions.** The Ledger wire formats carry V5 and V6 only.
+  V7 transactions, including ones with post-quantum transparent components,
+  are rejected before any command is sent. For supported transactions,
+  preflight checks that every supplied `user_address` identifies the receiver
+  actually paid on the transaction's network.
 - **Shielded outputs the device can open.** The app reviews a shielded output
   only by decrypting it: change under the account's internal IVK, anything
   else under the account's external OVK. A Ledger account's transactions must
@@ -96,7 +101,7 @@ engineering rules.
 
 ## Minimum Supported Rust Version
 
-Rust **1.88** or newer.
+Rust **1.91** or newer.
 
 ## License
 

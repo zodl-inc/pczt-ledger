@@ -47,7 +47,7 @@ use orchard::{
     pczt::UnsupportedBundleVersion,
 };
 use subtle::ConstantTimeEq;
-use zcash_transparent::keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 
 use crate::apdu::encode::COMPRESSED_PUBKEY_SIZE;
 
@@ -128,9 +128,7 @@ impl TransparentAccountKey {
 /// The account's shielded viewing keys, in the form the display count needs.
 ///
 /// Built by the caller from the Orchard item of the account's UFVK
-/// (`zcash_keys::keys::UnifiedFullViewingKey::decode(…).orchard()`); this crate
-/// deliberately does not depend on `zcash_keys`, so the decode happens above
-/// it.
+/// (`zcash_keys::keys::UnifiedFullViewingKey::decode(…).orchard()`).
 ///
 /// This wrapper's `Debug` shows nothing of the key: it identifies and decrypts
 /// every note the account has ever received. The `orchard::keys::FullViewingKey`

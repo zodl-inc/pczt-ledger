@@ -54,7 +54,7 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
 use pczt::Pczt;
-use zcash_transparent::keys::NonHardenedChildIndex;
+use zcash_keys::keys::transparent::NonHardenedChildIndex;
 use zeroize::Zeroizing;
 use zip32::AccountId;
 
@@ -1124,14 +1124,21 @@ impl LedgerSignSession {
     ///
     /// # Errors
     ///
-    /// [`SessionError::Parse`] when `bytes` are not a PCZT, then as
+    /// [`SessionError::Parse`] when `bytes` cannot be decoded, or
+    /// [`SessionError::Validation`] with [`PlanError::InvalidPczt`] if they
+    /// violate a transaction-wide PCZT invariant. Otherwise, as
     /// [`LedgerSignSession::new_from_pczt`].
     pub fn new(
         redacted_pczt: &[u8],
         caps: DeviceCaps,
         params: SessionParams,
     ) -> Result<Self, SessionError> {
-        let pczt = Pczt::parse(redacted_pczt).map_err(|e| SessionError::Parse(format!("{e:?}")))?;
+        let pczt = Pczt::parse(redacted_pczt).map_err(|e| match e {
+            pczt::ParseError::InvalidPczt(error) => {
+                SessionError::Validation(vec![LedgerViolation::Plan(PlanError::InvalidPczt(error))])
+            }
+            other => SessionError::Parse(format!("{other:?}")),
+        })?;
         Self::new_from_pczt(pczt, caps, params)
     }
 

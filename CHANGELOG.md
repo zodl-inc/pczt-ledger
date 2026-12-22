@@ -7,6 +7,32 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `plan::PlanError::InvalidPczt`, `shape::ShapeError::InvalidPczt`, and
+  `apply::ApplyError::InvalidPczt`.
+- `plan::PlanError::UserAddressRefused` and `plan::UserAddressRefusal`.
+- `shape::ShapeError::Encoding` and `shape::PcztEncodingReason`.
+
+### Changed
+
+- MSRV: Rust 1.88 → 1.91. Downstream crates passing a `Pczt` must use `pczt`
+  0.11; transparent key types are now from `zcash_keys::keys::transparent`.
+- Preflight checks each supplied `user_address` against the paid receiver and
+  network. Invalid PCZT invariants in serialized input are reported as
+  `SessionError::Validation` with `PlanError::InvalidPczt`.
+  Coin type 1 uses Testnet address validation in both planning and signature
+  application; Regtest-encoded Unified Addresses in `user_address` are refused
+  when using the Testnet app against regtest.
+- Address decoding via `zcash_address` accepts uppercase Bech32 and Bech32m
+  encodings, including paired UFVKs; mixed case remains invalid. Unified
+  Address decoding interprets typecode `0x04` as post-quantum P2SH, including
+  in Revision 0, and rejects invalid lengths or receiver combinations.
+- V7 transactions are refused before streaming, including transactions with
+  post-quantum transparent components. V5 and V6 must fit their respective
+  PCZT encodings. NU8, now recognized by the dependencies, is refused by the
+  supported Ledger firmware.
+
 ## [0.1.0-pre.0] - 2026-10-02
 
 Initial release.

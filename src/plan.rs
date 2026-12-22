@@ -36,10 +36,14 @@ use pczt::{
     roles::verifier::{OrchardError, TransparentError, Verifier},
     Pczt,
 };
+use zcash_address::{ConversionError, ZcashAddress};
+use zcash_keys::address::{Address, Receiver};
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, OrchardProtocolRevision},
+    consensus::{BlockHeight, BranchId, NetworkType, OrchardProtocolRevision},
+    constants::V7_TX_VERSION,
     value::Zatoshis,
 };
+use zcash_transparent::address::TransparentAddress;
 
 use crate::apdu::encode::{
     BundleTrailerRecord, DerivationPath, ShieldedActionRecord, StreamPlan, TransparentDerivation,
@@ -47,7 +51,7 @@ use crate::apdu::encode::{
     NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
-    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Section,
+    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Network, Section,
     MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
 
@@ -137,6 +141,18 @@ impl GlobalFields {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PlanError {
+    /// The PCZT violates a transaction-wide invariant checked by the Verifier.
+    InvalidPczt(pczt::ValidationError),
+    /// The output's `user_address` does not identify its paid receiver on the
+    /// transaction's network.
+    UserAddressRefused {
+        /// The output's section.
+        section: Section,
+        /// The output's index within the section.
+        index: usize,
+        /// Why the address was refused.
+        reason: UserAddressRefusal,
+    },
     /// `tx_version` / `version_group_id` are not a V5 or V6 pair.
     UnsupportedTxVersion {
         /// The transaction version.
@@ -150,8 +166,8 @@ pub enum PlanError {
     /// The device refuses it at the header (`BranchId::try_from` in
     /// `parse_global`, `src/parser/pczt/common.rs` @ `22dc385`) and the `pczt`
     /// extractor refuses it in the return path (`UnknownConsensusBranchId`).
-    /// The device's set is smaller: every known app also refuses NU7, which
-    /// this crate's `zcash_protocol` knows; that refusal is
+    /// The device's set is smaller: every known app also refuses NU7 and NU8;
+    /// those refusals are
     /// [`crate::limits::LimitViolation::BranchIdUnsupportedByDevice`].
     UnknownBranchId {
         /// The value in the PCZT.
@@ -500,6 +516,17 @@ pub enum PlanError {
 impl core::fmt::Display for PlanError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            PlanError::InvalidPczt(error) => write!(f, "invalid PCZT: {error}"),
+            PlanError::UserAddressRefused {
+                section,
+                index,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "{section} {index} records the address the user entered, but {reason}"
+                )
+            }
             PlanError::UnsupportedTxVersion {
                 tx_version,
                 version_group_id,
@@ -681,7 +708,77 @@ impl core::fmt::Display for PlanError {
     }
 }
 
-impl core::error::Error for PlanError {}
+impl core::error::Error for PlanError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidPczt(error) => Some(error),
+            Self::UserAddressRefused { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// Why an output's `user_address` was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UserAddressRefusal {
+    /// The string is not a Zcash address.
+    NotAnAddress,
+    /// The address is for a different network.
+    WrongNetwork {
+        /// The transaction's network.
+        expected: NetworkType,
+        /// The address's network.
+        actual: NetworkType,
+    },
+    /// The address does not contain the paid receiver, or the output has none.
+    MissingPaidReceiver,
+    /// The transaction's coin type does not name a supported network.
+    UnknownNetwork,
+}
+
+impl core::fmt::Display for UserAddressRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotAnAddress => f.write_str("it is not a Zcash address"),
+            Self::WrongNetwork { expected, actual } => {
+                write!(
+                    f,
+                    "it belongs to {actual:?}; the transaction uses {expected:?}"
+                )
+            }
+            Self::MissingPaidReceiver => {
+                f.write_str("it does not contain the receiver of this output")
+            }
+            Self::UnknownNetwork => f.write_str("the transaction's network is unknown"),
+        }
+    }
+}
+
+impl core::error::Error for UserAddressRefusal {}
+
+fn check_user_address(
+    encoded: &str,
+    receiver: Option<Receiver>,
+    network: Option<NetworkType>,
+) -> Result<(), UserAddressRefusal> {
+    let address =
+        ZcashAddress::try_from_encoded(encoded).map_err(|_| UserAddressRefusal::NotAnAddress)?;
+    let receiver = receiver.ok_or(UserAddressRefusal::MissingPaidReceiver)?;
+    let network = network.ok_or(UserAddressRefusal::UnknownNetwork)?;
+    if receiver.corresponds_on(network, &address) {
+        return Ok(());
+    }
+    if !receiver.corresponds(&address) {
+        return Err(UserAddressRefusal::MissingPaidReceiver);
+    }
+    match address.convert_if_network::<Address>(network) {
+        Err(ConversionError::IncorrectNetwork { expected, actual }) => {
+            Err(UserAddressRefusal::WrongNetwork { expected, actual })
+        }
+        _ => Err(UserAddressRefusal::MissingPaidReceiver),
+    }
+}
 
 /// How the device renders one displayed shielded output's memo, which is
 /// what its memo retention budget is counted over.
@@ -945,15 +1042,22 @@ impl Plan {
 
 /// Reads the `common::Global` fields.
 ///
-/// Every field is taken through `pczt::common::Global`'s own accessor; see
-/// [`PlanError::UnknownBranchId`] for the one conversion applied here.
+/// Every field is taken through `pczt::common::Global`'s own accessor.
 ///
 /// # Errors
 ///
-/// [`PlanError::UnknownBranchId`] when `consensus_branch_id` is not a branch
-/// this crate's `zcash_protocol` knows.
+/// [`PlanError::UnsupportedTxVersion`] for V7, or [`PlanError::UnknownBranchId`]
+/// when `consensus_branch_id` is not a branch this crate's `zcash_protocol` knows.
 pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
     let global = pczt.global();
+
+    // V7 has no Ledger wire format, regardless of its branch or bundles.
+    if *global.tx_version() == V7_TX_VERSION {
+        return Err(PlanError::UnsupportedTxVersion {
+            tx_version: *global.tx_version(),
+            version_group_id: *global.version_group_id(),
+        });
+    }
 
     let got = *global.consensus_branch_id();
     let consensus_branch_id =
@@ -1129,6 +1233,7 @@ const fn device_knows_branch(branch: BranchId, bounds: &DeviceBounds) -> bool {
         | BranchId::Nu6_2
         | BranchId::Nu6_3 => true,
         BranchId::Nu7 => bounds.nu7_branch,
+        BranchId::Nu8 => false,
     }
 }
 
@@ -1273,19 +1378,23 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 /// value sum that is not the actions' or does not fit the trailer, and,
 /// with keys, a viewing key for another account or an output that opens
 /// under neither key.
+/// [`PlanError::InvalidPczt`] reports a transaction-wide Verifier failure.
+/// [`PlanError::UserAddressRefused`] reports a `user_address` that does not
+/// identify the paid receiver on the transaction's network.
 pub fn build_plan_with_keys(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
 ) -> Result<Plan, PlanError> {
+    let global = read_global(pczt)?;
     // No pool this plan cannot carry may hold data: a bundle the stream
     // never sends would be invisible to the review and the signatures alike.
     if pczt.has_data_in_pool(zcash_protocol::PoolType::SAPLING) {
         return Err(PlanError::SaplingPresent);
     }
 
-    let global = read_global(pczt)?;
     let format = global.format()?;
     check_branch_id(&global, format)?;
+    let network = Network::from_coin_type(global.coin_type).map(Network::network_type);
 
     // The Ironwood section is parsed only for V6 below, so a V5 PCZT that
     // carries Ironwood actions has to be refused here rather than silently
@@ -1335,6 +1444,7 @@ pub fn build_plan_with_keys(
     // the `reserve_exact` discipline below covers this crate's own buffers
     // only.
     let verifier = Verifier::new(pczt.clone())
+        .map_err(PlanError::InvalidPczt)?
         .with_transparent::<PlanError, _>(|bundle| {
             for (index, input) in bundle.inputs().iter().enumerate() {
                 if input.required_time_lock_time().is_some()
@@ -1379,6 +1489,17 @@ pub fn build_plan_with_keys(
             }
 
             for (index, output) in bundle.outputs().iter().enumerate() {
+                if let Some(address) = output.user_address().as_deref() {
+                    let receiver = TransparentAddress::from_script_pubkey(output.script_pubkey())
+                        .map(Receiver::Transparent);
+                    check_user_address(address, receiver, network).map_err(|reason| {
+                        TransparentError::Custom(PlanError::UserAddressRefused {
+                            section: Section::TransparentOutput,
+                            index,
+                            reason,
+                        })
+                    })?;
+                }
                 let wire = wire_outputs.get(index).ok_or_else(|| {
                     TransparentError::Custom(PlanError::TransparentParse(format!(
                         "output {index} is missing from the wire bundle"
@@ -1411,7 +1532,7 @@ pub fn build_plan_with_keys(
 
     let verifier = verifier
         .with_orchard::<PlanError, _>(|bundle| {
-            orchard = convert_bundle(Section::Orchard, bundle, wire_orchard_anchor, keys)
+            orchard = convert_bundle(Section::Orchard, bundle, wire_orchard_anchor, keys, network)
                 .map_err(OrchardError::Custom)?;
             Ok(())
         })
@@ -1425,8 +1546,14 @@ pub fn build_plan_with_keys(
     if format == TxFormat::V6 {
         verifier
             .with_ironwood::<PlanError, _>(|bundle| {
-                ironwood = convert_bundle(Section::Ironwood, bundle, wire_ironwood_anchor, keys)
-                    .map_err(OrchardError::Custom)?;
+                ironwood = convert_bundle(
+                    Section::Ironwood,
+                    bundle,
+                    wire_ironwood_anchor,
+                    keys,
+                    network,
+                )
+                .map_err(OrchardError::Custom)?;
                 Ok(())
             })
             .map_err(|e| match e {
@@ -1521,6 +1648,7 @@ fn convert_bundle(
     bundle: &orchard::pczt::Bundle,
     wire_anchor: Option<[u8; 32]>,
     keys: Option<&crate::viewing::AccountViewingKeys>,
+    network: Option<NetworkType>,
 ) -> Result<BundleRecords, PlanError> {
     let mut out = BundleRecords::default();
 
@@ -1693,6 +1821,17 @@ fn convert_bundle(
                 check: "cmx",
                 error: format!("{error:?}"),
             });
+        }
+
+        if let Some(address) = output.user_address().as_deref() {
+            let receiver = output.recipient().map(Receiver::Orchard);
+            check_user_address(address, receiver, network).map_err(|reason| {
+                PlanError::UserAddressRefused {
+                    section,
+                    index,
+                    reason,
+                }
+            })?;
         }
 
         let note = output.encrypted_note();

@@ -35,8 +35,11 @@ use alloc::{
     vec::Vec,
 };
 
-use pczt::{roles::updater::Updater, Pczt};
-use zcash_transparent::keys::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
+use pczt::{
+    roles::updater::{TransparentError, Updater},
+    EncodingError, Pczt,
+};
+use zcash_keys::keys::transparent::{AccountPubKey, NonHardenedChildIndex, TransparentKeyScope};
 use zip32::AccountId;
 
 use crate::apdu::encode::TxFormat;
@@ -442,6 +445,10 @@ impl core::fmt::Debug for Shaped {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ShapeError {
+    /// The PCZT violates a transaction-wide invariant checked by the Updater.
+    InvalidPczt(pczt::ValidationError),
+    /// The PCZT cannot be represented in the encoding needed for the device.
+    Encoding(PcztEncodingReason),
     /// The PCZT's global fields could not be read, or describe an unsupported
     /// transaction version.
     Plan(PlanError),
@@ -546,6 +553,8 @@ pub enum ShapeError {
 impl core::fmt::Display for ShapeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            ShapeError::InvalidPczt(error) => write!(f, "invalid PCZT: {error}"),
+            ShapeError::Encoding(error) => write!(f, "cannot encode the shaped PCZT: {error}"),
             ShapeError::Plan(inner) => write!(f, "{inner}"),
             ShapeError::CoinTypeMismatch { pczt, params } => write!(
                 f,
@@ -609,6 +618,8 @@ impl core::fmt::Display for ShapeError {
 impl core::error::Error for ShapeError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            ShapeError::InvalidPczt(error) => Some(error),
+            ShapeError::Encoding(reason) => Some(reason),
             ShapeError::Plan(inner) => Some(inner),
             _ => None,
         }
@@ -655,10 +666,10 @@ impl From<PlanError> for ShapeError {
 /// [`ShapeError::ChangeOutputHashMismatch`]; from the survey,
 /// [`ShapeError::NonUniformPath`] and
 /// [`ShapeError::NonUniformSeedFingerprint`]; [`ShapeError::Plan`] when the
-/// `Global` cannot be read; [`ShapeError::Updater`] when the `pczt` Updater
-/// role refuses; and [`ShapeError::EncodingVersionMismatch`] when the PCZT's
-/// content needs an encoding other than the one the device assumes for the
-/// transaction version.
+/// `Global` cannot be read; [`ShapeError::InvalidPczt`] when a transaction-wide
+/// invariant fails; [`ShapeError::Updater`] for other Updater refusals;
+/// [`ShapeError::EncodingVersionMismatch`] when V5 requires a v2 PCZT; and
+/// [`ShapeError::Encoding`] when the result cannot be encoded as v1 or v2.
 pub fn shape_for_device(pczt: Pczt, params: &ShapeParams) -> Result<Shaped, ShapeError> {
     let global = read_global(&pczt)?;
     let format = global.format()?;
@@ -716,7 +727,7 @@ pub fn shape_for_device(pczt: Pczt, params: &ShapeParams) -> Result<Shaped, Shap
     }
 
     let expected_path = params.shielded_account_path();
-    let mut updater = Updater::new(pczt);
+    let mut updater = Updater::new(pczt).map_err(ShapeError::InvalidPczt)?;
 
     // ---- 2. survey the derivations already present -------------------------
     let mut agreed_fingerprint = params.seed_fingerprint;
@@ -763,28 +774,27 @@ pub fn shape_for_device(pczt: Pczt, params: &ShapeParams) -> Result<Shaped, Shap
                     Ok(())
                 })
             })
-            .map_err(|e| ShapeError::Updater(format!("transparent change: {e:?}")))?;
+            .map_err(|e| transparent_update_error("transparent change", e))?;
     }
 
     // ---- 5. check the encoding version -------------------------------------
     let shaped = updater.finish();
-    // `Pczt::serialize` writes v1 whenever v1 can carry the PCZT, and v1
-    // carries no V6 transaction, so only a V5 PCZT has an encoding to check.
-    // `v1::Pczt::try_from` is the encoder's own test of what v1 carries, run
-    // on a copy it consumes; nothing is serialized.
-    let encoding_version = match format {
-        TxFormat::V5 => match pczt::v1::Pczt::try_from(shaped.clone()) {
-            Ok(_) => PCZT_VERSION_V5,
-            Err(_) => PCZT_VERSION_V6,
-        },
-        TxFormat::V6 => PCZT_VERSION_V6,
-    };
-    let expected = format.pczt_version();
-    if encoding_version != expected {
-        return Err(ShapeError::EncodingVersionMismatch {
-            got: encoding_version,
-            expected,
-        });
+    let encoding_version = format.pczt_version();
+    // Use the encoders' representability checks without serializing or
+    // removing fields. Only v2 can carry V6; V5 must fit the v1 wire format.
+    if format == TxFormat::V5 {
+        if let Err(error) = pczt::v1::Pczt::try_from(shaped.clone()) {
+            if let EncodingError::InvalidPczt(error) = error {
+                return Err(ShapeError::InvalidPczt(error));
+            }
+            pczt::v2::Pczt::try_from(shaped.clone()).map_err(encoding_error)?;
+            return Err(ShapeError::EncodingVersionMismatch {
+                got: PCZT_VERSION_V6,
+                expected: PCZT_VERSION_V5,
+            });
+        }
+    } else {
+        pczt::v2::Pczt::try_from(shaped.clone()).map_err(encoding_error)?;
     }
 
     Ok(Shaped {
@@ -792,6 +802,68 @@ pub fn shape_for_device(pczt: Pczt, params: &ShapeParams) -> Result<Shaped, Shap
         encoding_version,
     })
 }
+
+fn encoding_error(error: EncodingError) -> ShapeError {
+    match PcztEncodingReason::from_pczt(error) {
+        Ok(reason) => ShapeError::Encoding(reason),
+        Err(error) => ShapeError::InvalidPczt(error),
+    }
+}
+
+/// Why a PCZT cannot be represented in the requested encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PcztEncodingReason {
+    /// This encoding does not support the transaction version.
+    UnsupportedTxVersion,
+    /// This encoding does not support the Orchard note plaintext version.
+    UnsupportedOrchardNoteVersion,
+    /// Some fields require at least PCZT encoding v2.
+    RequiresV2,
+    /// Some fields require PCZT encoding v3.
+    RequiresV3,
+    /// The V7 global fields are missing or inconsistent.
+    InvalidV3Global,
+    /// Some Orchard fields cannot be resolved from the available data.
+    UnresolvedOrchardFields,
+    /// The encoder reported a reason this crate does not recognize.
+    Unknown,
+}
+
+impl PcztEncodingReason {
+    pub(crate) fn from_pczt(error: EncodingError) -> Result<Self, pczt::ValidationError> {
+        Ok(match error {
+            EncodingError::InvalidPczt(error) => return Err(error),
+            EncodingError::UnsupportedTxVersion => Self::UnsupportedTxVersion,
+            EncodingError::UnsupportedOrchardNoteVersion => Self::UnsupportedOrchardNoteVersion,
+            EncodingError::RequiresV2 => Self::RequiresV2,
+            EncodingError::RequiresV3 => Self::RequiresV3,
+            EncodingError::InvalidV3Global => Self::InvalidV3Global,
+            EncodingError::UnresolvedOrchardFields => Self::UnresolvedOrchardFields,
+            _ => Self::Unknown,
+        })
+    }
+}
+
+impl core::fmt::Display for PcztEncodingReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::UnsupportedTxVersion => "this encoding does not support the transaction version",
+            Self::UnsupportedOrchardNoteVersion => {
+                "this encoding does not support the Orchard note plaintext version"
+            }
+            Self::RequiresV2 => "some fields require PCZT encoding v2 or later",
+            Self::RequiresV3 => "some fields require PCZT encoding v3",
+            Self::InvalidV3Global => "the V7 global fields are missing or inconsistent",
+            Self::UnresolvedOrchardFields => {
+                "required Orchard fields could not be resolved from the available data"
+            }
+            Self::Unknown => "the encoder reported an unrecognized error",
+        })
+    }
+}
+
+impl core::error::Error for PcztEncodingReason {}
 
 /// Checks the paths and fingerprints already present in one shielded pool.
 ///
@@ -879,11 +951,18 @@ fn survey_transparent(
             }
             Ok(())
         })
-        .map_err(|e| ShapeError::Updater(format!("transparent survey: {e:?}")))?;
+        .map_err(|e| transparent_update_error("transparent survey", e))?;
 
     match violation {
         Some(e) => Err(e),
         None => Ok(updater),
+    }
+}
+
+fn transparent_update_error(context: &str, error: TransparentError) -> ShapeError {
+    match error {
+        TransparentError::InvalidPczt(error) => ShapeError::InvalidPczt(error),
+        other => ShapeError::Updater(format!("{context}: {other:?}")),
     }
 }
 

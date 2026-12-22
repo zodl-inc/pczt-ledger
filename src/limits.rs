@@ -449,10 +449,22 @@ pub enum Network {
     /// Mainnet, SLIP 44 coin type 133.
     Main,
     /// Testnet, SLIP 44 coin type 1.
+    ///
+    /// Planning and signature application interpret coin type 1 as Testnet
+    /// for address validation. A PCZT used against a regtest chain cannot
+    /// carry Regtest-encoded Unified Addresses in `user_address`.
     Test,
 }
 
 impl Network {
+    pub(crate) const fn from_coin_type(coin_type: u32) -> Option<Self> {
+        match coin_type {
+            COIN_TYPE_MAINNET => Some(Self::Main),
+            COIN_TYPE_TESTNET => Some(Self::Test),
+            _ => None,
+        }
+    }
+
     /// The SLIP 44 coin type.
     pub const fn coin_type(self) -> u32 {
         match self {
@@ -477,7 +489,8 @@ impl Network {
 /// regtest shares SLIP 44 coin type 1 with testnet — so a regtest transaction
 /// signed "as testnet" would be signed silently rather than knowingly. A caller
 /// that really wants to drive a testnet device against a regtest chain has to
-/// say [`Network::Test`] itself.
+/// say [`Network::Test`] itself, with the address-validation restriction
+/// documented on that variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnsupportedNetwork(NetworkType);
 
@@ -821,7 +834,7 @@ pub enum LimitViolation {
         index: usize,
     },
     /// `consensus_branch_id` is a branch this crate knows and the connected
-    /// app does not: NU7 (`0x77190AD9`), on every known version. The app
+    /// app does not: NU7 and NU8 on every known version. The app
     /// refuses it at the header APDU (`BranchId::try_from` in `parse_global`,
     /// `src/parser/pczt/common.rs`), so nothing would be signed; this pulls
     /// the refusal before the first APDU. See [`DeviceBounds::nu7_branch`].
