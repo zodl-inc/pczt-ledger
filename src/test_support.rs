@@ -137,6 +137,12 @@ pub(crate) fn transparent_derivation() -> TransparentDerivation {
     }
 }
 
+pub(crate) fn transparent_change_derivation() -> TransparentDerivation {
+    let mut derivation = transparent_derivation();
+    derivation.path.0[3] = crate::shape::TRANSPARENT_INTERNAL_SCOPE;
+    derivation
+}
+
 /// The five-component transparent path the identity probe uses, on testnet:
 /// `m/44'/1'/0'/0/0`.
 pub(crate) fn testnet_identity_path() -> DerivationPath {

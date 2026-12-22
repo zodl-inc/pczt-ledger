@@ -1,7 +1,7 @@
 use crate::apdu::encode::*;
 use crate::limits::*;
 use crate::plan::validate_plan;
-use crate::test_support::{p2pkh_script, transparent_derivation, v5_plan};
+use crate::test_support::{p2pkh_script, transparent_change_derivation, v5_plan};
 
 /// Two transparent change outputs are refused with no viewing key at all: the
 /// transparent half of the change-output limit is read off the records, so it does
@@ -11,7 +11,7 @@ fn two_transparent_change_outputs_are_refused_without_viewing_keys() {
     let change = || TransparentOutputRecord {
         value: 1,
         script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_derivation()),
+        derivation: Some(transparent_change_derivation()),
     };
 
     assert_eq!(
@@ -42,7 +42,7 @@ fn the_change_output_limit_comes_from_the_bounds() {
     let change = || TransparentOutputRecord {
         value: 1,
         script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_derivation()),
+        derivation: Some(transparent_change_derivation()),
     };
     let raised = DeviceBounds {
         change_outputs: 2,
@@ -141,7 +141,7 @@ fn an_unmarked_output_paying_the_change_address_is_refused() {
     let change = TransparentOutputRecord {
         value: 1,
         script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_derivation()),
+        derivation: Some(transparent_change_derivation()),
     };
     let twin = TransparentOutputRecord {
         value: 2,

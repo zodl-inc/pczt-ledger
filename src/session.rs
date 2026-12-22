@@ -69,7 +69,9 @@ use crate::apdu::encode::{
 };
 use crate::apdu::{Apdu, StatusClass, StatusWord};
 use crate::apply::{apply_device_signatures_to_bytes, ApplyError, DeviceSignatures};
-use crate::limits::{validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation, Section};
+use crate::limits::{
+    path_compliance_error, validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation, Section,
+};
 use crate::pairing::{device_identity_path, DeviceIdentity};
 use crate::plan::{build_plan_with_keys, validate_plan, Plan, PlanError};
 use crate::shape::{derivation_account, ChangeInfo, ShapeError, ShapeParams, HARDENED};
@@ -349,8 +351,8 @@ impl core::error::Error for LedgerViolation {
 /// [`Plan`] (which is where all the PCZT-level structural rules live, the
 /// no-Sapling rule included) and runs [`validate_plan`] over it.
 ///
-/// It is not everything the device will check. Shaping, path compliance,
-/// account and key binding and the caps check all need the
+/// It is not everything the device will check. Shaping, path checks against
+/// the session network, account and key binding and the caps check need the
 /// [`SessionParams`], and run only in [`preflight`] and
 /// [`LedgerSignSession::new`]; a wallet that wants the full pre-flight — a
 /// green result here can still be refused by `new` with an
@@ -404,17 +406,47 @@ pub fn validate_for_ledger_with_keys(
     bounds: &DeviceBounds,
     keys: Option<&AccountViewingKeys>,
 ) -> Result<Plan, Vec<LedgerViolation>> {
+    validate_pczt(pczt, bounds, keys, None)
+}
+
+fn validate_pczt(
+    pczt: &Pczt,
+    bounds: &DeviceBounds,
+    keys: Option<&AccountViewingKeys>,
+    replacement_change: Option<&ChangeInfo>,
+) -> Result<Plan, Vec<LedgerViolation>> {
     let plan = build_plan_with_keys(pczt, keys).map_err(|e| match e {
         PlanError::SaplingPresent => vec![LedgerViolation::SaplingPresent],
         other => vec![LedgerViolation::Plan(other)],
     })?;
 
-    validate_plan(&plan, bounds).map_err(|violations| {
-        violations
-            .into_iter()
-            .map(LedgerViolation::Limit)
-            .collect::<Vec<_>>()
-    })?;
+    if let Err(mut violations) = validate_plan(&plan, bounds) {
+        // The plan carries the original output's sole derivation entry. The
+        // Updater replaces it only at the same index and pubkey. Defer only
+        // the path's shape check; the path-length and pubkey checks still run.
+        if let Some(change) = replacement_change {
+            let existing = plan
+                .stream()
+                .transparent_outputs()
+                .get(change.output_index())
+                .and_then(|output| output.derivation());
+            if existing.is_some_and(|derivation| derivation.pubkey() == change.pubkey()) {
+                violations.retain(|violation| {
+                    !matches!(
+                        violation,
+                        LimitViolation::NonCompliantPath {
+                            section: Section::TransparentOutput,
+                            index,
+                            ..
+                        } if *index == change.output_index()
+                    )
+                });
+            }
+        }
+        if !violations.is_empty() {
+            return Err(violations.into_iter().map(LedgerViolation::Limit).collect());
+        }
+    }
 
     Ok(plan)
 }
@@ -629,22 +661,13 @@ pub enum SessionError {
         /// Index of the record.
         index: usize,
     },
-    /// A derivation path the firmware's `check_bip44_compliance` would refuse.
+    /// A derivation path that fails the section-specific checks in
+    /// `check_bip44_compliance` on firmware 3.10.0 and later.
     ///
-    /// Signing paths — transparent inputs and shielded actions — go through
-    /// its `OnlyCoinType` mode (`src/parser/pczt/transparent.rs`,
-    /// `orchard.rs`, `ironwood.rs` and `src/handlers/sign_tx.rs` @ `22dc385`):
-    /// an unhardened or wrong purpose, a coin type other than the session
-    /// network's, an unhardened account, or a depth that is neither the
-    /// five-component BIP 44 form nor the three-component ZIP 32 one. A
-    /// transparent output's derivation goes through
-    /// `Full { is_change_path: true }`, which additionally refuses the ZIP 32
-    /// form, an account index above
-    /// [`MAX_BIP44_ACCOUNT`](crate::limits::MAX_BIP44_ACCOUNT), any scope but
-    /// the internal (change) one, and an address index above
-    /// [`MAX_BIP44_ADDRESS_INDEX`](crate::limits::MAX_BIP44_ADDRESS_INDEX).
-    /// The device answers such a path with `IncorrectData` mid-stream, so it
-    /// is refused before the first APDU instead.
+    /// Transparent inputs require a five-component BIP 44 path; shielded
+    /// actions require a three-component ZIP 32 account path. Transparent
+    /// change additionally requires the internal scope and the device's
+    /// account and address-index bounds. See [`LimitViolation::NonCompliantPath`].
     NonCompliantPath {
         /// Which section.
         section: Section,
@@ -1028,7 +1051,9 @@ impl core::fmt::Debug for LedgerSignSession {
 /// The pass after shaping is not redundant either: shaping stamps derivations
 /// and marks the change output, so a PCZT that satisfies every rule as it
 /// arrives can break one once shaped — naming a second change output is the
-/// case that matters — and it is the shaped bytes that reach the device.
+/// case that matters — and it is the shaped bytes that reach the device. The
+/// path of an existing change derivation being replaced is checked after
+/// shaping; its original pubkey and script are still checked beforehand.
 ///
 /// Both passes are wanted, so both run. The cost is one extra plan build per
 /// call, which for a transaction carrying viewing keys is also one extra
@@ -1052,8 +1077,36 @@ fn prepare(
                 version: caps.version(),
             })?,
     };
-    validate_for_ledger_with_keys(&pczt, &bounds, params.viewing_keys.as_ref())
-        .map_err(SessionError::Validation)?;
+    validate_pczt(
+        &pczt,
+        &bounds,
+        params.viewing_keys.as_ref(),
+        params.change.as_ref(),
+    )
+    .map_err(|violations| {
+        // Preserve the session's path error when only path violations remain.
+        match violations.as_slice() {
+            [LedgerViolation::Limit(LimitViolation::NonCompliantPath {
+                section,
+                index,
+                reason,
+            }), rest @ ..]
+                if rest.iter().all(|violation| {
+                    matches!(
+                        violation,
+                        LedgerViolation::Limit(LimitViolation::NonCompliantPath { .. })
+                    )
+                }) =>
+            {
+                SessionError::NonCompliantPath {
+                    section: *section,
+                    index: *index,
+                    reason,
+                }
+            }
+            _ => SessionError::Validation(violations),
+        }
+    })?;
 
     let shaped = crate::shape::shape_for_device(
         pczt,
@@ -1572,111 +1625,14 @@ impl LedgerSignSession {
     }
 }
 
-/// The mode a derivation path is checked under.
-///
-/// `check_bip44_compliance` (`src/utils.rs` @ `22dc385`) takes a
-/// `Bip44CheckMode` saying how strict the check is, and which mode a path gets
-/// depends on where in the PCZT it was found. `Bip44CheckMode` is a firmware
-/// type with no counterpart in this crate, so its variants are named here in
-/// prose rather than linked; this enum is the host-side mirror of the choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathRule {
-    /// A variant indicating that the path should be validated using
-    /// `Bip44CheckMode::OnlyCoinType`, the mode every signing path — a
-    /// transparent input's or a shielded action's — is parsed under.
-    SigningPath,
-    /// A variant indicating that the path should be validated using
-    /// `Bip44CheckMode::Full { is_change_path: true }`, the mode a transparent
-    /// *output*'s derivation is parsed under
-    /// (`finish_transparent_output_bip32_derivation`,
-    /// `src/parser/pczt/transparent.rs`).
-    ///
-    /// On top of the signing-path rules it requires the five-component BIP 44
-    /// form (a ZIP 32 shape is refused outright), an account index at most
-    /// [`MAX_BIP44_ACCOUNT`](crate::limits::MAX_BIP44_ACCOUNT), the internal
-    /// (change) scope, and an address index at most
-    /// [`MAX_BIP44_ADDRESS_INDEX`](crate::limits::MAX_BIP44_ADDRESS_INDEX).
-    ChangeOutput,
-}
-
-/// Why one derivation path fails the firmware's `check_bip44_compliance` under
-/// `rule`, or `None` if it passes.
-///
-/// Mirrors `src/utils.rs` @ `22dc385`. Under [`PathRule::SigningPath`]:
-/// hardened purpose (`44'` for the five-component transparent form, `32'` for
-/// the three-component shielded one), hardened coin type equal to the app
-/// build's, hardened account. Purpose and coin type are compared with the
-/// hardening bit *included*, for the firmware's own reason: an unhardened
-/// prefix is a path the OS refuses to derive by taking the app down rather
-/// than by a status word. [`PathRule::ChangeOutput`] adds the four rules its
-/// docs list, in the firmware's order.
-pub(crate) fn path_compliance_error(
-    path: &[u32],
-    coin_type: u32,
-    rule: PathRule,
-) -> Option<&'static str> {
-    match path.len() {
-        3 => {
-            if rule == PathRule::ChangeOutput {
-                Some(
-                    "a change output's path must be the five-component BIP 44 form; the \
-                     firmware refuses the three-component ZIP 32 form there",
-                )
-            } else if path[0] != crate::shape::ZIP32_PURPOSE | HARDENED {
-                Some("a three-component shielded path must begin with hardened purpose 32'")
-            } else if path[1] != coin_type | HARDENED {
-                Some("the coin type must be hardened and equal the session network's")
-            } else if path[2] & HARDENED == 0 {
-                Some("the account component must be hardened")
-            } else {
-                None
-            }
-        }
-        5 => {
-            if path[0] != crate::shape::BIP44_PURPOSE | HARDENED {
-                Some("a five-component transparent path must begin with hardened purpose 44'")
-            } else if path[1] != coin_type | HARDENED {
-                Some("the coin type must be hardened and equal the session network's")
-            } else if path[2] & HARDENED == 0 {
-                Some("the account component must be hardened")
-            } else if rule == PathRule::SigningPath {
-                None
-            } else if path[2] & !HARDENED > crate::limits::MAX_BIP44_ACCOUNT {
-                Some(
-                    "a change output's account index must be at most 100 \
-                     (MAX_BIP44_ACCOUNT_RECOMMENDED)",
-                )
-            } else if path[3] != crate::shape::TRANSPARENT_INTERNAL_SCOPE {
-                Some(
-                    "a change output's path must be on the internal (change) chain, scope 1; \
-                     the firmware cannot present an external- or ephemeral-chain output as \
-                     change",
-                )
-            } else if path[4] > crate::limits::MAX_BIP44_ADDRESS_INDEX {
-                Some(
-                    "a change output's address index must be at most 50000 \
-                     (MAX_BIP44_ADDRESS_INDEX_RECOMMENDED)",
-                )
-            } else {
-                None
-            }
-        }
-        _ => Some(
-            "the app reads only the five-component BIP 44 form and the three-component ZIP 32 \
-             account form",
-        ),
-    }
-}
-
 /// Refuses a plan any of whose derivation paths the firmware would refuse, or
 /// which names a different account from the one being signed for.
 ///
 /// Two firmware checks are mirrored here, both of which fire only *after* the
 /// host has streamed (and possibly the user has reviewed) the transaction:
 ///
-/// - `check_bip44_compliance(OnlyCoinType)` — see [`path_compliance_error`] —
-///   which every signing path is put through as it is parsed, answering
-///   `IncorrectData` mid-stream;
+/// - `check_bip44_compliance` — see [`path_compliance_error`] — applying
+///   the section-specific rules used by firmware 3.10.0 and later;
 /// - `check_change_returns_to_signing_account` (`src/tx.rs` @ `22dc385`),
 ///   which compares the account component of every signing path with the
 ///   account the transaction's hidden change returns to, at signing time —
@@ -1710,11 +1666,7 @@ fn check_path_compliance(
     let expected = u32::from(zip32_account) | HARDENED;
 
     let check = |section: Section, index: usize, path: &[u32]| {
-        let rule = match section {
-            Section::TransparentOutput => PathRule::ChangeOutput,
-            _ => PathRule::SigningPath,
-        };
-        if let Some(reason) = path_compliance_error(path, coin_type, rule) {
+        if let Some(reason) = path_compliance_error(section, path, coin_type) {
             return Err(SessionError::NonCompliantPath {
                 section,
                 index,

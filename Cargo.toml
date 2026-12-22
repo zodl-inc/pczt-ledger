@@ -46,6 +46,7 @@ pczt = { version = "0.11", default-features = false, features = [
 zcash_protocol = { version = "0.12", default-features = false }
 # Without the proving stack: no `circuit` (halo2) or `multicore` (rayon).
 orchard = { version = "0.17", default-features = false }
+zcash_primitives = { version = "0.32", default-features = false }
 zcash_transparent = { version = "0.13.1", default-features = false, features = [
     "transparent-inputs",
 ] }

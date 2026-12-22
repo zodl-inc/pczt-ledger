@@ -3,9 +3,10 @@ use crate::apdu::*;
 use crate::limits::*;
 use crate::session::Network;
 use crate::test_support::{
-    orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_derivation, v5_plan,
+    orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_change_derivation,
+    transparent_derivation, v5_plan,
 };
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::consensus::{BranchId, NetworkType};
 
 // ---------------------------------------------------------------------------
 // Limits and capabilities
@@ -79,10 +80,150 @@ fn v5_plan_puts_the_finished_marker_on_the_orchard_command() {
 fn v6_plan() -> StreamPlan {
     let mut plan = v5_plan();
     plan.header.pczt_version = PCZT_VERSION_V6;
-    plan.header.tx_version = 6;
+    plan.header.tx_version = V6_TX_VERSION;
     plan.header.version_group_id = V6_VERSION_GROUP_ID;
+    plan.header.consensus_branch_id = u32::from(BranchId::Nu6_3);
     plan.ironwood_actions = Some(Vec::new());
     plan
+}
+
+#[test]
+fn the_wire_header_requires_a_known_branch_that_carries_its_transaction_version() {
+    let bounds = &DeviceBounds::V3_9_4;
+    let mut v5 = v5_plan();
+    v5.header.consensus_branch_id = u32::from(BranchId::Canopy);
+    assert_eq!(
+        validate_records(&v5, bounds),
+        Err(vec![LimitViolation::BranchIdVersionMismatch {
+            branch: BranchId::Canopy,
+            tx_version: V5_TX_VERSION,
+        }])
+    );
+
+    let mut v6 = v6_plan();
+    v6.header.consensus_branch_id = u32::from(BranchId::Nu6_2);
+    assert_eq!(
+        validate_records(&v6, bounds),
+        Err(vec![LimitViolation::BranchIdVersionMismatch {
+            branch: BranchId::Nu6_2,
+            tx_version: V6_TX_VERSION,
+        }])
+    );
+
+    let unknown = u32::MAX;
+    v6.header.consensus_branch_id = unknown;
+    assert_eq!(
+        validate_records(&v6, bounds),
+        Err(vec![LimitViolation::UnknownBranchId { got: unknown }])
+    );
+
+    let nu8 = u32::from(BranchId::Nu8);
+    v6.header.consensus_branch_id = nu8;
+    assert_eq!(
+        validate_records(&v6, &DeviceBounds::MOST_PERMISSIVE),
+        Err(vec![LimitViolation::BranchIdUnsupportedByDevice {
+            got: nu8
+        }])
+    );
+}
+
+#[test]
+fn orchard_deposits_are_refused_from_nu6_3_but_ironwood_deposits_are_open() {
+    let bounds = &DeviceBounds::V3_9_4;
+    let mut deposit = orchard_action_vector();
+    core::mem::swap(&mut deposit.spend_value, &mut deposit.value);
+    let mut trailer = orchard_trailer_vector();
+    trailer.value_sum = -trailer.value_sum;
+    let input = TransparentInputRecord {
+        value: trailer.value_sum.unsigned_abs(),
+        ..transparent_input_record()
+    };
+
+    let mut v5 = v5_plan();
+    v5.transparent_inputs.push(input.clone());
+    v5.orchard_actions = vec![deposit.clone()];
+    v5.orchard_trailer = Some(trailer.clone());
+    v5.header.consensus_branch_id = u32::from(BranchId::Nu6_2);
+    assert_eq!(validate_records(&v5, bounds), Ok(()));
+    v5.header.consensus_branch_id = u32::from(BranchId::Nu6_3);
+    assert_eq!(
+        validate_records(&v5, bounds),
+        Err(vec![LimitViolation::OrchardPoolClosedToDeposits {
+            branch: BranchId::Nu6_3,
+        }])
+    );
+
+    let mut v6 = v6_plan();
+    v6.transparent_inputs.push(input);
+    v6.orchard_actions = v5.orchard_actions;
+    v6.orchard_trailer = v5.orchard_trailer;
+    assert_eq!(
+        validate_records(&v6, bounds),
+        Err(vec![LimitViolation::OrchardPoolClosedToDeposits {
+            branch: BranchId::Nu6_3,
+        }])
+    );
+    v6.orchard_actions.clear();
+    v6.orchard_trailer = None;
+    v6.ironwood_actions = Some(vec![deposit]);
+    v6.ironwood_trailer = Some(trailer);
+    assert_eq!(validate_records(&v6, bounds), Ok(()));
+}
+
+#[test]
+fn raw_shielded_paths_match_across_pools_and_skip_malformed_paths() {
+    const OTHER_ACCOUNT: u32 = HARDENED | 1;
+    let mut plan = v6_plan();
+    plan.ironwood_actions = Some(vec![orchard_action_vector()]);
+    plan.ironwood_trailer = Some(orchard_trailer_vector());
+    let bounds = &DeviceBounds::V3_9_4;
+    assert_eq!(validate_records(&plan, bounds), Ok(()));
+
+    let ironwood = &mut plan.ironwood_actions.as_mut().unwrap()[0];
+    ironwood.zip32_derivation.path.0[2] = OTHER_ACCOUNT;
+    assert_eq!(
+        validate_records(&plan, bounds),
+        Err(vec![LimitViolation::ShieldedPathMismatch {
+            section: Section::Ironwood,
+            index: 0,
+        }])
+    );
+
+    plan.orchard_actions[0].zip32_derivation.path.0.clear();
+    assert_eq!(
+        validate_records(&plan, bounds),
+        Err(vec![LimitViolation::NonCompliantPath {
+            section: Section::Orchard,
+            index: 0,
+            reason: "a shielded path must have three ZIP 32 components",
+        }])
+    );
+}
+
+#[test]
+fn raw_trailers_must_match_their_actions_and_cannot_hide_orchard_deposits() {
+    let mut plan = v6_plan();
+    let mut deposit = orchard_action_vector();
+    core::mem::swap(&mut deposit.spend_value, &mut deposit.value);
+    plan.orchard_actions[0] = deposit;
+    plan.ironwood_actions = Some(vec![orchard_action_vector()]);
+    let mut wrong_ironwood_trailer = orchard_trailer_vector();
+    wrong_ironwood_trailer.value_sum = 0;
+    plan.ironwood_trailer = Some(wrong_ironwood_trailer);
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_9_4),
+        Err(vec![
+            LimitViolation::ShieldedValueSumMismatch {
+                section: Section::Orchard,
+            },
+            LimitViolation::ShieldedValueSumMismatch {
+                section: Section::Ironwood,
+            },
+            LimitViolation::OrchardPoolClosedToDeposits {
+                branch: BranchId::Nu6_3,
+            },
+        ])
+    );
 }
 
 #[test]
@@ -399,7 +540,7 @@ fn an_input_whose_derivation_does_not_pay_its_script_is_rejected() {
 #[test]
 fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     let mut plan = v5_plan();
-    let mut derivation = transparent_derivation();
+    let mut derivation = transparent_change_derivation();
     derivation.pubkey[1] ^= 0xFF;
     plan.transparent_outputs.push(TransparentOutputRecord {
         value: 1,
@@ -422,7 +563,7 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     plan.transparent_outputs[0] = TransparentOutputRecord {
         value: 1,
         script_pubkey: p2sh,
-        derivation: Some(transparent_derivation()),
+        derivation: Some(transparent_change_derivation()),
     };
     let errs = validate_records(&plan, &DeviceBounds::V3_9_2).unwrap_err();
     assert_eq!(
@@ -437,7 +578,7 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     plan.transparent_outputs[0] = TransparentOutputRecord {
         value: 1,
         script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_derivation()),
+        derivation: Some(transparent_change_derivation()),
     };
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_2), Ok(()));
     plan.transparent_outputs[0].derivation = None;
@@ -522,6 +663,7 @@ fn an_unknown_coin_type_is_rejected() {
     for coin_type in [COIN_TYPE_MAINNET, COIN_TYPE_TESTNET] {
         let mut plan = v5_plan();
         plan.header.coin_type = coin_type;
+        plan.orchard_actions[0].zip32_derivation.path.0[1] = coin_type | HARDENED;
         assert_eq!(
             validate_records(&plan, &DeviceBounds::V3_9_2),
             Ok(()),
@@ -604,16 +746,64 @@ fn an_over_long_input_path_is_rejected() {
         "{errs:?}"
     );
 
-    // At the bound, the path is fine.
+    // At the APDU width bound it is still the wrong shape for an input.
     let mut plan = v5_plan();
     let mut input = transparent_input_record();
     input.derivation.path = DerivationPath(vec![0x8000_002C; MAX_PATH_COMPONENTS]);
     plan.transparent_inputs = vec![input];
-    assert!(!validate_records(&plan, &DeviceBounds::V3_9_2)
-        .err()
-        .unwrap_or_default()
+    assert!(matches!(
+        validate_records(&plan, &DeviceBounds::V3_9_2)
+            .unwrap_err()
+            .as_slice(),
+        [LimitViolation::NonCompliantPath {
+            section: Section::TransparentInput,
+            index: 0,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn records_require_the_path_kind_for_each_section() {
+    let mut plan = v6_plan();
+    let transparent = transparent_input_record();
+    let bip44 = transparent.derivation.path.clone();
+    let zip32 = plan.orchard_actions[0].zip32_derivation.path.clone();
+    plan.transparent_inputs.push(transparent);
+    plan.transparent_outputs.push(TransparentOutputRecord {
+        value: plan.transparent_inputs[0].value,
+        script_pubkey: p2pkh_script(),
+        derivation: Some(transparent_change_derivation()),
+    });
+    plan.ironwood_actions = Some(vec![orchard_action_vector()]);
+    plan.ironwood_trailer = Some(orchard_trailer_vector());
+    assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_4), Ok(()));
+
+    plan.transparent_inputs[0].derivation.path = zip32;
+    plan.transparent_outputs[0].derivation = Some(transparent_derivation());
+    plan.orchard_actions[0].zip32_derivation.path = bip44;
+    plan.ironwood_actions.as_mut().unwrap()[0]
+        .zip32_derivation
+        .path = DerivationPath(vec![]);
+    let violations = validate_records(&plan, &DeviceBounds::V3_9_4).unwrap_err();
+    let sections: Vec<_> = violations
         .iter()
-        .any(|e| matches!(e, LimitViolation::PathTooLong { .. })));
+        .map(|violation| match violation {
+            LimitViolation::NonCompliantPath {
+                section, index: 0, ..
+            } => *section,
+            other => panic!("unexpected violation: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sections,
+        [
+            Section::TransparentInput,
+            Section::TransparentOutput,
+            Section::Orchard,
+            Section::Ironwood,
+        ]
+    );
 }
 
 /// A transaction version the device has no parser for is refused at the
@@ -720,6 +910,8 @@ fn a_negative_fee_is_rejected() {
     // A negative shielded balance — a shielded output paid from transparent
     // inputs — counts against the fee the same way.
     let mut plan = v5_plan();
+    let deposit = &mut plan.orchard_actions[0];
+    core::mem::swap(&mut deposit.spend_value, &mut deposit.value);
     plan.orchard_trailer.as_mut().expect("a trailer").value_sum = -10_000_000;
     plan.transparent_inputs = vec![TransparentInputRecord {
         value: 9_999_999,

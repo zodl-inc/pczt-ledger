@@ -39,7 +39,7 @@ use pczt::{
 use zcash_address::{ConversionError, ZcashAddress};
 use zcash_keys::address::{Address, Receiver};
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, NetworkType, OrchardProtocolRevision},
+    consensus::{BlockHeight, BranchId, NetworkType},
     constants::V7_TX_VERSION,
     value::Zatoshis,
 };
@@ -51,8 +51,9 @@ use crate::apdu::encode::{
     NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
-    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Network, Section,
-    MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
+    hash160, p2pkh_hash, valid_in_branch, validate_pczt_records, DeviceBounds, LimitViolation,
+    Network, Section, MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION,
+    V6_VERSION_GROUP_ID,
 };
 
 /// The `common::Global` fields the `PCZT_HEADER` record needs.
@@ -180,18 +181,8 @@ pub enum PlanError {
         /// The value in the PCZT.
         got: u32,
     },
-    /// A V6 transaction tagged with a branch whose Orchard protocol revision
-    /// is below V3 — NU5 through NU6.2 — although the v6 format exists only
-    /// from NU6.3.
-    ///
-    /// Nothing before the return path notices: the host's version check reads
-    /// only the `(tx_version, version_group_id)` pair, the `pczt` Verifier
-    /// accepts any branch from NU5 on, and the device accepts whatever
-    /// `BranchId::try_from` accepts and uses it only in its digest
-    /// personalization. The user would review and approve, the device would
-    /// sign, and `Pczt::extract_tx_data` would then refuse the result with
-    /// `UnsupportedConsensusBranchId`. The `pczt` Creator never builds such a
-    /// PCZT; the edit is five bytes of the serialized `Global`.
+    /// The branch supports V5 but does not carry the declared transaction
+    /// version; V6 requires NU6.3 or later.
     BranchIdVersionMismatch {
         /// The value in the PCZT.
         got: u32,
@@ -1074,7 +1065,7 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
     })
 }
 
-/// [`validate_records`] plus the checks that need the whole [`Plan`]
+/// [`crate::limits::validate_records`] plus the checks that need the whole [`Plan`]
 /// rather than only its wire records.
 ///
 /// Those are: the shielded displayed-output budget, which is counted from the
@@ -1090,16 +1081,16 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
 ///
 /// # Errors
 ///
-/// `Err` with every violation [`validate_records`] finds plus, from the whole
+/// `Err` with every violation [`crate::limits::validate_records`] finds,
+/// except for missing ZIP 32 paths that shaping will fill, plus, from the whole
 /// plan, [`LimitViolation::TooManyDisplayedShieldedOutputs`],
 /// [`LimitViolation::MemoRetentionBudgetExceeded`],
 /// [`LimitViolation::HashedMemoUnsupported`],
 /// [`LimitViolation::NoReviewableOutputs`],
-/// [`LimitViolation::BranchIdUnsupportedByDevice`],
 /// [`LimitViolation::TooManyChangeOutputs`] and
 /// [`LimitViolation::UnmarkedChangeOutput`].
 pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<LimitViolation>> {
-    let mut out = match validate_records(&plan.stream, bounds) {
+    let mut out = match validate_pczt_records(&plan.stream, bounds, &plan.missing_zip32) {
         Ok(()) => Vec::new(),
         Err(violations) => violations,
     };
@@ -1183,14 +1174,6 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
     }
 
-    // A branch this crate knows and the connected app does not; see
-    // `DeviceBounds::nu7_branch`.
-    if !device_knows_branch(plan.global.consensus_branch_id, bounds) {
-        out.push(LimitViolation::BranchIdUnsupportedByDevice {
-            got: u32::from(plan.global.consensus_branch_id),
-        });
-    }
-
     // The same per-output rule means an unmarked output paying the change
     // address is shown as a payment to a third party; see
     // `LimitViolation::UnmarkedChangeOutput`.
@@ -1214,59 +1197,28 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     }
 }
 
-/// Whether the connected app's header parser accepts `branch`.
-///
-/// Spelled out per branch, without a catch-all, so that a branch a newer
-/// `zcash_protocol` adds is a compile error here until someone decides
-/// whether the app knows it.
-const fn device_knows_branch(branch: BranchId, bounds: &DeviceBounds) -> bool {
-    match branch {
-        BranchId::Sprout
-        | BranchId::Overwinter
-        | BranchId::Sapling
-        | BranchId::Blossom
-        | BranchId::Heartwood
-        | BranchId::Canopy
-        | BranchId::Nu5
-        | BranchId::Nu6
-        | BranchId::Nu6_1
-        | BranchId::Nu6_2
-        | BranchId::Nu6_3 => true,
-        BranchId::Nu7 => bounds.nu7_branch,
-        BranchId::Nu8 => false,
-    }
-}
-
-/// Checks `consensus_branch_id` the way `Pczt::extract_tx_data` checks it in
-/// the return path, so that a PCZT the extractor would refuse after the
-/// ceremony is refused before the first APDU.
-///
-/// The extractor's rules, in its order: the id must be a known branch
-/// ([`PlanError::UnknownBranchId`], applied by [`read_global`]); that branch
-/// must have an Orchard protocol revision, i.e. be NU5 or later
-/// ([`PlanError::BranchIdPredatesV5`]); and a V6 transaction requires revision
-/// V3 or later, i.e. NU6.3 ([`PlanError::BranchIdVersionMismatch`]). A V5
-/// transaction is accepted under any NU5-or-later branch, as the extractor
-/// accepts it.
+/// Checks whether the consensus branch carries the transaction format, using
+/// the version predicate in `parse_global` from firmware 3.10.0. [`read_global`]
+/// has already rejected an unrecognized branch.
 ///
 /// # Errors
 ///
-/// [`PlanError::BranchIdPredatesV5`] for a branch older than the transaction
-/// version's first, and [`PlanError::BranchIdVersionMismatch`] when the branch
-/// and the version disagree about which format is current.
+/// [`PlanError::BranchIdPredatesV5`] for a branch that predates V5, and
+/// [`PlanError::BranchIdVersionMismatch`] for a branch that carries V5
+/// but not the requested format.
 pub fn check_branch_id(global: &GlobalFields, format: TxFormat) -> Result<(), PlanError> {
-    let got = u32::from(global.consensus_branch_id);
-    let revision = global
-        .consensus_branch_id
-        .orchard_protocol_revision()
-        .ok_or(PlanError::BranchIdPredatesV5 { got })?;
-    if format == TxFormat::V6 && revision < OrchardProtocolRevision::V3 {
-        return Err(PlanError::BranchIdVersionMismatch {
+    let branch = global.consensus_branch_id;
+    let got = u32::from(branch);
+    if valid_in_branch(format, branch) {
+        Ok(())
+    } else if !valid_in_branch(TxFormat::V5, branch) {
+        Err(PlanError::BranchIdPredatesV5 { got })
+    } else {
+        Err(PlanError::BranchIdVersionMismatch {
             got,
             tx_version: global.tx_version,
-        });
+        })
     }
-    Ok(())
 }
 
 /// Maps a PCZT onto the device's wire records.

@@ -57,14 +57,14 @@ const REDACTED: &str = "[redacted]";
 /// BIP 32 hardening bit.
 /// The BIP 32 hardened-index bit, `2^31`. A hardened child index is the
 /// unhardened one with this bit set.
-pub const HARDENED: u32 = 0x8000_0000;
+pub const HARDENED: u32 = crate::limits::HARDENED;
 
 /// ZIP 32 purpose for the shielded tree (`m/32'/…`), which the device's
 /// `check_bip44_compliance(Bip44CheckMode::Zip32Only)` requires.
-pub const ZIP32_PURPOSE: u32 = 32;
+pub const ZIP32_PURPOSE: u32 = crate::limits::ZIP32_PURPOSE;
 
 /// BIP 44 purpose for the transparent tree (`m/44'/…`).
-pub const BIP44_PURPOSE: u32 = 44;
+pub const BIP44_PURPOSE: u32 = crate::limits::BIP44_PURPOSE;
 
 /// BIP 44 external (receiving) scope, which the device's address-display
 /// commands require (`Bip44CheckMode::Full { is_change_path: false }`).
@@ -72,7 +72,7 @@ pub const TRANSPARENT_EXTERNAL_SCOPE: u32 = 0;
 
 /// BIP 44 internal (change) scope. The device checks the change output's path
 /// with `Bip44CheckMode::Full { is_change_path: true }`, which requires it.
-pub const TRANSPARENT_INTERNAL_SCOPE: u32 = 1;
+pub const TRANSPARENT_INTERNAL_SCOPE: u32 = crate::limits::TRANSPARENT_INTERNAL_SCOPE;
 
 /// The account component of a derivation path, hardening bit included.
 ///

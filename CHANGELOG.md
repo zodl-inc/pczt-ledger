@@ -13,6 +13,7 @@ and this library adheres to Rust's notion of
   `apply::ApplyError::InvalidPczt`.
 - `plan::PlanError::UserAddressRefused` and `plan::UserAddressRefusal`.
 - `shape::ShapeError::Encoding` and `shape::PcztEncodingReason`.
+- `limits::LimitViolation::{ShieldedPathMismatch, ShieldedValueSumMismatch}`.
 
 ### Changed
 
@@ -32,6 +33,12 @@ and this library adheres to Rust's notion of
   post-quantum transparent components. V5 and V6 must fit their respective
   PCZT encodings. NU8, now recognized by the dependencies, is refused by the
   supported Ledger firmware.
+- Record and PCZT preflight enforce the transaction version's consensus branch,
+  reject Orchard deposits from NU6.3, and validate derivation paths according
+  to their record section. Sessions check the stamped path when shaping
+  replaces an existing change derivation. Ironwood deposits remain allowed.
+  Raw shielded records must share a single ZIP 32 path, and each bundle
+  trailer must match its recorded spends less outputs.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

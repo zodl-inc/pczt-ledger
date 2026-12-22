@@ -2680,6 +2680,17 @@ fn shaping_stamps_zip32_on_every_action_including_dummies() {
         before.stream().orchard_actions().len()
     );
     assert!(before.orchard_real_spends().is_empty());
+    validate_plan(&before, &DeviceBounds::V3_9_4).expect("planned placeholders can be shaped");
+    let violations = pczt_ledger::limits::validate_records(before.stream(), &DeviceBounds::V3_9_4)
+        .expect_err("an unshaped stream cannot be sent");
+    assert_eq!(violations.len(), before.missing_zip32().len());
+    assert!(violations.iter().all(|violation| matches!(
+        violation,
+        LimitViolation::NonCompliantPath {
+            section: Section::Orchard,
+            ..
+        }
+    )));
 
     let shaped = shape_for_device(
         pczt,
@@ -3224,8 +3235,8 @@ fn patch_branch_id(mut bytes: Vec<u8>, branch_id: u32) -> Vec<u8> {
 /// the return path, so a PCZT the extractor would refuse after the ceremony is
 /// refused before the first APDU.
 ///
-/// The load-bearing case is a v6 transaction tagged with an NU5–NU6.2 branch:
-/// the device accepts and signs it, and `Signer::new` refuses it afterwards.
+/// V6 under NU5–NU6.2 fails both the firmware's header check and the
+/// extractor's transaction-version check.
 #[test]
 fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
     let nu6_2 = u32::from(BranchId::Nu6_2);
@@ -4552,7 +4563,13 @@ fn validate_rejects_a_non_standard_transparent_output() {
 #[test]
 fn a_transparent_input_must_be_p2pkh_on_every_version() {
     let fixture = fixture_v5_transparent_to_orchard();
-    let plan = build_plan(&fixture.pczt()).expect("plans");
+    let shaped = shape_for_device(
+        fixture.pczt(),
+        &ShapeParams::new(FIXTURE_COIN_TYPE, account())
+            .with_seed_fingerprint(Some(SEED_FINGERPRINT)),
+    )
+    .expect("shapes");
+    let plan = build_plan(shaped.pczt()).expect("plans");
 
     // `OP_HASH160 <20> … OP_EQUAL`: a well-formed P2SH scriptPubKey.
     let mut p2sh = vec![0xA9, 0x14];
@@ -4653,7 +4670,13 @@ fn validate_rejects_an_over_long_script() {
 #[test]
 fn an_ironwood_trailer_on_a_v5_plan_is_refused_and_pays_for_nothing() {
     let fixture = fixture_v5_orchard_spend_to_transparent();
-    let plan = build_plan(&fixture.pczt()).expect("plans");
+    let shaped = shape_for_device(
+        fixture.pczt(),
+        &ShapeParams::new(FIXTURE_COIN_TYPE, account())
+            .with_seed_fingerprint(Some(SEED_FINGERPRINT)),
+    )
+    .expect("shapes");
+    let plan = build_plan(shaped.pczt()).expect("plans");
     let stream = plan.stream();
     pczt_ledger::limits::validate_records(stream, &DeviceBounds::V3_9_3)
         .expect("the fixture itself is streamable");
@@ -5640,9 +5663,8 @@ fn a_transparent_input_from_another_account_is_refused_before_streaming() {
     }
 }
 
-/// A path at a depth the app reads no account from is refused as
-/// non-compliant: `check_bip44_compliance(OnlyCoinType)` accepts only the
-/// five-component BIP 44 form and the three-component ZIP 32 one.
+/// A transparent input must use the five-component BIP 44 form accepted by
+/// `check_bip44_compliance(TransparentSigning)`.
 #[test]
 fn a_transparent_input_path_of_the_wrong_depth_is_refused() {
     let fixture = fixture_v5_transparent_to_orchard();
@@ -5679,7 +5701,7 @@ fn a_transparent_input_path_of_the_wrong_depth_is_refused() {
     );
 }
 
-/// The firmware's `check_bip44_compliance(OnlyCoinType)` is mirrored
+/// The firmware's `check_bip44_compliance(TransparentSigning)` is mirrored
 /// pre-flight: an unhardened purpose — `m/44/1'/0'/0/0` — is a path the OS
 /// refuses to derive, and the device refuses it with `IncorrectData`
 /// mid-stream, so session construction refuses it up front.
@@ -5788,9 +5810,8 @@ fn fixture_input_path(account: u32) -> Vec<u32> {
     ]
 }
 
-/// Stamps `path` as the `bip32_derivation` of transparent output `index`,
-/// keyed by `pubkey`: a derivation the PCZT arrived with, which shaping leaves
-/// untouched.
+/// Stamps `path` as an existing `bip32_derivation` of transparent output
+/// `index`, keyed by `pubkey`.
 fn stamp_transparent_output_path(
     pczt: Pczt,
     index: usize,
@@ -5880,8 +5901,7 @@ fn an_output_path_that_derives_another_key_is_refused_before_streaming() {
 }
 
 /// A transparent output's derivation is checked under the firmware's
-/// `Full { is_change_path: true }` mode rather than the `OnlyCoinType` mode
-/// signing paths get: the five-component form, the internal scope, and the
+/// `Full { is_change_path: true }` mode: the five-component form, the internal scope, and the
 /// account and address-index bounds. Each shape the device refuses mid-stream
 /// is refused here first — the ones a PCZT can arrive with as
 /// `NonCompliantPath`, the ones the crate would stamp itself at the shaping
@@ -5962,6 +5982,83 @@ fn a_change_derivation_the_firmware_refuses_is_refused_before_streaming() {
             max: 50_000,
         }),
     );
+}
+
+#[test]
+fn preflight_checks_a_stale_change_path_after_shaping_only_if_it_will_be_replaced() {
+    let fixture = fixture_v5_orchard_spend();
+    let change = fixture.change_info().expect("change hint");
+    let index = change.output_index();
+    let stale_path = fixture_input_path(ACCOUNT);
+    let stale =
+        stamp_transparent_output_path(fixture.pczt(), index, fixture.change_pubkey, stale_path);
+
+    let original = build_plan(&stale).expect("plans");
+    let violations =
+        pczt_ledger::limits::validate_records(original.stream(), &DeviceBounds::V3_9_4)
+            .expect_err("wire records must already carry a valid change path");
+    assert!(violations.iter().any(|violation| matches!(
+        violation,
+        LimitViolation::NonCompliantPath { section: Section::TransparentOutput, index: got, .. }
+            if *got == index
+    )));
+
+    let plan = preflight(&stale, caps(), &fixture.params(Some(change.clone())))
+        .expect("shaping replaces the entry at the same output and pubkey");
+    let mut expected = fixture_input_path(ACCOUNT);
+    expected[3] = TRANSPARENT_INTERNAL_SCOPE;
+    expected[4] = fixture_change_index();
+    let stamped = plan.stream().transparent_outputs()[index]
+        .derivation()
+        .expect("shaped change");
+    assert_eq!(stamped.path().components(), expected);
+
+    let other_change = change_info_at(fixture_change_index() + 1, index);
+    for hint in [
+        None,
+        Some(other_change.clone()),
+        Some(change_info_at(fixture_change_index(), index + 1)),
+    ] {
+        assert!(matches!(
+            preflight(&stale, caps(), &fixture.params(hint)),
+            Err(SessionError::NonCompliantPath {
+                section: Section::TransparentOutput, index: got, ..
+            }) if got == index
+        ));
+    }
+
+    let wrong_key = stamp_transparent_output_path(
+        fixture.pczt(),
+        index,
+        *other_change.pubkey(),
+        fixture_input_path(ACCOUNT),
+    );
+    assert_eq!(
+        preflight(&wrong_key, caps(), &fixture.params(Some(other_change)))
+            .expect_err("the replacement pubkey still has to pay the original script"),
+        SessionError::Validation(vec![LedgerViolation::Limit(
+            LimitViolation::DerivationPubkeyMismatch {
+                section: Section::TransparentOutput,
+                index,
+            }
+        )])
+    );
+
+    let too_long = stamp_transparent_output_path(
+        fixture.pczt(),
+        index,
+        fixture.change_pubkey,
+        vec![HARDENED; pczt_ledger::apdu::encode::MAX_PATH_COMPONENTS + 1],
+    );
+    assert!(matches!(
+        preflight(&too_long, caps(), &fixture.params(Some(change))),
+        Err(SessionError::Validation(violations)) if violations.iter().any(|violation| matches!(
+            violation,
+            LedgerViolation::Limit(LimitViolation::PathTooLong {
+                section: Section::TransparentOutput, index: got, ..
+            }) if *got == index
+        ))
+    ));
 }
 
 /// The transparent account key is required exactly when there is a transparent
