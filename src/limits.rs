@@ -63,9 +63,12 @@ pub const MAX_DISPLAYED_SHIELDED_OUTPUTS: usize = 4;
 /// [`DeviceBounds::retained_memo_bytes`] for the rule.
 pub const MAX_RETAINED_MEMO_BYTES: usize = 1024;
 
-/// The standard stream's change-output limit, across all pools together.
-/// See [`DeviceBounds::change_outputs`].
+/// The change output limit across all pools before v3.10.0, and for
+/// transparent change on later versions.
 pub const MAX_CHANGE_OUTPUTS: usize = 1;
+
+/// `MAX_PCZT_SHIELDED_RETAINED_OUTPUTS_NUMBER` in `app-zcash`, since v3.10.0.
+const MAX_RETAINED_SHIELDED_OUTPUTS: usize = 6;
 
 /// `MEMO_HASH_DISPLAY_LEN` — what a memo rendered as its hash retains: 64
 /// hex characters (`src/parser/pczt.rs` @ `22dc385`).
@@ -74,8 +77,8 @@ pub const MEMO_HASH_DISPLAY_LEN: usize = 64;
 /// The standard-stream resource limits and semantic rules for an app version.
 ///
 /// Record limits mirror the counts accepted by a standard firmware build
-/// at each section's count packet. The crate also applies conservative
-/// review budgets and a single-change-output limit.
+/// at each section's count packet. Review budgets and change rules also
+/// depend on the firmware profile.
 ///
 /// Callers can use the named sets and the profiles [`DeviceBounds::for_caps`]
 /// derives; arbitrary limits cannot be built, so every
@@ -129,9 +132,6 @@ pub struct DeviceBounds {
     /// which is what recovers the memos; see
     /// [`crate::plan::Plan::displayed_memos`].
     pub(crate) retained_memo_bytes: usize,
-    /// The change outputs one transaction may carry, across every pool
-    /// together.
-    pub(crate) change_outputs: usize,
     pub(crate) rules: DeviceRules,
 }
 
@@ -141,6 +141,25 @@ pub(crate) struct DeviceRules {
     hashed_memo_review: bool,
     latest_branch: BranchCeiling,
     shielded_output_policy: ShieldedOutputPolicy,
+    pub(crate) change: ChangeRule,
+}
+
+/// The device's change and shielded-output retention limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChangeRule {
+    /// One budget shared across all pools.
+    Shared { max: usize },
+    /// Shielded change shares the retention budget with displayed outputs.
+    Split { transparent: usize, retained: usize },
+}
+
+impl ChangeRule {
+    const fn transparent_limit(self) -> usize {
+        match self {
+            Self::Shared { max } => max,
+            Self::Split { transparent, .. } => transparent,
+        }
+    }
 }
 
 /// The newest consensus branch recognized by a standard-stream profile.
@@ -214,11 +233,26 @@ impl DeviceBounds {
         self.rules.hashed_memo_review
     }
 
-    /// The change outputs one transaction may carry, across every pool
-    /// together, as limited by this crate; see
-    /// [`LimitViolation::TooManyChangeOutputs`].
+    /// An upper bound on the number of change outputs. On split-change
+    /// profiles this is the shared shielded retention budget: displayed
+    /// shielded payments leave fewer slots for change, and a self-transfer's
+    /// revealed change must fit the display budget. Transparent change is
+    /// limited to one output and cannot be mixed with shielded change.
     pub const fn change_outputs(&self) -> usize {
-        self.change_outputs
+        match self.retained_shielded_outputs() {
+            Some(max) => max,
+            None => self.rules.change.transparent_limit(),
+        }
+    }
+
+    /// The nominal retention budget shared by both shielded pools, including
+    /// displayed recipients and hidden change, or `None` for a single-change
+    /// profile. This is not a guarantee of available device heap space.
+    pub const fn retained_shielded_outputs(&self) -> Option<usize> {
+        match self.rules.change {
+            ChangeRule::Shared { .. } => None,
+            ChangeRule::Split { retained, .. } => Some(retained),
+        }
     }
 
     /// Whether the app's header parser accepts the NU7 consensus branch.
@@ -271,11 +305,13 @@ impl DeviceBounds {
         ironwood_actions: 10,
         displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
         retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
-        change_outputs: MAX_CHANGE_OUTPUTS,
         rules: DeviceRules {
             hashed_memo_review: false,
             latest_branch: BranchCeiling::Nu6_3,
             shielded_output_policy: ShieldedOutputPolicy::Legacy,
+            change: ChangeRule::Shared {
+                max: MAX_CHANGE_OUTPUTS,
+            },
         },
     };
 
@@ -326,6 +362,10 @@ impl DeviceBounds {
     const NU7: DeviceBounds = DeviceBounds {
         rules: DeviceRules {
             latest_branch: BranchCeiling::Nu7,
+            change: ChangeRule::Split {
+                transparent: MAX_CHANGE_OUTPUTS,
+                retained: MAX_RETAINED_SHIELDED_OUTPUTS,
+            },
             ..Self::V3_9_4.rules
         },
         ..Self::V3_9_4
@@ -364,7 +404,7 @@ impl DeviceBounds {
     /// when used as fallback bounds for a newer app.
     pub const MOST_RESTRICTIVE: DeviceBounds = Self::V3_6_0;
 
-    /// The largest record, memo and branch allowances of the known profiles.
+    /// The largest resource, branch and change allowances of the known profiles.
     ///
     /// A pre-flight check run before `GET_FIRMWARE_VERSION` can use this set
     /// to check the transaction against the largest limits. Without a
@@ -425,6 +465,24 @@ impl DeviceBounds {
         } else {
             Self::V3_6_0
         };
+        let transparent = self
+            .rules
+            .change
+            .transparent_limit()
+            .min(introduced.rules.change.transparent_limit());
+        let change = match (self.rules.change, introduced.rules.change) {
+            (
+                ChangeRule::Split { retained, .. },
+                ChangeRule::Split {
+                    retained: supported,
+                    ..
+                },
+            ) => ChangeRule::Split {
+                transparent,
+                retained: retained.min(supported),
+            },
+            _ => ChangeRule::Shared { max: transparent },
+        };
         Self {
             transparent_inputs: self.transparent_inputs.min(introduced.transparent_inputs),
             orchard_actions: self.orchard_actions.min(introduced.orchard_actions),
@@ -436,6 +494,7 @@ impl DeviceBounds {
                 // Review accounting must match how the device interprets the
                 // records, independently of the caller's resource limits.
                 shielded_output_policy: introduced.rules.shielded_output_policy,
+                change,
             },
             ..self
         }
@@ -599,7 +658,8 @@ pub const MIN_VERSION_NU8: (u8, u8, u8) = (3, 12, 0);
 /// The app release whose standard PCZT stream this crate implements.
 pub const FIRMWARE_PIN: (u8, u8, u8) = (3, 12, 0);
 
-/// First app release that reads the destination-account output extension (`2db9d5a`).
+/// First app release with split shielded change and the destination-account
+/// output extension (`2db9d5a`).
 pub const MIN_VERSION_SPLIT_CHANGE: (u8, u8, u8) = (3, 10, 0);
 /// First app release that reads the user address output extension (`e2f212f`).
 pub const MIN_VERSION_USER_ADDRESS: (u8, u8, u8) = (3, 11, 0);
@@ -971,15 +1031,9 @@ pub enum LimitViolation {
         /// The value in the PCZT.
         got: u32,
     },
-    /// The transaction carries more change outputs than this crate allows;
-    /// see [`DeviceBounds::change_outputs`].
-    ///
-    /// The limit is for the whole transaction, across every pool; it is one
-    /// for the standard stream. A wallet whose note-management policy splits
-    /// change across several notes produces this, and has to build with no
-    /// more change notes than the limit; reading
-    /// [`DeviceBounds::change_outputs`] before building is how it avoids
-    /// the refusal altogether.
+    /// The transaction carries more change outputs than a single-change
+    /// profile allows, counted together across the transparent and both
+    /// shielded pools. See [`DeviceBounds::change_outputs`].
     ///
     /// The transparent half needs no key: an output is change to the device
     /// exactly when it carries a `bip32_derivation`, which is in the plan
@@ -1002,6 +1056,41 @@ pub enum LimitViolation {
         /// without viewing keys and shielded change could not be counted.
         shielded: Option<usize>,
     },
+    /// The transaction marks more than one transparent output as change on
+    /// an app that supports split shielded change.
+    TooManyTransparentChangeOutputs {
+        /// Transparent outputs carrying a change derivation.
+        got: usize,
+        /// The connected app's limit.
+        max: usize,
+    },
+    /// The transaction has both a marked transparent change output and a
+    /// shielded output that the account's viewing keys recognise as change.
+    ///
+    /// Transparent change sets `is_change_found` before the shielded bundles
+    /// are parsed. Neither `push_deciphered_orchard_output` nor
+    /// `push_deciphered_ironwood_output` accepts shielded change when that
+    /// flag is set.
+    MixedTransparentAndShieldedChange,
+    /// The transaction exceeds the retained shielded output budget, shared
+    /// by displayed outputs and change in both shielded pools.
+    ///
+    /// This is the nominal slot limit in `claim_retained_shielded_output`;
+    /// the app can still run out of heap space below that limit.
+    TooManyRetainedShieldedOutputs {
+        /// Shielded outputs that would claim a retention slot.
+        got: usize,
+        /// The connected app's retained shielded output limit.
+        max: usize,
+    },
+    /// Every output is change, so `review_outputs` reveals it. The shielded
+    /// change alone does not fit the displayed shielded output budget.
+    TooManyRevealedChangeOutputs {
+        /// Shielded change outputs that would be revealed.
+        got: usize,
+        /// The connected app's displayed shielded output limit.
+        max: usize,
+    },
     /// A transparent output with no `bip32_derivation` pays the same P2PKH
     /// hash as one that carries one: the wallet's own change address, paid
     /// twice, with only one of the two marked.
@@ -1012,7 +1101,8 @@ pub enum LimitViolation {
     /// the unmarked one is displayed as a payment to a third
     /// party — at the wallet's own change address. Marking both is not an
     /// option either: the device refuses the second change output it meets
-    /// ([`LimitViolation::TooManyChangeOutputs`]). The host cannot tell such
+    /// ([`LimitViolation::TooManyChangeOutputs`] or
+    /// [`LimitViolation::TooManyTransparentChangeOutputs`]). The host cannot tell such
     /// an output from a payment the user deliberately addressed to their own
     /// change address, and refuses both; the transaction has to be rebuilt
     /// with a single change output.
@@ -1331,6 +1421,26 @@ impl core::fmt::Display for LimitViolation {
                      transaction with at most {max} change output(s)."
                 )
             }
+            LimitViolation::TooManyTransparentChangeOutputs { got, max } => write!(
+                f,
+                "the transaction has {got} transparent change outputs; the connected app \
+                 accepts at most {max}"
+            ),
+            LimitViolation::MixedTransparentAndShieldedChange => write!(
+                f,
+                "the connected app cannot sign a transaction with both transparent and \
+                 shielded change"
+            ),
+            LimitViolation::TooManyRetainedShieldedOutputs { got, max } => write!(
+                f,
+                "the transaction would retain {got} shielded outputs, including change, \
+                 but the connected app accepts at most {max} across both shielded pools"
+            ),
+            LimitViolation::TooManyRevealedChangeOutputs { got, max } => write!(
+                f,
+                "this all-change transaction would reveal {got} shielded change outputs, \
+                 but the connected app displays at most {max} across both shielded pools"
+            ),
             LimitViolation::NegativeFee => write!(
                 f,
                 "the transaction's transparent inputs plus its shielded value balances are less \

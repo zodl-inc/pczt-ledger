@@ -1173,24 +1173,31 @@ fn fixture_v5_five_orchard_recipients() -> Fixture {
 /// No transparent output: the transparent-change refusal would otherwise fire
 /// first and mask what this fixture is for.
 fn fixture_v5_seed_orchard_split_change(change_notes: u32) -> Fixture {
-    seed_orchard_change_fixture(change_notes, None)
+    seed_orchard_change_fixture(1, change_notes, None)
 }
 
 /// [`fixture_v5_seed_orchard_split_change`] with one Orchard change note and
 /// a transparent change output of `transparent_change` zatoshis besides: the
 /// shape whose two change outputs the device counts together.
 fn fixture_v5_seed_orchard_and_transparent_change(transparent_change: u64) -> Fixture {
-    seed_orchard_change_fixture(1, Some(transparent_change))
+    seed_orchard_change_fixture(1, 1, Some(transparent_change))
 }
 
-fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64>) -> Fixture {
+fn seed_orchard_change_fixture(
+    recipients: u32,
+    change_notes: u32,
+    transparent_change: Option<u64>,
+) -> Fixture {
+    const INPUT_VALUE: u64 = 1_000_000;
+    const PAYMENT_VALUE: u64 = 100_000;
     let params = v5_network();
+    let marginal_fee = zip317::marginal_fee(&params, TARGET_HEIGHT.into());
     let t = transparent_keys(&params);
     let sk = SpendingKey::from_zip32_seed(&SEED, FIXTURE_COIN_TYPE, zip32::AccountId::ZERO)
         .expect("the fixture seed derives an Orchard spending key");
     let fvk = FullViewingKey::from(&sk);
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(&fvk, INPUT_VALUE, NoteVersion::V2);
 
     let mut builder = Builder::new(
         params,
@@ -1206,30 +1213,28 @@ fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64
     builder
         .add_orchard_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path)
         .expect("orchard spend");
-    builder
-        .add_orchard_output::<zip317::FeeRule>(
-            Some(fvk.to_ovk(Scope::External)),
-            fvk.address_at(0u32, Scope::External),
-            Zatoshis::const_from_u64(100_000),
-            MemoBytes::empty(),
-        )
-        .expect("orchard output");
+    for index in 0..recipients {
+        builder
+            .add_orchard_output::<zip317::FeeRule>(
+                Some(fvk.to_ovk(Scope::External)),
+                fvk.address_at(index, Scope::External),
+                Zatoshis::const_from_u64(PAYMENT_VALUE),
+                MemoBytes::empty(),
+            )
+            .expect("orchard output");
+    }
 
-    // 1_000_000 in, 100_000 to the recipient, less the ZIP 317 fee for a bundle
-    // of `1 + change_notes` logical actions (plus one for a transparent
-    // output), split evenly across the change notes. Each change note goes to
-    // a *different* internal diversifier index, which is what a wallet does
-    // and what keeps the test from passing by accident on a single hard-coded
-    // address.
-    let logical_actions = u64::from(1 + change_notes) + u64::from(transparent_change.is_some());
-    let fee = 5_000 * logical_actions.max(2);
+    // After fees and payments, split change across distinct internal diversifier indices.
+    let logical_actions = (recipients + change_notes).max(zip317::GRACE_ACTIONS as u32);
+    let fee = u64::from(marginal_fee)
+        * (u64::from(logical_actions) + u64::from(transparent_change.is_some()));
     let transparent = transparent_change.unwrap_or(0);
     if let Some(amount) = transparent_change {
         builder
             .add_transparent_output(&t.change_address, Zatoshis::const_from_u64(amount))
             .expect("transparent change output");
     }
-    let change_total = 1_000_000 - 100_000 - transparent - fee;
+    let change_total = INPUT_VALUE - PAYMENT_VALUE * u64::from(recipients) - transparent - fee;
     for j in 0..change_notes {
         let mut amount = change_total / u64::from(change_notes);
         if j == 0 {
@@ -1255,6 +1260,100 @@ fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64
         transparent_sk: None,
         change_pubkey: t.change_pubkey.serialize(),
         change_output_index: transparent_change.map(|_| 0),
+    }
+}
+
+/// V6 spend with one Orchard change output and several Ironwood outputs.
+/// The Ironwood bundle pads to six actions even when fewer outputs are
+/// retained for review.
+fn split_change_across_shielded_pools(ironwood_recipients: u32, ironwood_change: u32) -> Fixture {
+    const INPUT_VALUE: u64 = 1_000_000;
+    const ORCHARD_CHANGE_VALUE: u64 = 100_000;
+    const IRONWOOD_PADDING: u8 = 6;
+
+    let params = v6_network();
+    let marginal_fee = zip317::marginal_fee(&params, TARGET_HEIGHT.into());
+    let t = transparent_keys(&params);
+    let (sk, fvk) = orchard_keys();
+    let (note, path, anchor) = synthetic_note(&fvk, INPUT_VALUE, NoteVersion::V2);
+    let mut builder = Builder::new(
+        params,
+        TARGET_HEIGHT.into(),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: Some(anchor),
+            ironwood_anchor: Some(orchard::Anchor::empty_tree()),
+            orchard_padding: BundlePadding::UNPADDED,
+            ironwood_padding: BundlePadding {
+                bundle_required: false,
+                pad_to_minimum: Some(IRONWOOD_PADDING),
+            },
+        },
+    );
+    builder
+        .add_orchard_spend::<zip317::FeeRule>(fvk.clone(), note, path)
+        .expect("Orchard spend");
+    builder
+        .add_orchard_change_output::<zip317::FeeRule>(
+            fvk.clone(),
+            Some(fvk.to_ovk(Scope::Internal)),
+            fvk.address_at(0u32, Scope::Internal),
+            Zatoshis::const_from_u64(ORCHARD_CHANGE_VALUE),
+            MemoBytes::empty(),
+        )
+        .expect("Orchard change");
+
+    let ironwood_outputs = ironwood_recipients + ironwood_change;
+    // Restricted Orchard pairs the real spend with a zero-valued output,
+    // and the change output with a separate wallet-controlled zero spend.
+    let orchard_actions = 2;
+    let actions = orchard_actions + ironwood_outputs.max(u32::from(IRONWOOD_PADDING));
+    let fee = u64::from(marginal_fee) * u64::from(actions);
+    let ironwood_value = INPUT_VALUE - ORCHARD_CHANGE_VALUE - fee;
+    for index in 0..ironwood_outputs {
+        let scope = if index < ironwood_recipients {
+            Scope::External
+        } else {
+            Scope::Internal
+        };
+        let mut amount = ironwood_value / u64::from(ironwood_outputs);
+        if index == 0 {
+            amount += ironwood_value % u64::from(ironwood_outputs);
+        }
+        builder
+            .add_ironwood_output::<zip317::FeeRule>(
+                Some(fvk.to_ovk(scope)),
+                fvk.address_at(index, scope),
+                Zatoshis::from_u64(amount).expect("Ironwood output value"),
+                MemoBytes::empty(),
+            )
+            .expect("Ironwood output");
+    }
+    let parts = builder
+        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .expect("build_for_pczt");
+
+    let pczt = Pczt::parse(&finish_fixture(parts, None)).expect("PCZT");
+    let change_index = pczt
+        .orchard()
+        .actions()
+        .iter()
+        .position(|action| *action.output().value() == Some(ORCHARD_CHANGE_VALUE))
+        .expect("Orchard change action");
+    // The device signs only nonzero spends. The wallet can authorize the
+    // restricted Orchard change action's zero-valued spend beforehand.
+    let orchard_ask = SpendAuthorizingKey::from(&sk);
+    let mut signer = Signer::new(pczt, NetworkType::Test).expect("signer");
+    signer
+        .sign_orchard(rand::rng(), change_index, &orchard_ask)
+        .expect("sign zero-valued Orchard spend");
+
+    Fixture {
+        bytes: signer.finish().serialize().expect("PCZT serializes"),
+        orchard_ask,
+        transparent_sk: None,
+        change_pubkey: t.change_pubkey.serialize(),
+        change_output_index: None,
     }
 }
 
@@ -4148,7 +4247,153 @@ fn split_change_is_counted_the_way_the_device_counts_it() {
     );
 }
 
-/// The device tolerates one change output for the whole transaction, across
+#[test]
+fn change_retention_is_shared_between_orchard_and_ironwood() {
+    let keys = canned_viewing_keys();
+    let caps = DeviceCaps::from_version(3, 12, 0);
+    let bounds = caps.bounds().expect("known bounds");
+    let within_budget = split_change_across_shielded_pools(4, 1).pczt();
+    let plan = build_plan_with_keys(&within_budget, Some(&keys)).expect("plans");
+
+    // Four displayed recipients, one change per pool, and one zero-valued
+    // output in each pool.
+    let orchard = plan.stream().orchard_actions();
+    assert_eq!(
+        orchard.iter().filter(|action| action.value() == 0).count(),
+        1
+    );
+    let ironwood = plan.stream().ironwood_actions().expect("Ironwood bundle");
+    assert_eq!(ironwood.len(), 6);
+    assert_eq!(
+        ironwood.iter().filter(|action| action.value() == 0).count(),
+        1
+    );
+    assert_eq!(plan.displayed_shielded_outputs(), 4);
+    assert_eq!(plan.shielded_change_outputs(), Some(2));
+    validate_plan(&plan, &bounds).expect("the padding does not claim either review budget");
+
+    let over_budget = split_change_across_shielded_pools(4, 2).pczt();
+    let plan = build_plan_with_keys(&over_budget, Some(&keys)).expect("plans");
+    assert_eq!(
+        validate_plan(&plan, &bounds),
+        Err(vec![LimitViolation::TooManyRetainedShieldedOutputs {
+            got: 7,
+            max: 6,
+        }])
+    );
+}
+
+#[test]
+fn revealed_change_must_fit_the_shielded_display_budget() {
+    let keys = canned_viewing_keys();
+    let bounds = DeviceCaps::from_version(3, 12, 0)
+        .bounds()
+        .expect("known bounds");
+    // With no recipient, change in both pools is revealed. Padding does
+    // not turn it into an external payment or take a displayed slot.
+    for (ironwood_change, result) in [
+        (3, Ok(())),
+        (
+            4,
+            Err(vec![LimitViolation::TooManyRevealedChangeOutputs {
+                got: 5,
+                max: 4,
+            }]),
+        ),
+    ] {
+        let pczt = split_change_across_shielded_pools(0, ironwood_change).pczt();
+        let plan = build_plan_with_keys(&pczt, Some(&keys)).expect("plans");
+        assert_eq!(
+            plan.shielded_change_outputs(),
+            Some(ironwood_change as usize + 1)
+        );
+        assert_eq!(plan.displayed_shielded_outputs(), 0);
+        assert_eq!(validate_plan(&plan, &bounds), result);
+    }
+}
+
+#[test]
+fn a_transparent_recipient_leaves_all_six_shielded_slots_available_for_change() {
+    /// Value sent to the transparent output, which carries no change derivation.
+    const TRANSPARENT_PAYMENT: u64 = 200_000;
+    let bounds = DeviceCaps::from_version(3, 10, 0)
+        .bounds()
+        .expect("known bounds");
+    let keys = seed_viewing_keys();
+    for (notes, expected) in [
+        (5, Ok(())),
+        (6, Ok(())),
+        (
+            7,
+            Err(vec![LimitViolation::TooManyRetainedShieldedOutputs {
+                got: 7,
+                max: 6,
+            }]),
+        ),
+    ] {
+        let fixture = seed_orchard_change_fixture(0, notes, Some(TRANSPARENT_PAYMENT));
+        let plan = build_plan_with_keys(&fixture.pczt(), Some(&keys)).expect("plans");
+        assert_eq!(validate_plan(&plan, &bounds), expected, "{notes} notes");
+    }
+}
+
+#[test]
+fn orchard_split_change_respects_the_firmware_and_fallback_profile() {
+    /// An unknown patch version before split change was introduced.
+    const BEFORE_SPLIT: (u8, u8, u8) = (3, 9, 5);
+    /// An unknown version after split change was introduced.
+    const AFTER_SPLIT: (u8, u8, u8) = (3, 12, 1);
+    let fixture = fixture_v5_seed_orchard_split_change(4);
+    let cases = [
+        ((3, 9, 4), None, false),
+        ((3, 10, 0), None, true),
+        (BEFORE_SPLIT, Some(DeviceBounds::MOST_PERMISSIVE), false),
+        (AFTER_SPLIT, Some(DeviceBounds::MOST_RESTRICTIVE), false),
+        (AFTER_SPLIT, Some(DeviceBounds::MOST_PERMISSIVE), true),
+        (AFTER_SPLIT, Some(DeviceBounds::V3_12_0), true),
+    ];
+    for ((major, minor, patch), fallback, accepts) in cases {
+        let caps = DeviceCaps::from_version(major, minor, patch);
+        let params = fixture
+            .params_with_keys(None, seed_viewing_keys())
+            .with_unknown_version_bounds(fallback);
+        let result = LedgerSignSession::new(&fixture.bytes, caps, params);
+        if accepts {
+            result.expect("four change notes beside one payment fit");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(SessionError::Validation(violations)) if matches!(
+                        violations.as_slice(),
+                        [LedgerViolation::Limit(LimitViolation::TooManyChangeOutputs {
+                            got: 4,
+                            max: 1,
+                            shielded: Some(4),
+                        })]
+                    )
+                ),
+                "v{major}.{minor}.{patch} should enforce the older change rule"
+            );
+        }
+    }
+
+    let pczt = fixture.pczt();
+    let bounds = DeviceCaps::from_version(3, 10, 0)
+        .bounds()
+        .expect("known bounds");
+    let plan = build_plan(&pczt).expect("plans without keys");
+    assert_eq!(
+        validate_plan(&plan, &bounds),
+        Err(vec![LimitViolation::TooManyDisplayedShieldedOutputs {
+            got: 5,
+            max: 4,
+            exact: false,
+        }])
+    );
+}
+
+/// Older apps tolerate one change output for the whole transaction, across
 /// every pool (`is_change_found`, `src/parser/pczt/*.rs` @ `22dc385`), and
 /// refuses the second mid-stream with `"Multiple change outputs detected"`.
 ///
@@ -4167,8 +4412,7 @@ fn more_than_one_change_output_is_refused_before_the_first_apdu() {
     validate_for_ledger_with_keys(&one, &DeviceBounds::V3_9_3, Some(&keys))
         .expect("one change output is what the device expects");
 
-    // Two: refused, on the older bounds too, since this is not a budget any
-    // firmware raised.
+    // Two: refused under every single-change profile.
     let two = fixture_v5_seed_orchard_split_change(2).pczt();
     for bounds in [DeviceBounds::V3_9_2, DeviceBounds::V3_9_3] {
         let violations = validate_for_ledger_with_keys(&two, &bounds, Some(&keys))
@@ -4217,7 +4461,7 @@ fn shielded_and_transparent_change_together_are_refused() {
     let err = LedgerSignSession::new(
         &fixture.bytes,
         DeviceCaps::from_version(3, 9, 3),
-        fixture.params_with_keys(fixture.change_info(), keys),
+        fixture.params_with_keys(fixture.change_info(), keys.clone()),
     )
     .expect_err("shielded change plus transparent change is two");
     match err {
@@ -4231,6 +4475,22 @@ fn shielded_and_transparent_change_together_are_refused() {
                 })
             )),
             "unexpected violations: {violations:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err = LedgerSignSession::new(
+        &fixture.bytes,
+        DeviceCaps::from_version(3, 12, 0),
+        fixture.params_with_keys(fixture.change_info(), keys),
+    )
+    .expect_err("split change is restricted to the shielded pools");
+    match err {
+        SessionError::Validation(violations) => assert_eq!(
+            violations,
+            vec![LedgerViolation::Limit(
+                LimitViolation::MixedTransparentAndShieldedChange
+            )]
         ),
         other => panic!("unexpected error: {other:?}"),
     }
@@ -4254,7 +4514,7 @@ fn two_transparent_change_outputs_are_refused_without_a_viewing_key() {
         .expect("one pre-stamped change output is what the device expects");
 
     // Naming output 0 as change makes two.
-    let err = LedgerSignSession::new(&fixture.bytes, caps(), fixture.params(Some(change)))
+    let err = LedgerSignSession::new(&fixture.bytes, caps(), fixture.params(Some(change.clone())))
         .expect_err("two transparent change outputs are one too many");
     match err {
         SessionError::Validation(violations) => assert_eq!(
@@ -4265,6 +4525,22 @@ fn two_transparent_change_outputs_are_refused_without_a_viewing_key() {
                     max: 1,
                     shielded: None,
                 }
+            )],
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err = LedgerSignSession::new(
+        &fixture.bytes,
+        DeviceCaps::from_version(3, 12, 0),
+        fixture.params(Some(change)),
+    )
+    .expect_err("split shielded change still allows at most one transparent change output");
+    match err {
+        SessionError::Validation(violations) => assert_eq!(
+            violations,
+            vec![LedgerViolation::Limit(
+                LimitViolation::TooManyTransparentChangeOutputs { got: 2, max: 1 }
             )],
         ),
         other => panic!("unexpected error: {other:?}"),

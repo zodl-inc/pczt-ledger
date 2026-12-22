@@ -503,10 +503,13 @@ fn the_fallback_bounds_bracket_every_real_set() {
             MAX_DISPLAYED_SHIELDED_OUTPUTS
         );
         assert_eq!(bounds.retained_memo_bytes(), MAX_RETAINED_MEMO_BYTES);
-        // The standard stream limits change to one output.
-        assert_eq!(bounds.change_outputs(), MAX_CHANGE_OUTPUTS);
     }
     assert_eq!(MAX_CHANGE_OUTPUTS, 1);
+    assert_eq!(strictest.retained_shielded_outputs(), None);
+    assert_eq!(DeviceBounds::V3_9_4.retained_shielded_outputs(), None);
+    assert_eq!(DeviceBounds::NU7.retained_shielded_outputs(), Some(6));
+    assert_eq!(DeviceBounds::V3_12_0.retained_shielded_outputs(), Some(6));
+    assert_eq!(most.retained_shielded_outputs(), Some(6));
     // The budgets are the firmware's, exactly (`src/consts.rs` and
     // `src/parser/pczt.rs` @ `22dc385`).
     assert_eq!(MAX_DISPLAYED_SHIELDED_OUTPUTS, 4);

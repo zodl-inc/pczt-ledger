@@ -1,7 +1,10 @@
 use crate::apdu::encode::*;
 use crate::limits::*;
 use crate::plan::validate_plan;
-use crate::test_support::{p2pkh_script, transparent_change_derivation, v5_plan};
+use crate::test_support::{
+    orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_change_derivation,
+    v5_plan,
+};
 
 use super::{ShieldedOutput, ShieldedOutputClassifications};
 
@@ -46,10 +49,8 @@ fn the_change_output_limit_comes_from_the_bounds() {
         script_pubkey: p2pkh_script(),
         derivation: Some(transparent_change_derivation()),
     };
-    let raised = DeviceBounds {
-        change_outputs: 2,
-        ..DeviceBounds::V3_9_4
-    };
+    let mut raised = DeviceBounds::V3_9_4;
+    raised.rules.change = ChangeRule::Shared { max: 2 };
 
     assert_eq!(
         validate_plan(&v5_plan_with_outputs(vec![change(), change()]), &raised),
@@ -181,6 +182,59 @@ fn modern_review_detects_all_zero_shielded_outputs_without_viewing_keys() {
             derivation: None,
         });
     assert!(validate_plan(&plan, &modern).is_ok());
+}
+
+#[test]
+fn orchard_and_ironwood_share_display_and_memo_budgets_in_stream_order() {
+    let mut plan = v5_plan_with_outputs(Vec::new());
+    plan.stream.header.tx_version = V6_TX_VERSION;
+    plan.stream.header.version_group_id = V6_VERSION_GROUP_ID;
+    plan.stream.header.pczt_version = PCZT_VERSION_V6;
+    plan.stream.header.consensus_branch_id = zcash_protocol::consensus::BranchId::Nu6_3.into();
+    let mut ironwood = orchard_action_vector();
+    ironwood.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+    let payment = ShieldedOutput::TEST_NONZERO_PAYMENT;
+    let (major, minor, patch) = MIN_VERSION_SPLIT_CHANGE;
+    let bounds = DeviceCaps::from_version(major, minor, patch)
+        .bounds()
+        .unwrap();
+    let per_pool = bounds.displayed_shielded_outputs / 2;
+    let mut populate = |ironwood_count| {
+        let bundle = |count| BundleTrailerRecord {
+            value_sum: orchard_trailer_vector().value_sum * i64::try_from(count).unwrap(),
+            ..orchard_trailer_vector()
+        };
+        plan.stream.orchard_actions = vec![orchard_action_vector(); per_pool];
+        plan.stream.orchard_trailer = Some(bundle(per_pool));
+        plan.stream.ironwood_actions = Some(vec![ironwood.clone(); ironwood_count]);
+        plan.stream.ironwood_trailer = Some(bundle(ironwood_count));
+        plan.shielded_outputs.orchard = vec![payment; per_pool];
+        plan.shielded_outputs.ironwood = vec![payment; ironwood_count];
+        plan.displayed_memos = Some(plan.review_memos(ShieldedOutputPolicy::Legacy).collect());
+        validate_plan(
+            &plan,
+            &DeviceBounds {
+                retained_memo_bytes: bounds.displayed_shielded_outputs * MEMO_HASH_DISPLAY_LEN,
+                ..bounds
+            },
+        )
+    };
+    assert_eq!(populate(per_pool), Ok(()));
+    assert_eq!(
+        populate(per_pool + 1),
+        Err(vec![
+            LimitViolation::MemoRetentionBudgetExceeded {
+                section: Section::Ironwood,
+                index: per_pool,
+                max: bounds.displayed_shielded_outputs * MEMO_HASH_DISPLAY_LEN,
+            },
+            LimitViolation::TooManyDisplayedShieldedOutputs {
+                got: bounds.displayed_shielded_outputs + 1,
+                max: bounds.displayed_shielded_outputs,
+                exact: true,
+            },
+        ])
+    );
 }
 
 /// A V5 plan with no transparent inputs and the given outputs, built without

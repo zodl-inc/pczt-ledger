@@ -993,6 +993,18 @@ impl Plan {
                 .count()
         })
     }
+
+    /// `review_outputs` reveals change when there is no external recipient.
+    /// `reveal_transparent_change` on newer apps does not affect this
+    /// shielded count: a valid plan cannot have both kinds of change.
+    fn reveals_change(&self, displayed_shielded: usize) -> bool {
+        displayed_shielded == 0
+            && self
+                .stream
+                .transparent_outputs
+                .iter()
+                .all(|output| output.derivation.is_some())
+    }
 }
 
 /// Reads the `common::Global` fields.
@@ -1038,8 +1050,8 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
 /// retention budget and, on an app before v3.9.4, any memo the review would
 /// hash, for a plan built with viewing keys; identifiable shielded payments
 /// that would go unreviewed under the supplied bounds; a review with no output
-/// on it; the change-output limit across all pools; and an unmarked twin of a
-/// transparent change output.
+/// on it; change compatibility and the retained shielded output budget; and
+/// an unmarked twin of a transparent change output.
 ///
 /// # Errors
 ///
@@ -1051,7 +1063,11 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
 /// [`LimitViolation::NoReviewableOutputs`],
 /// [`LimitViolation::ZeroValuedOutputNotReviewed`],
 /// [`LimitViolation::ShieldedOutputAuthenticationRequired`],
-/// [`LimitViolation::TooManyChangeOutputs`] and
+/// [`LimitViolation::TooManyChangeOutputs`],
+/// [`LimitViolation::TooManyTransparentChangeOutputs`],
+/// [`LimitViolation::MixedTransparentAndShieldedChange`],
+/// [`LimitViolation::TooManyRetainedShieldedOutputs`],
+/// [`LimitViolation::TooManyRevealedChangeOutputs`], and
 /// [`LimitViolation::UnmarkedChangeOutput`].
 pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<LimitViolation>> {
     let mut out = match validate_pczt_records(&plan.stream, bounds, &plan.missing_zip32) {
@@ -1060,64 +1076,67 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     };
 
     let policy = bounds.shielded_output_policy();
+    let mut displayed = 0;
+    let mut shielded_change = 0;
+    let mut memo_budget = Some(bounds.retained_memo_bytes);
     for (section, index, review) in plan.reviews(policy) {
         match review {
+            Review::Change => shielded_change += 1,
+            Review::Displayed(memo) => {
+                displayed += 1;
+                let (Some(memo), Some(remaining)) = (memo, memo_budget.as_mut()) else {
+                    continue;
+                };
+                // `memo_display` runs in stream order and retains a hash
+                // for text that no longer fits. Stop charging memos after
+                // exhaustion, but continue counting the outputs.
+                match memo {
+                    MemoDisplay::Empty => continue,
+                    MemoDisplay::Text(len) if len <= *remaining => {
+                        *remaining -= len;
+                        continue;
+                    }
+                    MemoDisplay::Text(_) | MemoDisplay::Hashed => {}
+                }
+                if MEMO_HASH_DISPLAY_LEN > *remaining {
+                    out.push(LimitViolation::MemoRetentionBudgetExceeded {
+                        section,
+                        index,
+                        max: bounds.retained_memo_bytes,
+                    });
+                    memo_budget = None;
+                } else {
+                    if !bounds.hashed_memo_review() {
+                        out.push(LimitViolation::HashedMemoUnsupported { section, index });
+                    }
+                    *remaining -= MEMO_HASH_DISPLAY_LEN;
+                }
+            }
             Review::UnreviewedPayment => {
                 out.push(LimitViolation::ZeroValuedOutputNotReviewed { section, index });
             }
             Review::Unopened => {
                 out.push(LimitViolation::ShieldedOutputAuthenticationRequired { section, index });
             }
-            Review::Change | Review::Displayed(_) | Review::Dummy | Review::Unknown => {}
+            Review::Dummy | Review::Unknown => {}
         }
     }
 
-    let displayed = plan.displayed_count(policy);
-    let max = bounds.displayed_shielded_outputs;
-    if displayed > max {
+    let exact = plan.displayed_count_is_exact();
+    let max_displayed = bounds.displayed_shielded_outputs;
+    if displayed > max_displayed {
         out.push(LimitViolation::TooManyDisplayedShieldedOutputs {
             got: displayed,
-            max,
-            exact: plan.displayed_count_is_exact(),
+            max: max_displayed,
+            exact,
         });
-    }
-
-    // `memo_display`'s accounting, run over the displayed outputs in the order
-    // the device meets them. Only a plan built with the account's viewing keys
-    // knows the memos; without them the budget cannot be checked here and the
-    // device is the first to see it.
-    let max = bounds.retained_memo_bytes;
-    let mut retained = 0usize;
-    for (section, index, memo) in plan.review_memos(policy) {
-        let budget = max.saturating_sub(retained);
-        match memo {
-            MemoDisplay::Empty => {}
-            MemoDisplay::Text(len) if len <= budget => retained += len,
-            // Text past the budget is shown as its hash, like a hashed memo.
-            MemoDisplay::Text(_) | MemoDisplay::Hashed => {
-                if MEMO_HASH_DISPLAY_LEN > budget {
-                    out.push(LimitViolation::MemoRetentionBudgetExceeded {
-                        section,
-                        index,
-                        max,
-                    });
-                    break;
-                }
-                // An app before v3.9.4 hashes it with an uninitialized
-                // context; see `DeviceBounds::hashed_memo_review`.
-                if !bounds.hashed_memo_review() {
-                    out.push(LimitViolation::HashedMemoUnsupported { section, index });
-                }
-                retained += MEMO_HASH_DISPLAY_LEN;
-            }
-        }
     }
 
     // Change can be revealed when there are no displayed outputs. Legacy
     // firmware can also review a zero-valued note if a key opens it; firmware
     // that skips all undeclared zero-valued notes needs no keys for this check:
     // the keyless displayed count is zero exactly when there is no nonzero note.
-    let shielded = plan.change_count(policy);
+    let shielded = exact.then_some(shielded_change);
     let no_shielded_review = displayed == 0
         && match shielded {
             Some(count) => count == 0,
@@ -1127,34 +1146,53 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         out.push(LimitViolation::NoReviewableOutputs);
     }
 
-    // The change-output limit, per app version (`DeviceBounds::change_outputs`).
-    //
-    // The transparent half needs no key: a transparent output is change to the
-    // device exactly when it carries a `bip32_derivation` — the one the shaping
-    // pass stamps, or one the PCZT arrived with, which shaping leaves in place
-    // (`change_pk_hash` is cleared as every output's script starts, in
-    // `parse_transparent_output_script_start` @ `22dc385`).
-    // The shielded half is countable only with the account's viewing keys,
-    // which are what turn a shielded output into "change" rather than "a
-    // payment"; without them it contributes nothing and is reported as
-    // uncounted, so a transaction with too many transparent change outputs is
-    // still refused here rather than mid-stream.
-    let transparent = plan
-        .stream
-        .transparent_outputs
+    // A transparent output is change exactly when its own record carries a
+    // derivation. This remains knowable with no shielded viewing keys.
+    let outputs = &plan.stream.transparent_outputs;
+    let transparent_change = outputs
         .iter()
-        .filter(|o| o.derivation.is_some())
+        .filter(|output| output.derivation.is_some())
         .count();
-    let got = shielded.unwrap_or(0) + transparent;
-    let max = bounds.change_outputs;
-    if got > max {
-        out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
+    if let crate::limits::ChangeRule::Split {
+        transparent: max_transparent,
+        retained: max_retained,
+    } = bounds.rules.change
+    {
+        if transparent_change > max_transparent {
+            out.push(LimitViolation::TooManyTransparentChangeOutputs {
+                got: transparent_change,
+                max: max_transparent,
+            });
+        }
+        if let Some(shielded_change) = shielded {
+            if transparent_change != 0 && shielded_change != 0 {
+                out.push(LimitViolation::MixedTransparentAndShieldedChange);
+            }
+            let retained = displayed + shielded_change;
+            if retained > max_retained {
+                out.push(LimitViolation::TooManyRetainedShieldedOutputs {
+                    got: retained,
+                    max: max_retained,
+                });
+            }
+            if shielded_change > max_displayed && plan.reveals_change(displayed) {
+                out.push(LimitViolation::TooManyRevealedChangeOutputs {
+                    got: shielded_change,
+                    max: max_displayed,
+                });
+            }
+        }
+    } else {
+        let got = shielded.unwrap_or(0) + transparent_change;
+        let max = bounds.change_outputs();
+        if got > max {
+            out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
+        }
     }
 
     // The same per-output rule means an unmarked output paying the change
     // address is shown as a payment to a third party; see
     // `LimitViolation::UnmarkedChangeOutput`.
-    let outputs = &plan.stream.transparent_outputs;
     for (change, marked) in outputs.iter().enumerate() {
         let Some(derivation) = &marked.derivation else {
             continue;

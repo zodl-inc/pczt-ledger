@@ -19,6 +19,9 @@ and this library adheres to Rust's notion of
   MIN_VERSION_SPLIT_CHANGE, MIN_VERSION_USER_ADDRESS}`,
   `limits::DeviceBounds::{branch_support, V3_12_0}`, and
   `limits::DeviceCaps::{account_extension, user_address_extension}`.
+- `limits::DeviceBounds::retained_shielded_outputs`.
+- `limits::LimitViolation::{TooManyTransparentChangeOutputs, MixedTransparentAndShieldedChange,
+  TooManyRetainedShieldedOutputs, TooManyRevealedChangeOutputs}`.
 
 ### Changed
 
@@ -60,6 +63,15 @@ and this library adheres to Rust's notion of
   outputs from review. A final-review `Deny` still returns
   `session::SessionError::UserRejected`; the message now reflects that the
   user may have declined or the device may have refused.
+- With shielded viewing keys, preflight and signing sessions allow split
+  shielded change on v3.10.0 and later profiles: at most six shielded outputs
+  are retained across Orchard and Ironwood, and at most four are displayed,
+  including revealed change on all-change transfers. Transparent change is
+  limited to one output and cannot be mixed with shielded change. Older
+  profiles still allow one change output across all pools.
+  `limits::DeviceBounds::change_outputs` returns the upper bound of six for
+  split-change profiles; the displayed and retained budgets determine how
+  much of that bound is available in a given transaction.
 
 ## [0.1.0-pre.0] - 2026-10-02
 
