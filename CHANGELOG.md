@@ -33,6 +33,7 @@ and this library adheres to Rust's notion of
   and `limits::LimitViolation::{DeclaredOutputUnreadable, TooManyDeclaredAccounts}`.
 - `ceremony::run_session_with_user_action` and
   `ceremony::sign_with_user_action`.
+- `transport::speculos::SpeculosTransport::from_stream`.
 
 ### Changed
 

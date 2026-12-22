@@ -88,11 +88,9 @@ pub const DEFAULT_SPECULOS_ADDR: &str = "127.0.0.1:9999";
 
 /// Environment variable naming the speculos APDU port.
 ///
-/// The gate an emulator-backed test should read: unset or empty means "no
-/// emulator here", and such a test skips; a value that is not Unicode is an
-/// error rather than a silent skip. This crate's own tests do not read it —
-/// none of them needs an emulator; the transport is tested against a loopback
-/// fake — so no CI job has to guard it.
+/// [`addr_from_env`] treats an unset or blank value as unconfigured. The
+/// live integration suite skips if both this variable and `SPECULOS_API_ADDR`
+/// are unset; setting either requires both to be nonblank.
 pub const SPECULOS_ADDR_ENV: &str = "SPECULOS_APDU_ADDR";
 
 /// The 4-byte big-endian length prefix on every packet, both directions.
@@ -164,6 +162,22 @@ impl SpeculosTransport {
     pub fn connect<A: ToSocketAddrs + core::fmt::Display>(addr: A) -> Result<Self, TransportError> {
         let label = addr.to_string();
         let stream = TcpStream::connect(&addr).map_err(io)?;
+        Self::with_stream(stream, label)
+    }
+
+    /// Uses an already connected socket. A caller that retains a clone of
+    /// the socket can shut it down to cancel an exchange awaiting review.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Io`] if the peer address is unavailable or the
+    /// socket cannot be configured.
+    pub fn from_stream(stream: TcpStream) -> Result<Self, TransportError> {
+        let label = stream.peer_addr().map_err(io)?.to_string();
+        Self::with_stream(stream, label)
+    }
+
+    fn with_stream(stream: TcpStream, label: String) -> Result<Self, TransportError> {
         // Ledger APDUs are small and strictly request/response; batching one
         // exchange's frames into a later packet only adds latency.
         stream.set_nodelay(true).map_err(io)?;
@@ -187,7 +201,7 @@ impl SpeculosTransport {
     /// Connects to the address in [`SPECULOS_ADDR_ENV`], or `None` if it is
     /// unset or blank.
     ///
-    /// The skip-cleanly path for tests.
+    /// Useful for callers that make the emulator optional.
     ///
     /// # Errors
     ///

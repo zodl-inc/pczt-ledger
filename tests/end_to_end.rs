@@ -52,8 +52,7 @@ use std::collections::HashMap;
 use orchard::{
     bundle::BundleVersion,
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
-    note::{Note, NoteVersion, RandomSeed, Rho},
-    tree::{MerkleHashOrchard, MerklePath},
+    note::NoteVersion,
     value::NoteValue,
 };
 use pczt::{
@@ -132,6 +131,9 @@ use pczt_ledger::{
 
 #[path = "end_to_end/accounts.rs"]
 mod accounts;
+mod common;
+
+use self::common::{redact_signer_view_full, synthetic_note};
 
 // ---------------------------------------------------------------------------
 // Networks
@@ -204,6 +206,9 @@ fn account() -> zip32::AccountId {
 }
 const SEED: [u8; 32] = [1; 32];
 const SEED_FINGERPRINT: [u8; 32] = [0x7c; 32];
+
+/// The value of the synthetic note that funds the shielded spend fixtures.
+const FIXTURE_SPENT_NOTE_VALUE: u64 = 1_000_000;
 
 /// The DER `SEQUENCE` tag as the device emits it when the signature's y
 /// coordinate is odd: it ORs the parity bit into `0x30`
@@ -398,57 +403,14 @@ fn transparent_keys(params: &LocalNetwork) -> TransparentKeys {
     }
 }
 
-/// The redaction `redact_pczt_for_signer(SignerView::Full)` performs on the
-/// shielded pools: clear each action's spend witness and dummy spending key.
-///
-/// The other half of that view — dropping wallet proprietary metadata — is
-/// irrelevant here, because nothing in this crate reads it.
-fn redact_signer_view_full(pczt: Pczt) -> Pczt {
-    fn redact(mut redactor: pczt::roles::redactor::orchard::OrchardRedactor<'_>) {
-        redactor.redact_actions(|mut action| {
-            action.clear_spend_witness();
-            action.clear_spend_dummy_sk();
-        });
-    }
-
-    Redactor::new(pczt)
-        .expect("valid PCZT")
-        .redact_orchard_with(redact)
-        .redact_ironwood_with(redact)
-        .finish()
-}
-
-/// Stamps the BIP 44 derivation `zcash_client_backend` puts on every transparent
-/// input (`m/44'/coin'/account'/0/index`, keyed by the controlling pubkey).
-///
-/// The builder leaves `bip32_derivation` empty; the device reads the signing-key
-/// locator from it alone, so a PCZT without it is unsignable.
+/// Stamps the BIP 44 path and fingerprint used by the scripted wallet.
 fn stamp_transparent_input_derivations(pczt: Pczt, pubkey: [u8; 33]) -> Pczt {
-    let path = vec![
-        44 | HARDENED,
-        FIXTURE_COIN_TYPE | HARDENED,
-        ACCOUNT | HARDENED,
-        0,
-        0,
-    ];
-
-    Updater::new(pczt)
-        .expect("valid PCZT")
-        .update_transparent_with(|mut updater| {
-            let count = updater.bundle().inputs().len();
-            for index in 0..count {
-                let derivation =
-                    zcash_transparent::pczt::Bip32Derivation::parse(SEED_FINGERPRINT, path.clone())
-                        .expect("valid derivation");
-                updater.update_input_with(index, |mut input| {
-                    input.set_bip32_derivation(pubkey, derivation);
-                    Ok(())
-                })?;
-            }
-            Ok(())
-        })
-        .expect("transparent updater")
-        .finish()
+    common::stamp_transparent_input_derivations(
+        pczt,
+        pubkey,
+        SEED_FINGERPRINT,
+        &fixture_input_path(ACCOUNT),
+    )
 }
 
 /// Wraps builder parts into a redacted, input-stamped PCZT.
@@ -687,7 +649,11 @@ fn orchard_spend_parts() -> PcztResult<LocalNetwork> {
     let t = transparent_keys(&params);
     let (_, fvk) = orchard_keys();
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V2,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -728,7 +694,11 @@ fn fixture_v5_orchard_spend_to_transparent() -> Fixture {
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V2,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -787,7 +757,11 @@ fn fixture_v5_orchard_spend_two_transparent_change() -> Fixture {
         .public_key();
     let second_address = TransparentAddress::from_pubkey(&second_pubkey);
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V2,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -866,7 +840,11 @@ fn fixture_v5_orchard_spend_change_paid_twice() -> Fixture {
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V2,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -1055,7 +1033,11 @@ fn v6_ironwood_spend_fixture(orchard_pad_to: Option<u8>) -> Fixture {
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V3);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V3,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -1202,7 +1184,8 @@ fn seed_orchard_change_fixture(
         .expect("the fixture seed derives an Orchard spending key");
     let fvk = FullViewingKey::from(&sk);
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, INPUT_VALUE, NoteVersion::V2);
+    let (note, merkle_path, anchor) =
+        synthetic_note(&fvk, NoteValue::from_raw(INPUT_VALUE), NoteVersion::V2);
 
     let mut builder = Builder::new(
         params,
@@ -1280,7 +1263,8 @@ fn split_change_across_shielded_pools(ironwood_recipients: u32, ironwood_change:
     let marginal_fee = zip317::marginal_fee(&params, TARGET_HEIGHT.into());
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
-    let (note, path, anchor) = synthetic_note(&fvk, INPUT_VALUE, NoteVersion::V2);
+    let (note, path, anchor) =
+        synthetic_note(&fvk, NoteValue::from_raw(INPUT_VALUE), NoteVersion::V2);
     let mut builder = Builder::new(
         params,
         TARGET_HEIGHT.into(),
@@ -1654,47 +1638,6 @@ fn fixture_v5_two_dummy_outputs() -> Fixture {
         change_pubkey: t.change_pubkey.serialize(),
         change_output_index: None,
     }
-}
-
-/// A note the wallet "already received", with a synthetic witness whose root is
-/// used as the bundle anchor. Nothing here is proven, so the path only has to
-/// be well-formed.
-fn synthetic_note(
-    fvk: &FullViewingKey,
-    value: u64,
-    version: NoteVersion,
-) -> (Note, MerklePath, orchard::Anchor) {
-    let recipient = fvk.address_at(0u32, Scope::External);
-
-    let mut rho_bytes = [0u8; 32];
-    rho_bytes[0] = 1;
-    let rho = Option::<Rho>::from(Rho::from_bytes(&rho_bytes)).expect("valid rho");
-
-    let mut note = None;
-    for seed in 0u8..=255 {
-        let Some(rseed) = Option::<RandomSeed>::from(RandomSeed::from_bytes([seed; 32], &rho))
-        else {
-            continue;
-        };
-        if let Some(n) = Option::<Note>::from(Note::from_parts(
-            recipient,
-            NoteValue::from_raw(value),
-            rho,
-            rseed,
-            version,
-        )) {
-            note = Some(n);
-            break;
-        }
-    }
-    let note = note.expect("a valid note exists for some rseed");
-
-    let empty = Option::<MerkleHashOrchard>::from(MerkleHashOrchard::from_bytes(&[0u8; 32]))
-        .expect("zero is a valid Pallas base");
-    let merkle_path = MerklePath::from_parts(0, [empty; 32]);
-    let anchor = merkle_path.root(note.commitment().into());
-
-    (note, merkle_path, anchor)
 }
 
 // ---------------------------------------------------------------------------

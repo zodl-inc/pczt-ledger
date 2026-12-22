@@ -202,10 +202,12 @@ cargo build --no-default-features
 cargo build --no-default-features --features std
 ```
 
-There are no emulator-backed tests yet. A test that needs a running speculos
-must read `SPECULOS_APDU_ADDR` (`transport::speculos::SPECULOS_ADDR_ENV`) and
-**skip cleanly** when it is unset. Hardware checks are documented, not
-automated: never write a test that cannot run in CI.
+`tests/speculos.rs` covers signing against the pinned firmware in Speculos.
+Live cases **skip cleanly** when the endpoints are unset. When configuring a
+live run, provide both `SPECULOS_APDU_ADDR`
+(`transport::speculos::SPECULOS_ADDR_ENV`) and `SPECULOS_API_ADDR`, and use the
+firmware build and run commands in the test module. Physical hardware checks
+are documented, not automated.
 
 ## Lint & Format
 
