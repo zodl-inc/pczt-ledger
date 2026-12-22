@@ -58,7 +58,10 @@ The wallet owns transaction construction, proving, and broadcast.
   viewing keys can display its original Unified Address. The app must be
   able to reconstruct the complete Revision 0 address. If it cannot, or
   the effective firmware profile does not support the extension, the app
-  uses its standard receiver display.
+  uses its standard receiver display. From v3.11.3 a declared payment to
+  another account of the device's seed can also show the original Unified
+  Address if the destination is externally scoped. Earlier profiles and
+  internal destinations use the account declaration alone.
 - **Shielded outputs the device can open.** The app reviews a shielded output
   only by decrypting it: change under the account's internal IVK, anything
   else under the account's external OVK. A Ledger account's transactions must

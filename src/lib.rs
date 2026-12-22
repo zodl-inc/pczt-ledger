@@ -25,7 +25,7 @@
 //! | v3.11.0 | `e2f212f` | Rejectable PCZT review warning |
 //! | v3.11.1 | `631cbec` | Authenticated change and updated output review |
 //! | v3.11.2 | `c2d4ac3` | Same standard-stream profile as v3.11.1 |
-//! | v3.11.3 | `613551e` | Same standard-stream profile as v3.11.1 |
+//! | v3.11.3 | `613551e` | Destination account and Unified Address on one shielded output |
 //! | v3.12.0 | `3cabb654` | NU8 branch |
 //!
 //! Versions from v3.6.0 up to v3.9.2 (exclusive) share the legacy profile.

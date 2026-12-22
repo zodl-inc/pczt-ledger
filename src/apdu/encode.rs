@@ -89,10 +89,15 @@ const MAX_USER_ADDRESS_VALUE_SIZE: usize = 2 * (1 + ORCHARD_RAW_ADDRESS_SIZE);
 /// Size of shielded output metadata before the optional version and extensions.
 const SHIELDED_OUTPUT_METADATA_SIZE: usize = ORCHARD_RAW_ADDRESS_SIZE + 8 + 32 + 32;
 
-// The largest metadata packet is Ironwood's, including its version byte.
+// The largest metadata packet is Ironwood's, including its version and both TLVs.
 const _: () = assert!(
-    SHIELDED_OUTPUT_METADATA_SIZE + 1 + OUTPUT_EXTENSION_HEADER_SIZE + MAX_USER_ADDRESS_VALUE_SIZE
+    SHIELDED_OUTPUT_METADATA_SIZE
+        + 1
+        + 2 * OUTPUT_EXTENSION_HEADER_SIZE
+        + DESTINATION_ACCOUNT_VALUE_SIZE
+        + MAX_USER_ADDRESS_VALUE_SIZE
         <= super::MAX_APDU_DATA
+        && super::MAX_APDU_DATA <= u8::MAX as usize
 );
 
 /// A [ZIP 316](https://zips.z.cash/zip-0316) Revision 0 Unified Address
@@ -110,6 +115,17 @@ impl core::fmt::Debug for UserAddress {
 }
 
 impl UserAddress {
+    fn encoded_size(&self) -> usize {
+        OUTPUT_EXTENSION_HEADER_SIZE + self.0.len()
+    }
+
+    fn write_extension(&self, group: &mut Vec<u8>) {
+        // Construction emits at most MAX_USER_ADDRESS_VALUE_SIZE bytes,
+        // which the metadata size assertion bounds by u8::MAX.
+        group.extend_from_slice(&[OUTPUT_EXTENSION_USER_ADDRESS, self.0.len() as u8]);
+        group.extend_from_slice(&self.0);
+    }
+
     /// Mirrors `parse_user_address_receivers`. ZIP 316 already guarantees
     /// canonical typecode order, uniqueness and at most one transparent receiver.
     fn from_unified(address: &Address, paid: &Receiver) -> Option<Self> {
@@ -143,12 +159,24 @@ impl UserAddress {
 }
 
 /// A typed metadata extension attached to an output record.
-#[derive(Debug, Clone, PartialEq, Eq, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Zeroize)]
 pub enum OutputExtension {
     /// Declare the unhardened ZIP 32 destination account index of a shielded output.
     DestinationAccount(u32),
     /// Display the recipient's original Unified Address on the device.
     UserAddress(UserAddress),
+}
+
+impl core::fmt::Debug for OutputExtension {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::DestinationAccount(_) => f
+                .debug_tuple("DestinationAccount")
+                .field(&REDACTED)
+                .finish(),
+            Self::UserAddress(address) => f.debug_tuple("UserAddress").field(address).finish(),
+        }
+    }
 }
 
 impl OutputExtension {
@@ -167,25 +195,49 @@ impl OutputExtension {
     }
 
     fn encoded_size(&self) -> usize {
-        OUTPUT_EXTENSION_HEADER_SIZE
-            + match self {
-                Self::DestinationAccount(_) => DESTINATION_ACCOUNT_VALUE_SIZE,
-                Self::UserAddress(address) => address.0.len(),
+        match self {
+            Self::DestinationAccount(_) => {
+                OUTPUT_EXTENSION_HEADER_SIZE + DESTINATION_ACCOUNT_VALUE_SIZE
             }
+            Self::UserAddress(address) => address.encoded_size(),
+        }
     }
 
     /// Appends one `tag · length · value` entry to the current APDU group.
     fn write(&self, group: &mut Vec<u8>) {
-        group.push(self.tag());
         match self {
             Self::DestinationAccount(account) => {
-                group.push(DESTINATION_ACCOUNT_VALUE_SIZE as u8);
+                // The metadata size assertion bounds this fixed length by u8::MAX.
+                group.extend_from_slice(&[self.tag(), DESTINATION_ACCOUNT_VALUE_SIZE as u8]);
                 group.extend_from_slice(&account.to_le_bytes());
             }
-            Self::UserAddress(address) => {
-                group.push(address.0.len() as u8);
-                group.extend_from_slice(&address.0);
-            }
+            Self::UserAddress(address) => address.write_extension(group),
+        }
+    }
+}
+
+/// The shielded output's extension block. An additional user address can
+/// accompany a primary destination-account declaration only.
+#[derive(Clone, PartialEq, Eq, Zeroize)]
+pub(crate) struct ShieldedOutputExtensions {
+    primary: OutputExtension,
+    additional_user_address: Option<UserAddress>,
+}
+
+impl ShieldedOutputExtensions {
+    fn encoded_size(&self) -> usize {
+        self.primary.encoded_size()
+            + self
+                .additional_user_address
+                .as_ref()
+                .map_or(0, UserAddress::encoded_size)
+    }
+
+    /// Writes the destination-account tag before the optional user address.
+    fn write(&self, group: &mut Vec<u8>) {
+        self.primary.write(group);
+        if let Some(address) = &self.additional_user_address {
+            address.write_extension(group);
         }
     }
 }
@@ -689,7 +741,7 @@ impl core::fmt::Debug for TransparentOutputRecord {
             .field("value", &self.value)
             .field("script_pubkey", &Redacted(self.script_pubkey.len()))
             .field("derivation", &self.derivation)
-            .field("extension", &self.extension)
+            .field("extension", &REDACTED)
             .finish()
     }
 }
@@ -1013,7 +1065,7 @@ pub struct ShieldedActionRecord {
     /// extension. When there is no extension, omitting the byte implies
     /// [`NOTE_VERSION_IRONWOOD`] (`0x03`).
     pub(crate) note_plaintext_version: Option<u8>,
-    pub(crate) extension: Option<OutputExtension>,
+    pub(crate) extension: Option<ShieldedOutputExtensions>,
 }
 
 impl core::fmt::Debug for ShieldedActionRecord {
@@ -1043,22 +1095,38 @@ impl core::fmt::Debug for ShieldedActionRecord {
             .field("rseed", &REDACTED)
             .field("rcv", &REDACTED)
             .field("note_plaintext_version", &self.note_plaintext_version)
-            .field("extension", &self.extension)
+            .field("extension", &REDACTED)
             .finish()
     }
 }
 
 impl ShieldedActionRecord {
-    /// Attaches a verified destination declaration to shielded metadata.
-    pub(crate) fn with_destination_account(mut self, account: AccountId) -> Self {
-        self.extension = Some(OutputExtension::DestinationAccount(u32::from(account)));
+    /// Attaches an authenticated sibling destination. The optional UA is
+    /// supplied only for an external-scope match on firmware that supports
+    /// both tags. Omit an address the firmware cannot represent.
+    pub(crate) fn with_destination_account(
+        mut self,
+        account: AccountId,
+        user_address: Option<&Address>,
+    ) -> Self {
+        if self.value == 0 {
+            return self;
+        }
+        let additional_user_address = user_address.and_then(|address| {
+            UserAddress::from_unified(address, &Receiver::Orchard(self.recipient))
+        });
+        self.extension = Some(ShieldedOutputExtensions {
+            primary: OutputExtension::DestinationAccount(u32::from(account)),
+            additional_user_address,
+        });
         self
     }
 
     /// Adds a representable address if it pays this confirmed displayed output.
     ///
     /// The caller has already opened the output with the outgoing viewing key
-    /// after ruling out change with the incoming viewing key.
+    /// after ruling out change with the incoming viewing key. Legacy firmware
+    /// can also display an authenticated zero-valued output.
     pub(crate) fn with_user_address(mut self, pool: ShieldedPool, address: &Address) -> Self {
         if let Some(address) =
             UserAddress::from_unified(address, &Receiver::Orchard(self.recipient))
@@ -1067,7 +1135,10 @@ impl ShieldedActionRecord {
                 ShieldedPool::Orchard => None,
                 ShieldedPool::Ironwood => Some(NOTE_VERSION_IRONWOOD),
             };
-            self.extension = Some(OutputExtension::UserAddress(address));
+            self.extension = Some(ShieldedOutputExtensions {
+                primary: OutputExtension::UserAddress(address),
+                additional_user_address: None,
+            });
         }
         self
     }
@@ -1080,9 +1151,18 @@ impl ShieldedActionRecord {
         }
     }
 
-    /// The extension sent with the output metadata, if any.
+    /// The primary extension sent with the output metadata, if any. For a
+    /// paired block this is the destination account.
     pub fn extension(&self) -> Option<&OutputExtension> {
-        self.extension.as_ref()
+        self.extension
+            .as_ref()
+            .map(|extensions| &extensions.primary)
+    }
+
+    pub(crate) fn has_combined_extensions(&self) -> bool {
+        self.extension
+            .as_ref()
+            .is_some_and(|extensions| extensions.additional_user_address.is_some())
     }
 
     /// `cv_net`, the action's value commitment.
@@ -1315,11 +1395,13 @@ fn shielded_action_groups_with_metadata(
         groups.push(out_ct);
 
         // 2f. Output metadata, including the Ironwood note version (if
-        //     present) and the extension, all in the same packet.
+        //     present) and the extension block, all in the same packet.
         let mut meta = Vec::with_capacity(
             SHIELDED_OUTPUT_METADATA_SIZE
                 + usize::from(a.note_plaintext_version.is_some())
-                + a.extension().map_or(0, OutputExtension::encoded_size),
+                + a.extension
+                    .as_ref()
+                    .map_or(0, ShieldedOutputExtensions::encoded_size),
         );
         meta.extend_from_slice(&a.recipient);
         meta.extend_from_slice(&a.value.to_le_bytes());
@@ -1328,8 +1410,8 @@ fn shielded_action_groups_with_metadata(
         if let Some(v) = a.note_plaintext_version {
             meta.push(v);
         }
-        if let Some(extension) = a.extension() {
-            extension.write(&mut meta);
+        if let Some(extensions) = &a.extension {
+            extensions.write(&mut meta);
         }
         metadata_group(groups.len(), a);
         groups.push(meta);

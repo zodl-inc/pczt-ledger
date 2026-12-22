@@ -470,8 +470,10 @@ fn transparent_user_address_follows_empty_derivation_in_the_same_packet() {
     .unwrap();
     let paid = TransparentAddress::ScriptHash([0x66; 20]);
     let script = Script::from(paid.script()).0 .0;
-    let output =
-        TransparentOutputRecord::new(42, script.clone(), None).with_user_address(&address, paid);
+    let unextended = TransparentOutputRecord::new(42, script.clone(), None);
+    let output = unextended.clone().with_user_address(&address, paid);
+    assert!(output.extension().is_some());
+    assert_eq!(format!("{output:?}"), format!("{unextended:?}"));
 
     // `parse_transparent_output_bip32_derivation` reads count zero, then
     // tag 2 and both shielded receivers in ascending ZIP 316 typecode order.
@@ -530,6 +532,60 @@ fn shielded_user_address_follows_metadata_and_ironwood_version() {
         .unwrap();
         // The trailer follows the single metadata packet.
         assert_eq!(&apdus[apdus.len() - 2].data()[115..], expected);
+    }
+}
+
+#[test]
+fn shielded_combined_extensions_follow_metadata_in_canonical_order() {
+    let action = orchard_action_vector();
+    let address = Address::try_from_items(
+        Revision::R0,
+        vec![
+            Uitem::Data(Receiver::Orchard(action.recipient)),
+            Uitem::Data(Receiver::P2pkh([0x66; 20])),
+            Uitem::Data(Receiver::Sapling([0x77; 43])),
+        ],
+    )
+    .unwrap();
+    let account = AccountId::const_from_u32(7);
+    for (pool, version, prefix) in [
+        (ShieldedPool::Orchard, None, &[][..]),
+        (
+            ShieldedPool::Ironwood,
+            Some(NOTE_VERSION_IRONWOOD),
+            &[0x03][..],
+        ),
+    ] {
+        let mut record = action.clone();
+        record.note_plaintext_version = version;
+        let unextended_debug = format!("{record:?}");
+        let record = record.with_destination_account(account, Some(&address));
+        assert_eq!(
+            record.extension(),
+            Some(&OutputExtension::DestinationAccount(u32::from(account)))
+        );
+        assert_eq!(format!("{record:?}"), unextended_debug);
+        assert_eq!(
+            format!("{:?}", record.extension().unwrap()),
+            "DestinationAccount(\"[redacted]\")"
+        );
+
+        let mut expected = prefix.to_vec();
+        expected.extend_from_slice(&[0x01, 0x04, 0x07, 0x00, 0x00, 0x00, 0x02, 65, 0x00]);
+        expected.extend_from_slice(&[0x66; 20]);
+        expected.push(0x02);
+        expected.extend_from_slice(&[0x77; 43]);
+        let apdus = shielded_action_apdus(
+            pool,
+            &[record],
+            Some(&orchard_trailer_vector()),
+            Finish::Finished,
+        )
+        .unwrap();
+        assert_eq!(
+            &apdus[apdus.len() - 2].data()[SHIELDED_OUTPUT_METADATA_SIZE..],
+            expected
+        );
     }
 }
 

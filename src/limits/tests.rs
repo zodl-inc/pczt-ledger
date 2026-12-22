@@ -6,6 +6,7 @@ use crate::test_support::{
     orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_change_derivation,
     transparent_derivation, v5_plan,
 };
+use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
 use zcash_protocol::consensus::{BranchId, NetworkType};
 
 // ---------------------------------------------------------------------------
@@ -53,6 +54,7 @@ fn destination_account_budget_is_shared_by_both_shielded_pools() {
     let output = |index| {
         orchard_action_vector().with_destination_account(
             zip32::AccountId::try_from(index).expect("an unhardened account"),
+            None,
         )
     };
     let mut ironwood = orchard_action_vector();
@@ -60,6 +62,7 @@ fn destination_account_budget_is_shared_by_both_shielded_pools() {
     let ironwood_output = |index| {
         ironwood.clone().with_destination_account(
             zip32::AccountId::try_from(index).expect("an unhardened account"),
+            None,
         )
     };
     plan.orchard_actions = vec![output(1u32), output(2), output(3)];
@@ -120,6 +123,11 @@ fn effective_output_extension_support_respects_version_and_selected_bounds() {
             OutputExtensionSupport::DestinationAccount,
         ),
         (MIN_VERSION_USER_ADDRESS, OutputExtensionSupport::Separate),
+        (V3_11_2, OutputExtensionSupport::Separate),
+        (
+            MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS,
+            OutputExtensionSupport::Combined,
+        ),
         (FIRMWARE_PIN, OutputExtensionSupport::Combined),
     ] {
         let caps = DeviceCaps::from_version(version.0, version.1, version.2);
@@ -141,12 +149,93 @@ fn effective_output_extension_support_respects_version_and_selected_bounds() {
 }
 
 #[test]
+fn combined_metadata_requires_combined_support_at_both_boundaries() {
+    let mut plan = v5_plan();
+    let action = orchard_action_vector();
+    let address = Address::try_from_items(
+        Revision::R0,
+        vec![Uitem::Data(Receiver::Orchard(action.recipient))],
+    )
+    .unwrap();
+    plan.orchard_actions =
+        vec![action.with_destination_account(zip32::AccountId::const_from_u32(1), Some(&address))];
+    for (version, expected_tag) in [
+        (
+            MIN_VERSION_MEMO_HASH_FIX,
+            Some(OUTPUT_EXTENSION_DESTINATION_ACCOUNT),
+        ),
+        (V3_11_2, Some(OUTPUT_EXTENSION_USER_ADDRESS)),
+        (MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS, None),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        let bounds = caps.bounds().unwrap();
+        assert_eq!(
+            validate_records(&plan, &bounds),
+            expected_tag.map_or(Ok(()), |tag| Err(vec![
+                LimitViolation::OutputExtensionUnsupportedByBounds {
+                    section: Section::Orchard,
+                    index: 0,
+                    tag,
+                }
+            ]))
+        );
+        assert_eq!(
+            validate_against_caps(&plan, &caps),
+            expected_tag.map_or(Ok(()), |tag| Err(vec![
+                LimitViolation::OutputExtensionUnsupported {
+                    section: Section::Orchard,
+                    index: 0,
+                    tag,
+                    version,
+                }
+            ]))
+        );
+    }
+    plan.orchard_actions[0].value = 0;
+    plan.orchard_trailer.as_mut().unwrap().value_sum =
+        i64::try_from(plan.orchard_actions[0].spend_value).unwrap();
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_12_0),
+        Err(vec![LimitViolation::ZeroValuedOutputNotReviewed {
+            section: Section::Orchard,
+            index: 0,
+        }])
+    );
+    let legacy = &DeviceBounds::V3_11_0;
+    assert_eq!(
+        validate_records(&plan, legacy),
+        Err(vec![
+            LimitViolation::ZeroValuedOutputNotReviewed {
+                section: Section::Orchard,
+                index: 0,
+            },
+            LimitViolation::OutputExtensionUnsupportedByBounds {
+                section: Section::Orchard,
+                index: 0,
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+            },
+        ])
+    );
+    let mut zero = orchard_action_vector();
+    zero.value = 0;
+    plan.orchard_actions = vec![zero.with_user_address(ShieldedPool::Orchard, &address)];
+    assert_eq!(validate_records(&plan, legacy), Ok(()));
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_12_0),
+        Err(vec![LimitViolation::ZeroValuedOutputNotReviewed {
+            section: Section::Orchard,
+            index: 0,
+        }])
+    );
+}
+
+#[test]
 fn fallback_bounds_cannot_cross_historical_introductions() {
     let permissive = DeviceBounds::V3_12_0;
     for (version, expected) in [
         ((3, 9, 5), DeviceBounds::V3_9_4),
         ((3, 10, 1), DeviceBounds::NU7),
-        ((3, 11, 4), DeviceBounds::AUTHENTICATED_NU7),
+        ((3, 11, 4), DeviceBounds::COMBINED_NU7),
         ((3, 12, 1), DeviceBounds::V3_12_0),
     ] {
         let caps = DeviceCaps::from_version(version.0, version.1, version.2);

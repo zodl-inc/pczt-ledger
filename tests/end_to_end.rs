@@ -99,7 +99,8 @@ use pczt_ledger::{
         },
         encode::{
             BundleTrailerRecord, OutputExtension, StreamPlan, TransparentInputRecord,
-            TransparentOutputRecord, TxFormat, OUTPUT_EXTENSION_USER_ADDRESS, SIGHASH_ALL,
+            TransparentOutputRecord, TxFormat, OUTPUT_EXTENSION_DESTINATION_ACCOUNT,
+            OUTPUT_EXTENSION_USER_ADDRESS, SIGHASH_ALL,
         },
         Ins, StatusWord,
     },
@@ -1966,6 +1967,7 @@ struct WireAction {
     /// The Ironwood lead byte, absent on an Orchard action.
     note_plaintext_version: Option<u8>,
     destination_account: Option<u32>,
+    has_user_address: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2534,16 +2536,22 @@ impl Grammar {
                         assert_eq!(version, 0x03, "NOTE_VERSION_IRONWOOD");
                         self.action.note_plaintext_version = Some(version);
                     }
-                    if r.rem() > 0 {
-                        const DESTINATION_ACCOUNT_TAG: u8 = 0x01;
+                    while r.rem() > 0 {
                         let tag = r.u8();
                         let length = usize::from(r.u8());
                         match tag {
-                            DESTINATION_ACCOUNT_TAG => {
+                            OUTPUT_EXTENSION_DESTINATION_ACCOUNT => {
+                                assert!(self.action.destination_account.is_none());
+                                assert!(
+                                    !self.action.has_user_address,
+                                    "the account tag comes first"
+                                );
                                 assert_eq!(length, size_of::<u32>(), "account payload length");
                                 self.action.destination_account = Some(r.u32le());
                             }
                             OUTPUT_EXTENSION_USER_ADDRESS => {
+                                assert!(!self.action.has_user_address);
+                                self.action.has_user_address = true;
                                 r.take(length);
                             }
                             _ => panic!("unknown output extension tag {tag:#04x}"),

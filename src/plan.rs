@@ -29,7 +29,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::convert::Infallible;
 
 use ff::PrimeField;
-use orchard::{bundle::BundleVersion, pczt::VerifyError};
+use orchard::{bundle::BundleVersion, keys::Scope, pczt::VerifyError};
 use pczt::{
     roles::verifier::{OrchardError, TransparentError, Verifier},
     Pczt,
@@ -45,9 +45,10 @@ use zcash_transparent::address::TransparentAddress;
 use zip32::AccountId;
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord, ShieldedPool,
-    StreamPlan, TransparentDerivation, TransparentInputRecord, TransparentOutputRecord, TxFormat,
-    Zip32Derivation, NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
+    BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord,
+    ShieldedOutputExtensions, ShieldedPool, StreamPlan, TransparentDerivation,
+    TransparentInputRecord, TransparentOutputRecord, TxFormat, Zip32Derivation,
+    NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
     hash160, p2pkh_hash, valid_in_branch, validate_pczt_records, DeviceBounds, LimitViolation,
@@ -1515,8 +1516,8 @@ pub(crate) fn rebuild_plan_after_shape(
 struct VerifiedOutputs {
     classifications: ShieldedOutputClassifications,
     transparent_extensions: Vec<Option<OutputExtension>>,
-    orchard_extensions: Vec<Option<OutputExtension>>,
-    ironwood_extensions: Vec<Option<OutputExtension>>,
+    orchard_extensions: Vec<Option<ShieldedOutputExtensions>>,
+    ironwood_extensions: Vec<Option<ShieldedOutputExtensions>>,
 }
 
 /// Rules for choosing shielded metadata from a verified output classification.
@@ -1553,7 +1554,10 @@ impl OutputSelection {
                     });
                 }
                 if !other.source_key_alias {
-                    return Ok(record.with_destination_account(other.account));
+                    let address = user_address.filter(|_| {
+                        self.extensions.supports_combined() && other.scope == Scope::External
+                    });
+                    return Ok(record.with_destination_account(other.account, address));
                 }
             }
         }
@@ -1872,7 +1876,7 @@ fn convert_bundle(
     wire_anchor: Option<[u8; 32]>,
     keys: Option<&crate::viewing::AccountViewingKeys>,
     network: Option<NetworkType>,
-    before_shape: Option<(&[ShieldedOutput], &[Option<OutputExtension>])>,
+    before_shape: Option<(&[ShieldedOutput], &[Option<ShieldedOutputExtensions>])>,
     selection: Option<OutputSelection>,
 ) -> Result<BundleRecords, PlanError> {
     let mut out = BundleRecords::default();

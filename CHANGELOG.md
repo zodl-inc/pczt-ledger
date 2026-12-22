@@ -96,6 +96,10 @@ and this library adheres to Rust's notion of
   identifiable zero-valued sibling payments on apps that would skip them.
   Bounds-only `validate_for_ledger_with_keys` requires sender recovery for
   sibling payments; declarations require an account-aware signing session.
+- From app v3.11.3, an authenticated external-scope payment to another
+  account can combine its destination declaration with a complete,
+  representable Unified Address. `ShieldedActionRecord::extension()` continues
+  to expose the destination account on such outputs.
 - `session::UserAction` adds `CheckAccount { account }`. Exhaustive matches
   must handle it separately from `ReviewTransaction`. The existing blocking
   `run_session` and `sign` callbacks still report transaction review only.

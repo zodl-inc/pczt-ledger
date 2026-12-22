@@ -12,6 +12,14 @@ use super::*;
 
 /// The first app that accepts `PCZT_OUTPUT_EXTENSION_ACCOUNT`.
 const DECLARATION_APP: (u8, u8, u8) = (3, 10, 0);
+/// The last release that refuses both extensions on the same output.
+const SEPARATE_APP: (u8, u8, u8) = (3, 11, 2);
+/// The first release with standalone user addresses, before zero-output skipping.
+const FIRST_USER_ADDRESS_APP: (u8, u8, u8) = (3, 11, 0);
+/// The first release that permits both extensions on one shielded output.
+const COMBINED_APP: (u8, u8, u8) = (3, 11, 3);
+/// An unknown patch release after combined extensions were introduced.
+const UNKNOWN_COMBINED_APP: (u8, u8, u8) = (3, 11, 4);
 /// The release immediately before support for destination declarations.
 const LEGACY_APP: (u8, u8, u8) = (3, 9, 4);
 /// An unreleased version between the legacy and declaration releases.
@@ -138,6 +146,49 @@ fn session_for(
     )
 }
 
+fn with_sibling_user_address(
+    mut fixture: Fixture,
+    section: Section,
+    scope: Scope,
+    revision: unified::Revision,
+) -> Fixture {
+    let paid = fvk(SIBLING).address_at(0u32, scope).to_raw_address_bytes();
+    let address = unified::Address::try_from_items(
+        revision,
+        vec![Uitem::Data(unified::Receiver::Orchard(paid))],
+    )
+    .unwrap()
+    .encode(&NetworkType::Test);
+    let update = |mut updater: orchard::pczt::Updater<'_>| {
+        let index = updater
+            .bundle()
+            .actions()
+            .iter()
+            .position(|action| {
+                action
+                    .output()
+                    .recipient()
+                    .is_some_and(|recipient| recipient.to_raw_address_bytes() == paid)
+            })
+            .expect("the fixture pays this sibling receiver");
+        updater.update_action_with(index, |mut action| {
+            action.set_output_user_address(address);
+            Ok(())
+        })
+    };
+    let updater = Updater::new(fixture.pczt()).unwrap();
+    fixture.bytes = match section {
+        Section::Orchard => updater.update_orchard_with(update),
+        Section::Ironwood => updater.update_ironwood_with(update),
+        _ => unreachable!("shielded fixture"),
+    }
+    .unwrap()
+    .finish()
+    .serialize()
+    .unwrap();
+    fixture
+}
+
 fn violations(error: SessionError) -> Vec<LedgerViolation> {
     match error {
         SessionError::Validation(violations) => violations,
@@ -156,6 +207,197 @@ fn declarations(session: &LedgerSignSession) -> Vec<u32> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn external_sibling_metadata_combines_once_the_firmware_accepts_it() {
+    /// The short APDU header through Lc.
+    const COMMAND_HEADER_SIZE: usize = 5;
+    /// Recipient, value, `rseed` and `rcv`, before the optional version and tags.
+    const OUTPUT_METADATA_FIELDS_SIZE: usize = GRAMMAR_RAW_ADDR + 8 + 32 + 32;
+    for section in [Section::Orchard, Section::Ironwood] {
+        let fixture = pays(
+            section,
+            &[
+                (SIBLING, Scope::External, PAYMENT),
+                (SIBLING, Scope::Internal, PAYMENT),
+            ],
+            None,
+        );
+        let fixture = with_sibling_user_address(
+            with_sibling_user_address(fixture, section, Scope::External, unified::Revision::R0),
+            section,
+            Scope::Internal,
+            unified::Revision::R0,
+        );
+        let separate = DeviceCaps::from_version(SEPARATE_APP.0, SEPARATE_APP.1, SEPARATE_APP.2)
+            .bounds()
+            .unwrap();
+        for (version, fallback, combines) in [
+            (SEPARATE_APP, None, false),
+            (COMBINED_APP, None, true),
+            (UNKNOWN_COMBINED_APP, Some(DeviceBounds::V3_12_0), true),
+            (UNKNOWN_NEW_APP, Some(separate), false),
+        ] {
+            let mut session = session_for(
+                &fixture,
+                version,
+                params(&fixture, &[SIBLING]).with_unknown_version_bounds(fallback),
+            )
+            .unwrap();
+            assert_eq!(declarations(&session), [SIBLING, SIBLING]);
+            let mut device = device_for(&fixture, &session);
+            device.version = version;
+            let statuses = run_session(&mut session, &mut device).unwrap();
+            let prompts: Vec<_> = statuses
+                .iter()
+                .enumerate()
+                .filter(|(_, status)| {
+                    **status
+                        == SessionStatus::AwaitingUserAction {
+                            action: UserAction::CheckAccount {
+                                account: account_id(SIBLING),
+                            },
+                        }
+                })
+                .map(|(exchange, _)| exchange + 1)
+                .collect();
+            let [confirmation] = prompts.as_slice() else {
+                panic!("{section:?} on {version:?}: expected one prompt, got {prompts:?}");
+            };
+            let tag_offset = COMMAND_HEADER_SIZE
+                + OUTPUT_METADATA_FIELDS_SIZE
+                + usize::from(section == Section::Ironwood);
+            assert_eq!(
+                device.received[*confirmation].get(tag_offset),
+                Some(&OUTPUT_EXTENSION_DESTINATION_ACCOUNT),
+                "the confirmation precedes the actual metadata packet"
+            );
+            let actions = match section {
+                Section::Orchard => &device.wire().orchard_actions,
+                Section::Ironwood => &device.wire().ironwood_actions,
+                _ => unreachable!("shielded fixture"),
+            };
+            let external = fvk(SIBLING)
+                .address_at(0u32, Scope::External)
+                .to_raw_address_bytes();
+            for action in actions {
+                assert_eq!(
+                    action.has_user_address,
+                    combines && action.recipient == external
+                );
+            }
+            session.finish().expect("the detached signatures apply");
+        }
+    }
+}
+
+#[test]
+fn sibling_with_a_user_address_uses_only_the_form_the_firmware_can_review() {
+    let section = Section::Orchard;
+    let revision = unified::Revision::R0;
+    let fixture = with_sibling_user_address(
+        pays(
+            section,
+            &[(SIBLING, Scope::External, PAYMENT)],
+            Some(sender_ovk()),
+        ),
+        section,
+        Scope::External,
+        revision,
+    );
+    // Old firmware uses sender recovery without any extension.
+    let legacy = session_for(&fixture, LEGACY_APP, params(&fixture, &[SIBLING])).unwrap();
+    assert!(legacy
+        .plan()
+        .stream()
+        .orchard_actions()
+        .iter()
+        .all(|action| action.extension().is_none()));
+    // With no sibling key, a supported app receives only the standalone UA.
+    let ordinary = session_for(&fixture, COMBINED_APP, params(&fixture, &[])).unwrap();
+    assert_eq!(
+        ordinary
+            .plan()
+            .stream()
+            .orchard_actions()
+            .iter()
+            .filter(|action| {
+                matches!(action.extension(), Some(OutputExtension::UserAddress(_)))
+            })
+            .count(),
+        1
+    );
+
+    let unrepresentable = with_sibling_user_address(
+        pays(section, &[(SIBLING, Scope::External, PAYMENT)], None),
+        section,
+        Scope::External,
+        unified::Revision::R2,
+    );
+    let mut session = session_for(
+        &unrepresentable,
+        COMBINED_APP,
+        params(&unrepresentable, &[SIBLING]),
+    )
+    .unwrap();
+    assert_eq!(declarations(&session), [SIBLING]);
+    let mut device = device_for(&unrepresentable, &session);
+    device.version = COMBINED_APP;
+    run_session(&mut session, &mut device).unwrap();
+    assert!(device
+        .wire()
+        .orchard_actions
+        .iter()
+        .all(|action| !action.has_user_address));
+}
+
+#[test]
+fn zero_sibling_outputs_can_carry_only_the_standalone_address_on_legacy_firmware() {
+    for section in [Section::Orchard, Section::Ironwood] {
+        let fixture = with_sibling_user_address(
+            pays(
+                section,
+                &[
+                    (SIBLING, Scope::External, 0),
+                    (SIBLING, Scope::Internal, PAYMENT),
+                ],
+                Some(sender_ovk()),
+            ),
+            section,
+            Scope::External,
+            unified::Revision::R0,
+        );
+        let params = params(&fixture, &[SIBLING]);
+        let mut session = session_for(&fixture, FIRST_USER_ADDRESS_APP, params.clone()).unwrap();
+        let mut device = device_for(&fixture, &session);
+        device.version = FIRST_USER_ADDRESS_APP;
+        run_session(&mut session, &mut device).unwrap();
+        let actions = match section {
+            Section::Orchard => &device.wire().orchard_actions,
+            Section::Ironwood => &device.wire().ironwood_actions,
+            _ => unreachable!("shielded fixture"),
+        };
+        let [zero] = actions
+            .iter()
+            .filter(|action| action.value == 0)
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected one zero-valued output");
+        };
+        assert!(zero.has_user_address);
+        assert_eq!(zero.destination_account, None);
+
+        let err = session_for(&fixture, COMBINED_APP, params)
+            .expect_err("modern firmware skips the identifiable zero-valued payment");
+        assert!(violations(err).iter().any(|violation| matches!(
+            violation,
+            LedgerViolation::Limit(LimitViolation::ZeroValuedOutputNotReviewed {
+                section: found,
+                ..
+            }) if *found == section
+        )));
+    }
 }
 
 #[test]

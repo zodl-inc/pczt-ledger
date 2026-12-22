@@ -39,9 +39,10 @@ use zcash_primitives::transaction::TxVersion;
 use zcash_protocol::consensus::{BranchId, NetworkType};
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, OutputExtension, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
-    TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD, PCZT_VERSION_V5,
-    PCZT_VERSION_V6, SIGHASH_ALL,
+    BundleTrailerRecord, OutputExtension, ShieldedActionRecord, ShieldedPool, StreamPlan,
+    TransparentInputRecord, TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS,
+    NOTE_VERSION_IRONWOOD, OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6,
+    SIGHASH_ALL,
 };
 
 /// `MAX_PCZT_TRANSPARENT_OUTPUTS_NUMBER` — unchanged across every supported
@@ -183,6 +184,10 @@ impl OutputExtensionSupport {
 
     pub(crate) const fn supports_user_address(self) -> bool {
         matches!(self, Self::Separate | Self::Combined)
+    }
+
+    pub(crate) const fn supports_combined(self) -> bool {
+        matches!(self, Self::Combined)
     }
 
     fn supports(self, extension: &OutputExtension) -> bool {
@@ -431,7 +436,7 @@ impl DeviceBounds {
         ..Self::NU7
     };
 
-    /// Standard-stream profile for v3.11.1, v3.11.2 and v3.11.3.
+    /// Standard-stream profile for v3.11.1 and v3.11.2.
     const AUTHENTICATED_NU7: DeviceBounds = DeviceBounds {
         rules: DeviceRules {
             shielded_output_policy: ShieldedOutputPolicy::AuthenticatedChange,
@@ -440,14 +445,22 @@ impl DeviceBounds {
         ..Self::V3_11_0
     };
 
-    /// Standard-stream bounds for v3.12.0 (`3cabb654`).
-    pub const V3_12_0: DeviceBounds = DeviceBounds {
+    /// v3.11.3 allows both output extensions on one shielded output.
+    const COMBINED_NU7: DeviceBounds = DeviceBounds {
         rules: DeviceRules {
-            latest_branch: BranchCeiling::Nu8,
             output_extension_support: OutputExtensionSupport::Combined,
             ..Self::AUTHENTICATED_NU7.rules
         },
         ..Self::AUTHENTICATED_NU7
+    };
+
+    /// Standard-stream bounds for v3.12.0 (`3cabb654`).
+    pub const V3_12_0: DeviceBounds = DeviceBounds {
+        rules: DeviceRules {
+            latest_branch: BranchCeiling::Nu8,
+            ..Self::COMBINED_NU7.rules
+        },
+        ..Self::COMBINED_NU7
     };
 
     /// The strictest set any supported app is held to.
@@ -504,7 +517,8 @@ impl DeviceBounds {
             MIN_VERSION_MEMO_HASH_FIX => Some(Self::V3_9_4),
             MIN_VERSION_NU7 => Some(Self::NU7),
             MIN_VERSION_USER_ADDRESS => Some(Self::V3_11_0),
-            MIN_VERSION_AUTHENTICATED_REVIEW | V3_11_2 | V3_11_3 => Some(Self::AUTHENTICATED_NU7),
+            MIN_VERSION_AUTHENTICATED_REVIEW | V3_11_2 => Some(Self::AUTHENTICATED_NU7),
+            MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS => Some(Self::COMBINED_NU7),
             MIN_VERSION_NU8 => Some(Self::V3_12_0),
             _ => None,
         }
@@ -514,6 +528,8 @@ impl DeviceBounds {
     fn historical_profile(version: (u8, u8, u8)) -> Self {
         if version >= MIN_VERSION_NU8 {
             Self::V3_12_0
+        } else if version >= MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS {
+            Self::COMBINED_NU7
         } else if version >= MIN_VERSION_AUTHENTICATED_REVIEW {
             Self::AUTHENTICATED_NU7
         } else if version >= MIN_VERSION_USER_ADDRESS {
@@ -741,8 +757,8 @@ pub const MIN_VERSION_USER_ADDRESS: (u8, u8, u8) = (3, 11, 0);
 const MIN_VERSION_AUTHENTICATED_REVIEW: (u8, u8, u8) = (3, 11, 1);
 /// v3.11.2 (`c2d4ac3`).
 const V3_11_2: (u8, u8, u8) = (3, 11, 2);
-/// v3.11.3 (`613551e`).
-const V3_11_3: (u8, u8, u8) = (3, 11, 3);
+/// First release that accepts both tags in `parse_output_extensions` (`613551e`).
+const MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS: (u8, u8, u8) = (3, 11, 3);
 
 /// What a connected device can do, derived from its reported app version.
 ///
@@ -1014,9 +1030,9 @@ pub enum LimitViolation {
         /// Whether a trailer is present.
         has_trailer: bool,
     },
-    /// An Orchard action carries a `notePlaintextVersion` byte, which
-    /// `parse_orchard_output_metadata` has no 116-byte form for, or an
-    /// Ironwood action carries one that is not `0x03`.
+    /// An Orchard action carries a `notePlaintextVersion` byte, an Ironwood
+    /// action carries one that is not `0x03`, or tagged Ironwood metadata
+    /// omits the explicit version byte required before its extensions.
     BadNotePlaintextVersion {
         /// Which pool.
         section: Section,
@@ -1039,7 +1055,7 @@ pub enum LimitViolation {
         /// The version that first supports them.
         required: (u8, u8, u8),
     },
-    /// An output extension is absent from the connected app's protocol.
+    /// An output extension or combination is absent from the app's protocol.
     OutputExtensionUnsupported {
         /// Which output bundle.
         section: Section,
@@ -1468,8 +1484,8 @@ impl core::fmt::Display for LimitViolation {
                 version: (major, minor, patch),
             } => write!(
                 f,
-                "{section} {index} uses output extension {tag:#04x}, unsupported by app \
-                 v{major}.{minor}.{patch}"
+                "{section} {index} uses output extension {tag:#04x}, unsupported in this \
+                 metadata block on app v{major}.{minor}.{patch}"
             ),
             LimitViolation::OutputExtensionUnsupportedByBounds {
                 section,
@@ -1478,7 +1494,7 @@ impl core::fmt::Display for LimitViolation {
             } => write!(
                 f,
                 "{section} {index} uses output extension {tag:#04x}, which the selected \
-                 device bounds do not permit"
+                 device bounds do not permit in this metadata block"
             ),
             LimitViolation::TooManyDeclaredAccounts { got, max } => write!(
                 f,
@@ -1836,14 +1852,18 @@ fn check_transparent_output(
 }
 
 fn check_shielded_bundle(
-    section: Section,
+    pool: ShieldedPool,
     actions: &[ShieldedActionRecord],
     trailer: Option<&BundleTrailerRecord>,
-    max: usize,
+    bounds: &DeviceBounds,
     coin_type: u32,
     missing_zip32: &[(Section, usize)],
     out: &mut Vec<LimitViolation>,
 ) -> i128 {
+    let (section, max) = match pool {
+        ShieldedPool::Orchard => (Section::Orchard, bounds.orchard_actions),
+        ShieldedPool::Ironwood => (Section::Ironwood, bounds.ironwood_actions),
+    };
     if actions.len() > max {
         out.push(LimitViolation::TooManyRecords {
             section,
@@ -1873,15 +1893,13 @@ fn check_shielded_bundle(
             );
         }
 
-        let note_version_ok = match (section, a.note_plaintext_version) {
-            // `parse_orchard_output_metadata` accepts only the 115-byte
-            // packet, so an Orchard action must not carry the byte.
-            (Section::Orchard, v) => v.is_none(),
-            // Ironwood accepts 115 (implying 0x03) or 116 with 0x03.
-            (Section::Ironwood, None) => true,
-            (Section::Ironwood, Some(v)) => v == NOTE_VERSION_IRONWOOD,
-            // Not a shielded action; the field is never set.
-            (Section::TransparentInput | Section::TransparentOutput, _) => true,
+        let note_version_ok = match (pool, a.note_plaintext_version) {
+            // `parse_orchard_output_metadata` reads extensions immediately
+            // after the fixed fields, with no version byte.
+            (ShieldedPool::Orchard, v) => v.is_none(),
+            // `parse_ironwood_output_metadata` requires 0x03 before extensions.
+            (ShieldedPool::Ironwood, None) => a.extension().is_none(),
+            (ShieldedPool::Ironwood, Some(v)) => v == NOTE_VERSION_IRONWOOD,
         };
         if !note_version_ok {
             out.push(LimitViolation::BadNotePlaintextVersion {
@@ -1889,6 +1907,19 @@ fn check_shielded_bundle(
                 index,
                 got: a.note_plaintext_version,
             });
+        }
+        if a.value == 0
+            && a.extension().is_some_and(|extension| {
+                !matches!(
+                    (bounds.shielded_output_policy(), extension),
+                    (
+                        ShieldedOutputPolicy::Legacy,
+                        OutputExtension::UserAddress(_)
+                    )
+                )
+            })
+        {
+            out.push(LimitViolation::ZeroValuedOutputNotReviewed { section, index });
         }
     }
     match trailer.filter(|_| !actions.is_empty()) {
@@ -2059,10 +2090,10 @@ fn validate_record_shapes(
     }
 
     let orchard_balance = check_shielded_bundle(
-        Section::Orchard,
+        ShieldedPool::Orchard,
         &plan.orchard_actions,
         plan.orchard_trailer.as_ref(),
-        bounds.orchard_actions,
+        bounds,
         h.coin_type,
         missing_zip32.unwrap_or_default(),
         &mut out,
@@ -2070,10 +2101,10 @@ fn validate_record_shapes(
 
     let ironwood_balance = if let Some(ironwood) = &plan.ironwood_actions {
         check_shielded_bundle(
-            Section::Ironwood,
+            ShieldedPool::Ironwood,
             ironwood,
             plan.ironwood_trailer.as_ref(),
-            bounds.ironwood_actions,
+            bounds,
             h.coin_type,
             missing_zip32.unwrap_or_default(),
             &mut out,
@@ -2220,7 +2251,7 @@ fn unsupported_output_extensions(
             .filter_map(|(index, output)| {
                 output
                     .extension()
-                    .map(|extension| (Section::TransparentOutput, index, extension))
+                    .map(|extension| (Section::TransparentOutput, index, extension, false))
             });
     let shielded = [
         (Section::Orchard, plan.orchard_actions()),
@@ -2237,13 +2268,19 @@ fn unsupported_output_extensions(
             .filter_map(move |(index, action)| {
                 action
                     .extension()
-                    .map(|extension| (section, index, extension))
+                    .map(|extension| (section, index, extension, action.has_combined_extensions()))
             })
     });
     transparent
         .chain(shielded)
-        .filter_map(move |(section, index, extension)| {
-            (!support.supports(extension)).then_some((section, index, extension.tag()))
+        .filter_map(move |(section, index, extension, combined)| {
+            if !support.supports(extension) {
+                Some((section, index, extension.tag()))
+            } else if combined && !support.supports_combined() {
+                Some((section, index, OUTPUT_EXTENSION_USER_ADDRESS))
+            } else {
+                None
+            }
         })
 }
 
