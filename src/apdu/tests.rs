@@ -111,6 +111,26 @@ fn groups_never_share_a_packet() {
     assert_eq!(packets[1].len(), 10);
 }
 
+#[test]
+fn group_end_visitor_tracks_packet_boundaries_across_split_and_empty_groups() {
+    let ins = Ins::PcztOrchardAction;
+    let groups = [vec![0xaa; MAX_APDU_DATA + 1], Vec::new(), vec![0xbb]];
+    let mut ends = Vec::new();
+    let observed =
+        chunk_command_with_group_ends(ins, &groups, Finish::Finished, |group, packet| {
+            ends.push((group, packet));
+        });
+    assert_eq!(ends, [(0, 1), (1, 2), (2, 3)]);
+    assert_eq!(observed, chunk_command(ins, &groups, Finish::Finished));
+
+    ends.clear();
+    let observed = chunk_command_with_group_ends(ins, &[], Finish::Finished, |group, packet| {
+        ends.push((group, packet));
+    });
+    assert!(ends.is_empty());
+    assert_eq!(observed, chunk_command(ins, &[], Finish::Finished));
+}
+
 // ---------------------------------------------------------------------------
 // Status words
 // ---------------------------------------------------------------------------

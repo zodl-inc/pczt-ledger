@@ -381,11 +381,20 @@ pub fn chunk_bytes(data: &[u8]) -> Vec<&[u8]> {
 /// this crate builds is empty: every group opens with a `CompactSize` or a
 /// fixed field.
 pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    pack_groups_with_ends(groups, |_, _| {})
+}
+
+/// Reports `(group_index, packet_index)` after each group's last packet.
+fn pack_groups_with_ends(
+    groups: &[Vec<u8>],
+    mut group_end: impl FnMut(usize, usize),
+) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
-    for group in groups {
+    for (index, group) in groups.iter().enumerate() {
         for chunk in chunk_bytes(group) {
             packets.push(chunk.to_vec());
         }
+        group_end(index, packets.len() - 1);
     }
     if packets.is_empty() {
         packets.push(Vec::new());
@@ -406,7 +415,17 @@ pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// transparent commands ignore P2 and the crate's encoders pass
 /// [`Finish::Continue`] for them.
 pub fn chunk_command(ins: Ins, groups: &[Vec<u8>], finish: Finish) -> Vec<Apdu> {
-    let packets = pack_groups(groups);
+    chunk_command_with_group_ends(ins, groups, finish, |_, _| {})
+}
+
+/// Chunks the command and reports the packet that terminates each field group.
+fn chunk_command_with_group_ends(
+    ins: Ins,
+    groups: &[Vec<u8>],
+    finish: Finish,
+    group_end: impl FnMut(usize, usize),
+) -> Vec<Apdu> {
+    let packets = pack_groups_with_ends(groups, group_end);
     let total = packets.len();
 
     packets

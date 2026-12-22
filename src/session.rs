@@ -51,7 +51,7 @@
 //! from progress; [`MAX_CMD_NOT_ACCEPTED_RETRIES`] consecutive refusals on one
 //! command end the session rather than spinning forever.
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, vec, vec::Vec};
 
 use pczt::Pczt;
 use zcash_keys::keys::transparent::NonHardenedChildIndex;
@@ -385,6 +385,9 @@ pub fn validate_for_ledger(
 /// the device's own count can exceed as well as fall short of, so a pass
 /// there is no promise; and the device's change-output limit is checked for
 /// transparent change alone. See [`crate::plan::build_plan_with_keys`].
+/// This check has no spending account, so sibling payments use ordinary
+/// sender recovery. A sibling payment without that recovery requires
+/// account-aware signing preflight.
 ///
 /// # Errors
 ///
@@ -406,14 +409,15 @@ fn validate_pczt(
     bounds: &DeviceBounds,
     keys: Option<&AccountViewingKeys>,
     replacement_change: Option<&ChangeInfo>,
-    caps: Option<&DeviceCaps>,
+    device: Option<(&DeviceCaps, AccountId)>,
 ) -> Result<Plan, Vec<LedgerViolation>> {
-    let plan = build_plan_for_bounds(pczt, keys, bounds, caps.is_some()).map_err(|e| match e {
-        PlanError::SaplingPresent => vec![LedgerViolation::SaplingPresent],
-        other => vec![LedgerViolation::Plan(other)],
-    })?;
+    let plan = build_plan_for_bounds(pczt, keys, bounds, device.map(|(_, account)| account))
+        .map_err(|e| match e {
+            PlanError::SaplingPresent => vec![LedgerViolation::SaplingPresent],
+            other => vec![LedgerViolation::Plan(other)],
+        })?;
 
-    if let Some(caps) = caps {
+    if let Some((caps, _)) = device {
         validate_against_caps(plan.stream(), caps).map_err(|violations| {
             violations
                 .into_iter()
@@ -493,6 +497,12 @@ impl core::fmt::Display for Stage {
 /// A point at which the device waits for the user before replying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAction {
+    /// The device asks whether to check an output against another account of
+    /// the seed, before deriving that account's viewing keys.
+    CheckAccount {
+        /// The ZIP 32 account the output declares.
+        account: AccountId,
+    },
     /// The next APDU carries `P2_PCZT_FINISHED`, which triggers the on-device
     /// review. Its reply can wait for the user to approve the transaction,
     /// reject it or dismiss a refusal, so a transport should lift its timeout
@@ -853,9 +863,8 @@ enum StepKind {
     /// A packet of the PCZT payload. The reply is empty, and a reply that is
     /// not ends the session.
     Stream {
-        /// Whether this packet carries `P2_PCZT_FINISHED`, i.e. whether its
-        /// reply is the one that waits on the user's review.
-        finished_marker: bool,
+        /// The prompt, if any, triggered by this packet.
+        action: Option<UserAction>,
     },
     /// `PCZT_SIGN_ORCHARD` for this action index.
     SignOrchard(usize),
@@ -1097,7 +1106,7 @@ fn prepare(
         &bounds,
         params.viewing_keys.as_ref(),
         params.change.as_ref(),
-        Some(caps),
+        Some((caps, params.zip32_account)),
     )
     .map_err(|violations| {
         // Preserve the session's path error when only path violations remain.
@@ -1362,7 +1371,7 @@ impl LedgerSignSession {
         if matches!(
             step.kind,
             StepKind::Stream {
-                finished_marker: true
+                action: Some(UserAction::ReviewTransaction)
             }
         ) {
             self.review_handed_out = true;
@@ -1374,18 +1383,26 @@ impl LedgerSignSession {
     /// [`LedgerSignSession::next_step`] hands out next, or the one already
     /// handed out and awaiting its reply.
     ///
-    /// The cursor moves only when a reply is processed, so this stays
-    /// `Some(ReviewTransaction)` from the moment the review packet is the
-    /// next command until its reply has been absorbed. A UI that polls it
-    /// while that exchange is in flight keeps showing "check your device",
-    /// which is what it should show.
+    /// The action stays pending while its command is ready, in flight, or
+    /// waiting to be retried after `0x6901`. A terminal session has no pending
+    /// action.
     pub fn pending_user_action(&self) -> Option<UserAction> {
+        if matches!(self.stage, Stage::Complete | Stage::Failed) {
+            return None;
+        }
         match self.steps.get(self.cursor)?.kind {
-            StepKind::Stream {
-                finished_marker: true,
-            } => Some(UserAction::ReviewTransaction),
+            StepKind::Stream { action } => action,
             _ => None,
         }
+    }
+
+    /// The action to announce before handing out a command for the first time.
+    #[cfg(feature = "std")]
+    pub(crate) fn unannounced_user_action(&self) -> Option<UserAction> {
+        if self.outstanding.is_some() || self.cmd_not_accepted_retries != 0 {
+            return None;
+        }
+        self.pending_user_action()
     }
 
     /// Whether the packet carrying `P2_PCZT_FINISHED` has been handed out.
@@ -1401,8 +1418,9 @@ impl LedgerSignSession {
     /// The deadline under which to wait for the current (or next) command's
     /// reply.
     ///
-    /// [`Deadline::UserReview`] from the moment the review packet is about to
-    /// go out, through the end of the session; [`Deadline::Normal`] before it.
+    /// [`Deadline::UserReview`] for a pending account check, or from the
+    /// transaction review packet through signing; [`Deadline::Normal`] for
+    /// other commands before transaction review.
     pub fn next_deadline(&self) -> Deadline {
         if self.review_handed_out || self.pending_user_action().is_some() {
             Deadline::UserReview
@@ -1744,7 +1762,16 @@ fn build_steps(
     identity_probe: Apdu,
     plan: &Plan,
 ) -> Result<Vec<Step>, SessionError> {
-    let stream = plan.stream().to_apdus().map_err(SessionError::Encode)?;
+    let mut checked_accounts = BTreeSet::new();
+    let mut requests = Vec::new();
+    let stream = plan
+        .stream()
+        .to_apdus_with_declarations(|packet, account| {
+            if checked_accounts.insert(account) {
+                requests.push((packet, account));
+            }
+        })
+        .map_err(SessionError::Encode)?;
     let last = stream
         .len()
         .checked_sub(1)
@@ -1760,11 +1787,16 @@ fn build_steps(
             kind: StepKind::IdentifyDevice,
         },
     ];
-    steps.extend(stream.into_iter().enumerate().map(|(i, apdu)| Step {
-        apdu,
-        kind: StepKind::Stream {
-            finished_marker: i == last,
-        },
+    let mut requests = requests.into_iter().peekable();
+    steps.extend(stream.into_iter().enumerate().map(|(i, apdu)| {
+        let action = requests
+            .next_if(|&(packet, _)| packet == i)
+            .map(|(_, account)| UserAction::CheckAccount { account })
+            .or_else(|| (i == last).then_some(UserAction::ReviewTransaction));
+        Step {
+            apdu,
+            kind: StepKind::Stream { action },
+        }
     }));
 
     for &index in &plan.orchard_real_spends {

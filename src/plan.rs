@@ -42,6 +42,7 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 use zcash_transparent::address::TransparentAddress;
+use zip32::AccountId;
 
 use crate::apdu::encode::{
     BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord, ShieldedPool,
@@ -50,8 +51,8 @@ use crate::apdu::encode::{
 };
 use crate::limits::{
     hash160, p2pkh_hash, valid_in_branch, validate_pczt_records, DeviceBounds, LimitViolation,
-    Network, Section, ShieldedOutputPolicy, MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION,
-    V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
+    Network, OutputExtensionSupport, Section, ShieldedOutputPolicy, MEMO_HASH_DISPLAY_LEN,
+    V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
 
 mod shielded_output;
@@ -413,27 +414,26 @@ pub enum PlanError {
         /// The bundle version that has no note encryption domain.
         bundle_version: BundleVersion,
     },
-    /// A nonzero shielded output that opens under neither of the account's
-    /// keys, which the device refuses mid-stream with `"PCZT orchard output
-    /// could not be decrypted"`.
+    /// A nonzero shielded output that opens neither as change, as an
+    /// outgoing payment, nor under any supplied sibling account's key.
     ///
-    /// The device's trial order is internal IVK (change), then external OVK
-    /// (displayed), then the zero-value dummy check; a nonzero output that
-    /// fails the first two has nowhere to go. With the account's viewing keys
-    /// the host runs the same two trials, so this is exactly the device's
-    /// refusal pulled forward. It reaches every nonzero output the wallet did
-    /// not encrypt under the account's own external OVK — `OvkPolicy::Discard`,
-    /// which leaves no recoverable `out_ciphertext` (`ovk: None`), and
-    /// `OvkPolicy::Custom` under any other key — and a PCZT built for another
-    /// account whose spends do not name a key, a transparent-to-shielded
-    /// transaction, which the spend-side binding cannot catch. Without keys
-    /// the host cannot tell, and streams it. See [`crate::viewing`] for the
-    /// supported outgoing viewing keys.
+    /// Without viewing keys the host cannot determine whether the device can
+    /// open an output. See [`crate::viewing`].
     UndecryptableOutput {
         /// Which pool.
         section: Section,
         /// Index of the action.
         index: usize,
+    },
+    /// An output opens under keys supplied for the spending account as a
+    /// destination account. The device does not accept this declaration.
+    DeclaredAccountIsSpent {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+        /// The spending account.
+        account: zip32::AccountId,
     },
     /// A note value above `MAX_MONEY`, which the device refuses at the
     /// action's value packet (`read_orchard_value` goes through
@@ -662,6 +662,15 @@ impl core::fmt::Display for PlanError {
                 "{section} {index} is a nonzero output that opens under neither the account's \
                  internal incoming viewing key nor its external outgoing viewing key; the \
                  device refuses it mid-stream as an output it cannot decrypt"
+            ),
+            PlanError::DeclaredAccountIsSpent {
+                section,
+                index,
+                account,
+            } => write!(
+                f,
+                "{section} {index} would declare the spending account {} as a destination",
+                u32::from(*account)
             ),
             PlanError::ValueOutOfRange {
                 section,
@@ -990,7 +999,22 @@ impl Plan {
         policy: ShieldedOutputPolicy,
     ) -> impl Iterator<Item = (Section, usize, Review)> + '_ {
         self.shielded_outputs()
-            .map(move |(section, index, output)| (section, index, output.review(policy)))
+            .zip(
+                self.stream
+                    .orchard_actions()
+                    .iter()
+                    .chain(self.stream.ironwood_actions().unwrap_or_default()),
+            )
+            .map(move |((section, index, output), record)| {
+                let account = record
+                    .extension()
+                    .and_then(OutputExtension::destination_account);
+                (
+                    section,
+                    index,
+                    output.review_with_declaration(policy, account),
+                )
+            })
     }
 
     fn displayed_count(&self, policy: ShieldedOutputPolicy) -> usize {
@@ -1087,6 +1111,7 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
 /// [`LimitViolation::NoReviewableOutputs`],
 /// [`LimitViolation::ZeroValuedOutputNotReviewed`],
 /// [`LimitViolation::ShieldedOutputAuthenticationRequired`],
+/// [`LimitViolation::DeclaredOutputUnreadable`],
 /// [`LimitViolation::TooManyChangeOutputs`],
 /// [`LimitViolation::TooManyTransparentChangeOutputs`],
 /// [`LimitViolation::MixedTransparentAndShieldedChange`],
@@ -1141,6 +1166,9 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
             }
             Review::Unopened => {
                 out.push(LimitViolation::ShieldedOutputAuthenticationRequired { section, index });
+            }
+            Review::DeclaredUnreadable => {
+                out.push(LimitViolation::DeclaredOutputUnreadable { section, index });
             }
             Review::Dummy | Review::Unknown => {}
         }
@@ -1295,9 +1323,11 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 ///
 /// The review getters use the legacy classification: a match of the compact
 /// ciphertext under the internal IVK is change, and a payment recoverable
-/// under the external OVK is displayed even at zero value. Use
+/// under the external OVK is displayed even at zero value. No destination
+/// declarations are attached without bounds. Use
 /// [`crate::session::validate_for_ledger_with_keys`] to build against specific
-/// device bounds.
+/// device bounds, or [`crate::session::preflight`] for a particular device and
+/// spending account.
 ///
 /// The keys do two things. They classify each shielded output as change or as
 /// displayed, the way the device does: with them,
@@ -1373,8 +1403,8 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 /// ([`PlanError::ActionInconsistent`]), a spend that contradicts its
 /// classification, a dummy spending key left in place, a missing anchor, a
 /// value sum that is not the actions' or does not fit the trailer, and,
-/// with keys, a viewing key for another account or an output that opens
-/// under neither key.
+/// with keys, a viewing key for another spending account or an output that
+/// none of the applicable keys open.
 /// [`PlanError::InvalidPczt`] reports a transaction-wide Verifier failure.
 /// [`PlanError::UserAddressRefused`] reports a `user_address` that does not
 /// identify the paid receiver on the transaction's network.
@@ -1382,20 +1412,32 @@ pub fn build_plan_with_keys(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
 ) -> Result<Plan, PlanError> {
-    build_with_policy(pczt, keys, ShieldedOutputPolicy::Legacy, false, None)
+    build_with_policy(
+        pczt,
+        keys,
+        OutputSelection {
+            review: ShieldedOutputPolicy::Legacy,
+            extensions: OutputExtensionSupport::None,
+            spending_account: None,
+        },
+        None,
+    )
 }
 
 pub(crate) fn build_plan_for_bounds(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
     bounds: &DeviceBounds,
-    report_to_device: bool,
+    spending_account: Option<AccountId>,
 ) -> Result<Plan, PlanError> {
     build_with_policy(
         pczt,
         keys,
-        bounds.shielded_output_policy(),
-        report_to_device && bounds.output_extension_support().supports_user_address(),
+        OutputSelection {
+            review: bounds.shielded_output_policy(),
+            extensions: bounds.output_extension_support(),
+            spending_account,
+        },
         None,
     )
 }
@@ -1461,8 +1503,11 @@ pub(crate) fn rebuild_plan_after_shape(
     build_with_policy(
         pczt,
         keys,
-        verified.classifications.policy,
-        false,
+        OutputSelection {
+            review: verified.classifications.policy,
+            extensions: OutputExtensionSupport::None,
+            spending_account: None,
+        },
         Some(&verified),
     )
 }
@@ -1474,11 +1519,65 @@ struct VerifiedOutputs {
     ironwood_extensions: Vec<Option<OutputExtension>>,
 }
 
+/// Rules for choosing shielded metadata from a verified output classification.
+#[derive(Clone, Copy)]
+struct OutputSelection {
+    review: ShieldedOutputPolicy,
+    extensions: OutputExtensionSupport,
+    spending_account: Option<AccountId>,
+}
+
+impl OutputSelection {
+    fn reports_user_address(self) -> bool {
+        self.spending_account.is_some() && self.extensions.supports_user_address()
+    }
+
+    fn select_shielded_extension(
+        self,
+        record: ShieldedActionRecord,
+        output: ShieldedOutput,
+        user_address: Option<&unified::Address>,
+        section: Section,
+        index: usize,
+    ) -> Result<ShieldedActionRecord, PlanError> {
+        if let Some(spending_account) = self
+            .spending_account
+            .filter(|_| self.extensions.supports_destination_account())
+        {
+            if let Some(other) = output.other_account() {
+                if spending_account == other.account {
+                    return Err(PlanError::DeclaredAccountIsSpent {
+                        section,
+                        index,
+                        account: other.account,
+                    });
+                }
+                if !other.source_key_alias {
+                    return Ok(record.with_destination_account(other.account));
+                }
+            }
+        }
+
+        if let Some(address) = user_address.filter(|_| {
+            self.reports_user_address()
+                && matches!(output.review(self.review), Review::Displayed(Some(_)))
+        }) {
+            let pool = if section == Section::Ironwood {
+                ShieldedPool::Ironwood
+            } else {
+                ShieldedPool::Orchard
+            };
+            Ok(record.with_user_address(pool, address))
+        } else {
+            Ok(record)
+        }
+    }
+}
+
 fn build_with_policy(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
-    policy: ShieldedOutputPolicy,
-    review_user_address: bool,
+    selection: OutputSelection,
     before_shape: Option<&VerifiedOutputs>,
 ) -> Result<Plan, PlanError> {
     let global = read_global(pczt)?;
@@ -1632,7 +1731,7 @@ fn build_with_policy(
                         )?;
                         record.with_previous_extension(previous.as_ref())
                     }
-                    (None, Some((address, paid))) if review_user_address => {
+                    (None, Some((address, paid))) if selection.reports_user_address() => {
                         record.with_user_address(&address, paid)
                     }
                     _ => record,
@@ -1660,7 +1759,7 @@ fn build_with_policy(
                         before.orchard_extensions.as_slice(),
                     )
                 }),
-                review_user_address.then_some(policy),
+                before_shape.is_none().then_some(selection),
             )
             .map_err(OrchardError::Custom)?;
             Ok(())
@@ -1687,7 +1786,7 @@ fn build_with_policy(
                             before.ironwood_extensions.as_slice(),
                         )
                     }),
-                    review_user_address.then_some(policy),
+                    before_shape.is_none().then_some(selection),
                 )
                 .map_err(OrchardError::Custom)?;
                 Ok(())
@@ -1719,12 +1818,12 @@ fn build_with_policy(
         shielded_outputs: ShieldedOutputClassifications {
             orchard: orchard.outputs,
             ironwood: ironwood.outputs,
-            policy,
+            policy: selection.review,
         },
         displayed_memos: None,
         missing_zip32,
     };
-    plan.displayed_memos = keys.map(|_| plan.review_memos(policy).collect());
+    plan.displayed_memos = keys.map(|_| plan.review_memos(selection.review).collect());
     Ok(plan)
 }
 
@@ -1774,7 +1873,7 @@ fn convert_bundle(
     keys: Option<&crate::viewing::AccountViewingKeys>,
     network: Option<NetworkType>,
     before_shape: Option<(&[ShieldedOutput], &[Option<OutputExtension>])>,
-    user_address_policy: Option<ShieldedOutputPolicy>,
+    selection: Option<OutputSelection>,
 ) -> Result<BundleRecords, PlanError> {
     let mut out = BundleRecords::default();
 
@@ -2079,18 +2178,15 @@ fn convert_bundle(
             note_plaintext_version,
             extension,
         };
-        out.actions.push(match (user_address, user_address_policy) {
-            (Some(address), Some(policy))
-                if matches!(classification.review(policy), Review::Displayed(Some(_))) =>
-            {
-                let pool = if section == Section::Ironwood {
-                    ShieldedPool::Ironwood
-                } else {
-                    ShieldedPool::Orchard
-                };
-                record.with_user_address(pool, &address)
-            }
-            _ => record,
+        out.actions.push(match selection {
+            Some(selection) => selection.select_shielded_extension(
+                record,
+                classification,
+                user_address.as_ref(),
+                section,
+                index,
+            )?,
+            None => record,
         });
     }
 

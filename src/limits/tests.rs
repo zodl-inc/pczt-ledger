@@ -43,6 +43,73 @@ fn output_extension_capabilities_follow_their_firmware_introductions() {
 }
 
 #[test]
+fn destination_account_budget_is_shared_by_both_shielded_pools() {
+    let mut plan = v5_plan();
+    plan.header.tx_version = V6_TX_VERSION;
+    plan.header.version_group_id = V6_VERSION_GROUP_ID;
+    plan.header.pczt_version = PCZT_VERSION_V6;
+    plan.header.consensus_branch_id = BranchId::Nu6_3.into();
+
+    let output = |index| {
+        orchard_action_vector().with_destination_account(
+            zip32::AccountId::try_from(index).expect("an unhardened account"),
+        )
+    };
+    let mut ironwood = orchard_action_vector();
+    ironwood.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+    let ironwood_output = |index| {
+        ironwood.clone().with_destination_account(
+            zip32::AccountId::try_from(index).expect("an unhardened account"),
+        )
+    };
+    plan.orchard_actions = vec![output(1u32), output(2), output(3)];
+    plan.ironwood_actions = Some(vec![
+        ironwood_output(3u32),
+        ironwood_output(4),
+        ironwood_output(5),
+    ]);
+    let trailer = |actions: usize| BundleTrailerRecord {
+        value_sum: orchard_trailer_vector().value_sum * i64::try_from(actions).unwrap(),
+        ..orchard_trailer_vector()
+    };
+    plan.orchard_trailer = Some(trailer(plan.orchard_actions.len()));
+    plan.ironwood_trailer = Some(trailer(plan.ironwood_actions().unwrap().len()));
+
+    let max = DeviceBounds::V3_12_0.declared_accounts();
+    assert_eq!(max, 4);
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_12_0),
+        Err(vec![LimitViolation::TooManyDeclaredAccounts {
+            got: 5,
+            max
+        }])
+    );
+
+    plan.ironwood_actions.as_mut().unwrap().pop();
+    plan.ironwood_trailer = Some(trailer(plan.ironwood_actions().unwrap().len()));
+    assert_eq!(validate_records(&plan, &DeviceBounds::V3_12_0), Ok(()));
+    let (major, minor, patch) = MIN_VERSION_MEMO_HASH_FIX;
+    let caps = DeviceCaps::from_version(major, minor, patch);
+    let rejected = validate_against_caps(&plan, &caps).expect_err("no destination tag");
+    assert!(
+        rejected.contains(&LimitViolation::OutputExtensionUnsupported {
+            section: Section::Ironwood,
+            index: 0,
+            tag: OUTPUT_EXTENSION_DESTINATION_ACCOUNT,
+            version: caps.version(),
+        })
+    );
+    let rejected = validate_records(&plan, &DeviceBounds::V3_9_4).expect_err("bounds forbid tag");
+    assert!(
+        rejected.contains(&LimitViolation::OutputExtensionUnsupportedByBounds {
+            section: Section::Orchard,
+            index: 0,
+            tag: OUTPUT_EXTENSION_DESTINATION_ACCOUNT,
+        })
+    );
+}
+
+#[test]
 fn effective_output_extension_support_respects_version_and_selected_bounds() {
     /// A release above the firmware pin.
     const FUTURE: (u8, u8, u8) = (3, 12, 1);

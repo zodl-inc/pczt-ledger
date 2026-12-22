@@ -18,7 +18,7 @@ use crate::apdu::Ins;
 use crate::pairing::PairingError;
 use crate::session::{
     Deadline, LedgerSignSession, PumpStep, SessionError, SessionStatus, SignOutcome, Stage,
-    MAX_CMD_NOT_ACCEPTED_RETRIES,
+    UserAction, MAX_CMD_NOT_ACCEPTED_RETRIES,
 };
 use crate::transport::{Transport, TransportError};
 
@@ -116,19 +116,21 @@ impl std::error::Error for CeremonyError {
 /// # Which exchanges wait on the user
 ///
 /// The deadline for each exchange comes from
-/// [`LedgerSignSession::next_deadline`]: [`Deadline::UserReview`] from the
-/// packet carrying `P2_PCZT_FINISHED` — whose reply arrives only once the
+/// [`LedgerSignSession::next_deadline`]: [`Deadline::UserReview`] for each
+/// account confirmation and from the packet carrying `P2_PCZT_FINISHED`,
+/// whose reply arrives only once the
 /// transaction review is approved or rejected — through the end of the
 /// session, since the `PCZT_SIGN_*` commands on the far side of the review may
 /// be gated on further confirmations depending on how the app is built.
 ///
 /// `on_review` is called once, just before the review packet goes out, so the
-/// caller can tell the user to look at the device.
+/// caller can tell the user to look at the device. Use
+/// [`run_session_with_user_action`] for account confirmation notifications.
 ///
 /// # Blocking
 ///
-/// From the review packet onward this call has no timeout and cannot be
-/// interrupted: every exchange runs under [`Deadline::UserReview`], which the
+/// Account confirmations and exchanges from the review packet onward have no
+/// timeout and cannot be interrupted: they run under [`Deadline::UserReview`], which the
 /// crate's transports honour by blocking until the device answers or
 /// disconnects, and `transport` is borrowed for the whole call. A device that
 /// stops answering without disconnecting — a firmware fault, a hub that stops
@@ -170,14 +172,26 @@ pub fn run_session<F: FnMut()>(
     session: &mut LedgerSignSession,
     mut on_review: F,
 ) -> Result<(), CeremonyError> {
-    loop {
-        // Announce the review before its packet goes out, and only once: a
-        // `0x6901` resend of the review packet is the same review, which
-        // `is_past_review` already reports.
-        if session.pending_user_action().is_some() && !session.is_past_review() {
+    run_session_with_user_action(transport, session, |action| {
+        if action == UserAction::ReviewTransaction {
             on_review();
         }
+    })
+}
 
+/// Drives a [`LedgerSignSession`] and announces each [`UserAction`] before the
+/// command that triggers it. A `0x6901` retry does not announce it again.
+///
+/// # Blocking and errors
+///
+/// See [`run_session`].
+pub fn run_session_with_user_action<F: FnMut(UserAction)>(
+    transport: &mut dyn Transport,
+    session: &mut LedgerSignSession,
+    mut on_user_action: F,
+) -> Result<(), CeremonyError> {
+    loop {
+        let action = session.unannounced_user_action();
         // The command's bytes carry the action secrets and the reply may
         // carry an address or a key chunk; both are wiped at the end of the
         // iteration, which is what `Apdu::to_bytes` asks of its caller.
@@ -194,6 +208,9 @@ pub fn run_session<F: FnMut()>(
             }
             PumpStep::Done => break,
         });
+        if let Some(action) = action {
+            on_user_action(action);
+        }
         let deadline = session.next_deadline();
 
         let reply = transport.exchange_with(&apdu, deadline).map_err(|source| {
@@ -259,10 +276,27 @@ pub fn run_session<F: FnMut()>(
 /// answered everything.
 pub fn sign<F: FnMut()>(
     transport: &mut dyn Transport,
-    mut session: LedgerSignSession,
-    on_review: F,
+    session: LedgerSignSession,
+    mut on_review: F,
 ) -> Result<SignOutcome, CeremonyError> {
-    run_session(transport, &mut session, on_review)?;
+    sign_with_user_action(transport, session, |action| {
+        if action == UserAction::ReviewTransaction {
+            on_review();
+        }
+    })
+}
+
+/// [`run_session_with_user_action`] followed by [`LedgerSignSession::finish`].
+///
+/// # Blocking and errors
+///
+/// See [`sign`].
+pub fn sign_with_user_action<F: FnMut(UserAction)>(
+    transport: &mut dyn Transport,
+    mut session: LedgerSignSession,
+    on_user_action: F,
+) -> Result<SignOutcome, CeremonyError> {
+    run_session_with_user_action(transport, &mut session, on_user_action)?;
     session.finish().map_err(|source| CeremonyError::Session {
         source,
         // `finish` runs after the device has answered everything, so there is

@@ -33,7 +33,7 @@
 //! widths, version coherence. The *PCZT-level* checks (that the records agree
 //! with the PCZT they came from) belong to the session layer.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 
 use zcash_primitives::transaction::TxVersion;
 use zcash_protocol::consensus::{BranchId, NetworkType};
@@ -187,6 +187,7 @@ impl OutputExtensionSupport {
 
     fn supports(self, extension: &OutputExtension) -> bool {
         match extension {
+            OutputExtension::DestinationAccount(_) => self.supports_destination_account(),
             OutputExtension::UserAddress(_) => self.supports_user_address(),
         }
     }
@@ -220,6 +221,19 @@ pub(crate) enum ShieldedOutputPolicy {
 }
 
 impl DeviceBounds {
+    /// Maximum distinct destination accounts declared across Orchard and Ironwood.
+    pub const fn declared_accounts(&self) -> usize {
+        if self
+            .output_extension_support()
+            .supports_destination_account()
+        {
+            // `MAX_PCZT_OWN_ACCOUNTS` shares the firmware's display bound.
+            self.displayed_shielded_outputs
+        } else {
+            0
+        }
+    }
+
     /// How the app recognizes undeclared shielded outputs.
     pub(crate) const fn shielded_output_policy(&self) -> ShieldedOutputPolicy {
         self.rules.shielded_output_policy
@@ -584,7 +598,7 @@ pub use zcash_protocol::constants::{
 /// bound, so a shielded-only transaction
 /// from a higher account is fine; one with transparent change is refused
 /// mid-stream unless it is refused here first.
-pub const MAX_BIP44_ACCOUNT: u32 = 100;
+pub const MAX_BIP44_ACCOUNT: u32 = crate::apdu::encode::MAX_DECLARED_ACCOUNT_INDEX;
 
 /// `MAX_BIP44_ADDRESS_INDEX_RECOMMENDED` — the largest address index a
 /// transparent change output's derivation path may name, under the same rule
@@ -812,6 +826,22 @@ impl DeviceCaps {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LimitViolation {
+    /// More distinct destination accounts than the device can check in one
+    /// transaction, across Orchard and Ironwood.
+    TooManyDeclaredAccounts {
+        /// Distinct accounts declared.
+        got: usize,
+        /// Maximum distinct accounts.
+        max: usize,
+    },
+    /// No usable destination-account declaration was selected, and the
+    /// spending account's external OVK does not open the output.
+    DeclaredOutputUnreadable {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
     /// More records of one kind than the device can hold.
     TooManyRecords {
         /// Which section.
@@ -1209,8 +1239,9 @@ pub enum LimitViolation {
     /// needs the keys to distinguish a reviewable zero-valued note from padding.
     NoReviewableOutputs,
     /// A zero-valued shielded payment would be skipped by the device,
-    /// including any memo. The host identified it by outgoing recovery,
-    /// an authenticated internal memo with content, or a validated `user_address`.
+    /// including any memo. The host identified it by outgoing recovery, an
+    /// authenticated nonempty memo, a sibling external incoming key, or a
+    /// validated `user_address`.
     ZeroValuedOutputNotReviewed {
         /// Which pool.
         section: Section,
@@ -1449,6 +1480,14 @@ impl core::fmt::Display for LimitViolation {
                 "{section} {index} uses output extension {tag:#04x}, which the selected \
                  device bounds do not permit"
             ),
+            LimitViolation::TooManyDeclaredAccounts { got, max } => write!(
+                f,
+                "{got} distinct destination accounts are declared, but the app checks at most {max}"
+            ),
+            LimitViolation::DeclaredOutputUnreadable { section, index } => write!(
+                f,
+                "{section} {index} needs a usable destination-account declaration or sender recovery"
+            ),
             LimitViolation::TooManyDisplayedShieldedOutputs {
                 got,
                 max,
@@ -1544,7 +1583,7 @@ impl core::fmt::Display for LimitViolation {
             ),
             LimitViolation::ZeroValuedOutputNotReviewed { section, index } => write!(
                 f,
-                "{section} {index} is a payment, but the app does not show zero-valued outputs"
+                "{section} {index} is a zero-valued payment that the app would skip"
             ),
             LimitViolation::ShieldedOutputAuthenticationRequired { section, index } => write!(
                 f,
@@ -2070,6 +2109,21 @@ fn validate_record_shapes(
                 }
             }
         }
+    }
+
+    let declared_accounts = plan
+        .orchard_actions()
+        .iter()
+        .chain(plan.ironwood_actions().unwrap_or_default())
+        .filter_map(|action| action.extension()?.destination_account())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let max = bounds.declared_accounts();
+    if max != 0 && declared_accounts > max {
+        out.push(LimitViolation::TooManyDeclaredAccounts {
+            got: declared_accounts,
+            max,
+        });
     }
 
     // `review_outputs` on the device computes the fee from the four totals it

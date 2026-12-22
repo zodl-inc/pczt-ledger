@@ -26,6 +26,13 @@ and this library adheres to Rust's notion of
   `apdu::encode::ShieldedActionRecord::extension`,
   and `limits::LimitViolation::{OutputExtensionUnsupported, OutputExtensionUnsupportedByBounds}`.
 - `plan::PlanError::ShapedOutputCountChanged`.
+- `viewing::OtherAccount`, `viewing::OtherAccountError`, and
+  `viewing::AccountViewingKeys::with_other_accounts`.
+- `apdu::encode::OutputExtension::DestinationAccount`,
+  `limits::DeviceBounds::declared_accounts`, `plan::PlanError::DeclaredAccountIsSpent`,
+  and `limits::LimitViolation::{DeclaredOutputUnreadable, TooManyDeclaredAccounts}`.
+- `ceremony::run_session_with_user_action` and
+  `ceremony::sign_with_user_action`.
 
 ### Changed
 
@@ -52,10 +59,13 @@ and this library adheres to Rust's notion of
   trailer must match its recorded spends less outputs.
 - Ledger preflight reuses shielded output classifications after stamping
   derivation metadata.
-- For bounds that skip undeclared zero-valued shielded outputs, a validated
-  `user_address` or nonempty authenticated internal memo identifies a payment
-  that would go unreviewed. Preflight also refuses all-zero shielded reviews
-  without transparent outputs even when no viewing keys were supplied.
+- A validated `user_address` on a zero-valued shielded output requires
+  preflight to establish that the device will display the payment. On apps
+  that skip undeclared zero-valued shielded outputs, a nonempty authenticated
+  internal memo or authenticated sender recovery also identifies a payment
+  that would go unreviewed. Those apps also refuse all-zero shielded reviews
+  without transparent outputs, which preflight checks even without viewing
+  keys.
 - Signing profiles track exact Ledger Zcash app releases from v3.9.2
   through v3.12.0 (`3cabb654`), including NU7 from v3.10.0 and NU8 from
   v3.12.0. The legacy profile retains compatibility with v3.6.0 through
@@ -80,6 +90,17 @@ and this library adheres to Rust's notion of
   Address instead of the paid receiver. Unsupported firmware or address formats
   and shielded outputs without a confirmed review classification retain the
   legacy display.
+- From app v3.10.0, eligible shielded payments to other accounts of the same
+  seed can be declared and confirmed on the device. Older apps continue to
+  review these payments through ordinary sender recovery. Preflight refuses
+  identifiable zero-valued sibling payments on apps that would skip them.
+  Bounds-only `validate_for_ledger_with_keys` requires sender recovery for
+  sibling payments; declarations require an account-aware signing session.
+- `session::UserAction` adds `CheckAccount { account }`. Exhaustive matches
+  must handle it separately from `ReviewTransaction`. The existing blocking
+  `run_session` and `sign` callbacks still report transaction review only.
+  Callers that supply sibling accounts should use `run_session_with_user_action`
+  or `sign_with_user_action` to receive the account-check prompt.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

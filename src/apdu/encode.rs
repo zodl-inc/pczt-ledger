@@ -35,8 +35,9 @@ use zcash_address::unified::{Address, Container, Receiver, Revision, Uitem};
 use zcash_encoding::CompactSize;
 use zcash_transparent::address::{Script, TransparentAddress};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zip32::AccountId;
 
-use super::{chunk_command, p1, p2, Apdu, Finish, Ins};
+use super::{chunk_command, chunk_command_with_group_ends, p1, p2, Apdu, Finish, Ins};
 
 /// The `Debug` form of a field whose value must not appear in a log.
 const REDACTED: &str = "[redacted]";
@@ -64,6 +65,13 @@ pub const PCZT_VERSION_V6: u32 = 2;
 /// `NOTE_VERSION_IRONWOOD` — the only `notePlaintextVersion` the Ironwood pool
 /// accepts.
 pub const NOTE_VERSION_IRONWOOD: u8 = 0x03;
+
+/// `PCZT_OUTPUT_EXTENSION_ACCOUNT` in the firmware's `parse_output_extensions`.
+pub const OUTPUT_EXTENSION_DESTINATION_ACCOUNT: u8 = 0x01;
+/// `MAX_ACCOUNT_INDEX` in `parse_output_extensions` and `check_bip44_compliance`.
+pub const MAX_DECLARED_ACCOUNT_INDEX: u32 = 100;
+/// Length of the little-endian account index in the extension value.
+const DESTINATION_ACCOUNT_VALUE_SIZE: usize = size_of::<u32>();
 
 /// Output extension tag for the recipient's Unified Address.
 ///
@@ -137,6 +145,8 @@ impl UserAddress {
 /// A typed metadata extension attached to an output record.
 #[derive(Debug, Clone, PartialEq, Eq, Zeroize)]
 pub enum OutputExtension {
+    /// Declare the unhardened ZIP 32 destination account index of a shielded output.
+    DestinationAccount(u32),
     /// Display the recipient's original Unified Address on the device.
     UserAddress(UserAddress),
 }
@@ -144,13 +154,22 @@ pub enum OutputExtension {
 impl OutputExtension {
     pub(crate) const fn tag(&self) -> u8 {
         match self {
+            Self::DestinationAccount(_) => OUTPUT_EXTENSION_DESTINATION_ACCOUNT,
             Self::UserAddress(_) => OUTPUT_EXTENSION_USER_ADDRESS,
+        }
+    }
+
+    pub(crate) const fn destination_account(&self) -> Option<u32> {
+        match self {
+            Self::DestinationAccount(account) => Some(*account),
+            Self::UserAddress(_) => None,
         }
     }
 
     fn encoded_size(&self) -> usize {
         OUTPUT_EXTENSION_HEADER_SIZE
             + match self {
+                Self::DestinationAccount(_) => DESTINATION_ACCOUNT_VALUE_SIZE,
                 Self::UserAddress(address) => address.0.len(),
             }
     }
@@ -159,6 +178,10 @@ impl OutputExtension {
     fn write(&self, group: &mut Vec<u8>) {
         group.push(self.tag());
         match self {
+            Self::DestinationAccount(account) => {
+                group.push(DESTINATION_ACCOUNT_VALUE_SIZE as u8);
+                group.extend_from_slice(&account.to_le_bytes());
+            }
             Self::UserAddress(address) => {
                 group.push(address.0.len() as u8);
                 group.extend_from_slice(&address.0);
@@ -1026,6 +1049,12 @@ impl core::fmt::Debug for ShieldedActionRecord {
 }
 
 impl ShieldedActionRecord {
+    /// Attaches a verified destination declaration to shielded metadata.
+    pub(crate) fn with_destination_account(mut self, account: AccountId) -> Self {
+        self.extension = Some(OutputExtension::DestinationAccount(u32::from(account)));
+        self
+    }
+
     /// Adds a representable address if it pays this confirmed displayed output.
     ///
     /// The caller has already opened the output with the outgoing viewing key
@@ -1234,6 +1263,14 @@ pub fn shielded_action_groups(
     actions: &[ShieldedActionRecord],
     trailer: Option<&BundleTrailerRecord>,
 ) -> Result<Zeroizing<Vec<Vec<u8>>>, EncodeError> {
+    shielded_action_groups_with_metadata(actions, trailer, |_, _| {})
+}
+
+fn shielded_action_groups_with_metadata(
+    actions: &[ShieldedActionRecord],
+    trailer: Option<&BundleTrailerRecord>,
+    mut metadata_group: impl FnMut(usize, &ShieldedActionRecord),
+) -> Result<Zeroizing<Vec<Vec<u8>>>, EncodeError> {
     let mut groups = Zeroizing::new(Vec::new());
 
     // 1. Count packet.
@@ -1294,6 +1331,7 @@ pub fn shielded_action_groups(
         if let Some(extension) = a.extension() {
             extension.write(&mut meta);
         }
+        metadata_group(groups.len(), a);
         groups.push(meta);
     }
 
@@ -1322,11 +1360,52 @@ pub fn shielded_action_apdus(
     trailer: Option<&BundleTrailerRecord>,
     finish: Finish,
 ) -> Result<Vec<Apdu>, EncodeError> {
+    let mut apdus = Vec::new();
+    append_shielded_action_apdus(&mut apdus, pool, actions, trailer, finish, |_, _| {})?;
+    Ok(apdus)
+}
+
+/// Appends one shielded bundle and reports the stream packet that carries each
+/// account declaration. Indices come from the actual packed field groups.
+fn append_shielded_action_apdus(
+    apdus: &mut Vec<Apdu>,
+    pool: ShieldedPool,
+    actions: &[ShieldedActionRecord],
+    trailer: Option<&BundleTrailerRecord>,
+    finish: Finish,
+    mut account_declaration: impl FnMut(usize, AccountId),
+) -> Result<(), EncodeError> {
     for action in actions.iter().filter(|action| action.extension().is_some()) {
         action.check_extension_note_version(pool)?;
     }
-    let groups = shielded_action_groups(actions, trailer)?;
-    Ok(chunk_command(pool.bundle_ins(), &groups, finish))
+    let mut declaring_groups = Vec::new();
+    let groups = shielded_action_groups_with_metadata(actions, trailer, |group, action| {
+        let account = action
+            .extension()
+            .and_then(OutputExtension::destination_account)
+            .and_then(|index| AccountId::try_from(index).ok());
+        if let Some(account) = account {
+            declaring_groups.push((group, account));
+        }
+    })?;
+
+    if declaring_groups.is_empty() {
+        apdus.extend(chunk_command(pool.bundle_ins(), &groups, finish));
+    } else {
+        let offset = apdus.len();
+        let mut declarations = declaring_groups.into_iter().peekable();
+        apdus.extend(chunk_command_with_group_ends(
+            pool.bundle_ins(),
+            &groups,
+            finish,
+            |group, packet| {
+                if let Some((_, account)) = declarations.next_if(|&(index, _)| index == group) {
+                    account_declaration(offset + packet, account);
+                }
+            },
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1622,6 +1701,14 @@ impl StreamPlan {
     /// ciphertext of the wrong length, a value sum the trailer cannot carry. A
     /// plan that passed [`crate::limits::validate_records`] raises none.
     pub fn to_apdus(&self) -> Result<Vec<Apdu>, EncodeError> {
+        self.to_apdus_with_declarations(|_, _| {})
+    }
+
+    /// Reports each declaration by absolute index in the returned PCZT stream.
+    pub(crate) fn to_apdus_with_declarations(
+        &self,
+        mut account_declaration: impl FnMut(usize, AccountId),
+    ) -> Result<Vec<Apdu>, EncodeError> {
         let mut apdus = vec![header_apdu(&self.header)];
         apdus.extend(transparent_input_apdus(&self.transparent_inputs)?);
         apdus.extend(transparent_output_apdus(&self.transparent_outputs)?);
@@ -1630,20 +1717,24 @@ impl StreamPlan {
             TxFormat::V6 => Finish::Continue,
             TxFormat::V5 => Finish::Finished,
         };
-        apdus.extend(shielded_action_apdus(
+        append_shielded_action_apdus(
+            &mut apdus,
             ShieldedPool::Orchard,
             &self.orchard_actions,
             self.orchard_trailer.as_ref(),
             orchard_finish,
-        )?);
+            &mut account_declaration,
+        )?;
 
         if let Some(ironwood) = &self.ironwood_actions {
-            apdus.extend(shielded_action_apdus(
+            append_shielded_action_apdus(
+                &mut apdus,
                 ShieldedPool::Ironwood,
                 ironwood,
                 self.ironwood_trailer.as_ref(),
                 Finish::Finished,
-            )?);
+                &mut account_declaration,
+            )?;
         }
 
         Ok(apdus)

@@ -129,6 +129,9 @@ use pczt_ledger::{
     transport::{Transport, TransportError},
 };
 
+#[path = "end_to_end/accounts.rs"]
+mod accounts;
+
 // ---------------------------------------------------------------------------
 // Networks
 // ---------------------------------------------------------------------------
@@ -1962,6 +1965,7 @@ struct WireAction {
     rcv: Vec<u8>,
     /// The Ironwood lead byte, absent on an Orchard action.
     note_plaintext_version: Option<u8>,
+    destination_account: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2529,6 +2533,21 @@ impl Grammar {
                         let version = r.u8();
                         assert_eq!(version, 0x03, "NOTE_VERSION_IRONWOOD");
                         self.action.note_plaintext_version = Some(version);
+                    }
+                    if r.rem() > 0 {
+                        const DESTINATION_ACCOUNT_TAG: u8 = 0x01;
+                        let tag = r.u8();
+                        let length = usize::from(r.u8());
+                        match tag {
+                            DESTINATION_ACCOUNT_TAG => {
+                                assert_eq!(length, size_of::<u32>(), "account payload length");
+                                self.action.destination_account = Some(r.u32le());
+                            }
+                            OUTPUT_EXTENSION_USER_ADDRESS => {
+                                r.take(length);
+                            }
+                            _ => panic!("unknown output extension tag {tag:#04x}"),
+                        }
                     }
                     r.end("the end of the output metadata group");
                     let action = std::mem::take(&mut self.action);

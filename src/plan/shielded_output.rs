@@ -1,6 +1,7 @@
 use core::fmt;
 
-use orchard::{bundle::BundleVersion, pczt::Action};
+use orchard::{bundle::BundleVersion, keys::Scope, pczt::Action};
+use zip32::AccountId;
 
 use crate::limits::{Section, ShieldedOutputPolicy};
 use crate::viewing::AccountViewingKeys;
@@ -23,6 +24,24 @@ enum Opening {
     Outgoing {
         memo: MemoDisplay,
     },
+    OtherAccount(OtherAccountOutput),
+}
+
+/// Independent evidence for declaring a destination and for ordinary sender
+/// recovery when the device cannot receive a declaration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OtherAccountOutput {
+    pub(crate) account: AccountId,
+    pub(crate) scope: Scope,
+    pub(crate) memo: MemoDisplay,
+    pub(crate) outgoing: Option<MemoDisplay>,
+    pub(crate) source_key_alias: bool,
+}
+
+impl OtherAccountOutput {
+    fn identifies_payment(self) -> bool {
+        self.scope == Scope::External || self.memo != MemoDisplay::Empty || self.outgoing.is_some()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +72,7 @@ pub(crate) enum Review {
     Unknown,
     UnreviewedPayment,
     Unopened,
+    DeclaredUnreadable,
 }
 
 impl ShieldedOutput {
@@ -151,16 +171,33 @@ impl ShieldedOutput {
                 sender_recoverable,
             }
         } else {
+            // Change takes precedence. A sibling IVK can also identify a
+            // zero-valued payment that the device would otherwise skip.
+            let sibling = if !compact {
+                keys.open_other_account_output(action, bundle_version)
+                    .map_err(no_domain)?
+            } else {
+                None
+            };
             let outgoing = keys
                 .recover_declared_output(action, bundle_version)
                 .map_err(no_domain)?
                 .as_ref()
                 .map(memo_display);
-            match (compact, outgoing) {
-                (true, outgoing) => Opening::CompactOnly { outgoing },
-                (false, Some(memo)) => Opening::Outgoing { memo },
-                (false, None) if value != OutputValue::Nonzero => Opening::Unopened,
-                (false, None) => return Err(PlanError::UndecryptableOutput { section, index }),
+            match (compact, sibling, outgoing) {
+                (true, _, outgoing) => Opening::CompactOnly { outgoing },
+                (false, Some(sibling), outgoing) => Opening::OtherAccount(OtherAccountOutput {
+                    account: sibling.account,
+                    scope: sibling.scope,
+                    memo: memo_display(&sibling.memo),
+                    outgoing,
+                    source_key_alias: sibling.source_key_alias,
+                }),
+                (false, None, Some(memo)) => Opening::Outgoing { memo },
+                (false, None, None) if value != OutputValue::Nonzero => Opening::Unopened,
+                (false, None, None) => {
+                    return Err(PlanError::UndecryptableOutput { section, index })
+                }
             }
         };
         Ok(Self { value, opening })
@@ -170,7 +207,23 @@ impl ShieldedOutput {
         self.value != OutputValue::Nonzero
     }
 
+    /// The authenticated sibling opening of a nonzero output.
+    pub(crate) fn other_account(self) -> Option<OtherAccountOutput> {
+        match self.opening {
+            Opening::OtherAccount(output) if !self.is_zero() => Some(output),
+            _ => None,
+        }
+    }
+
     pub(crate) fn review(self, policy: ShieldedOutputPolicy) -> Review {
+        self.review_with_declaration(policy, None)
+    }
+
+    pub(crate) fn review_with_declaration(
+        self,
+        policy: ShieldedOutputPolicy,
+        declaration: Option<u32>,
+    ) -> Review {
         // `recognize_undeclared_orchard_output` and its Ironwood twin settle
         // explicit zero amounts by commitment before any trial. The host
         // still checks for a payment that would silently go unreviewed.
@@ -185,12 +238,17 @@ impl ShieldedOutput {
                 Opening::Outgoing { .. } | Opening::CompactOnly { outgoing: Some(_) } => {
                     Review::UnreviewedPayment
                 }
+                Opening::OtherAccount(output) if output.identifies_payment() => {
+                    Review::UnreviewedPayment
+                }
                 Opening::KeysAbsent => Review::Unknown,
-                Opening::Unopened | Opening::CompactOnly { outgoing: None } => Review::Dummy,
+                Opening::Unopened
+                | Opening::CompactOnly { outgoing: None }
+                | Opening::OtherAccount(_) => Review::Dummy,
             };
         }
 
-        match self.opening {
+        let review = match self.opening {
             Opening::Change { .. } => Review::Change,
             Opening::CompactOnly { .. } if policy == ShieldedOutputPolicy::Legacy => Review::Change,
             Opening::CompactOnly { outgoing: None } => Review::Unopened,
@@ -201,307 +259,34 @@ impl ShieldedOutput {
             Opening::KeysAbsent if !self.is_zero() => Review::Displayed(None),
             Opening::KeysAbsent => Review::Unknown,
             Opening::Unopened => Review::Dummy,
+            Opening::OtherAccount(output)
+                if !self.is_zero() && declaration == Some(u32::from(output.account)) =>
+            {
+                Review::Displayed(Some(output.memo))
+            }
+            Opening::OtherAccount(OtherAccountOutput {
+                outgoing: Some(memo),
+                ..
+            }) => Review::Displayed(Some(memo)),
+            Opening::OtherAccount(output) if self.is_zero() => {
+                if output.identifies_payment() {
+                    Review::UnreviewedPayment
+                } else {
+                    Review::Dummy
+                }
+            }
+            Opening::OtherAccount(_) => Review::DeclaredUnreadable,
+        };
+        // Legacy apps can display zero-valued payments through sender recovery.
+        // A validated recipient annotation still requires proof of review.
+        if self.value == OutputValue::ZeroWithUserAddress && !matches!(review, Review::Displayed(_))
+        {
+            Review::UnreviewedPayment
+        } else {
+            review
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use orchard::{
-        builder::{Builder, BundleType},
-        keys::{FullViewingKey, Scope, SpendingKey},
-        note::{RandomSeed, Rho},
-        tree::{MerkleHashOrchard, MerklePath},
-        value::NoteValue,
-        Anchor, Note, NOTE_COMMITMENT_TREE_DEPTH,
-    };
-    use rand::{rand_core::UnwrapErr, rngs::SysRng};
-    use zcash_address::unified::{self, Encoding, Revision};
-
-    use crate::{
-        limits::Network,
-        plan::{convert_bundle, UserAddressRefusal},
-        viewing::MEMO_SIZE,
-    };
-
-    use super::*;
-
-    /// Value of a test note, distinct from a dummy.
-    const VALUE: u64 = 5_000;
-
-    /// Encoding of a valid, fixture-only Orchard spending key.
-    const TEST_KEY: [u8; 32] = [3; 32];
-
-    /// A printable memo to distinguish reviewed payments from empty memos.
-    const MEMO: [u8; MEMO_SIZE] = [b'm'; MEMO_SIZE];
-
-    /// Position of the external zero-valued payment with an empty memo in the fixture.
-    const EMPTY_MEMO_PAYMENT: usize = 4;
-
-    /// Position of the internal zero-valued output with an empty memo in the fixture.
-    const EMPTY_MEMO_CHANGE: usize = 5;
-
-    #[test]
-    fn review_policy_projects_real_output_classifications_in_both_domains() {
-        let mut rng = UnwrapErr(SysRng);
-        let fvk = FullViewingKey::from(&SpendingKey::from_bytes(TEST_KEY).unwrap());
-        let keys = AccountViewingKeys::from_orchard_fvk(fvk.clone());
-
-        for (version, other_domain, section) in [
-            (
-                BundleVersion::orchard_v2(),
-                BundleVersion::ironwood_v3(),
-                Section::Orchard,
-            ),
-            (
-                BundleVersion::ironwood_v3(),
-                BundleVersion::orchard_v2(),
-                Section::Ironwood,
-            ),
-        ] {
-            let anchor = Anchor::empty_tree();
-            let mut builder = Builder::new(
-                BundleType::DEFAULT,
-                version,
-                version.default_flags(),
-                anchor,
-            )
-            .unwrap();
-            for (scope, value, memo, with_sender_ovk) in [
-                (Scope::Internal, NoteValue::from_raw(VALUE), MEMO, false),
-                (Scope::External, NoteValue::from_raw(VALUE), MEMO, true),
-                (Scope::Internal, NoteValue::ZERO, MEMO, false),
-                (Scope::External, NoteValue::ZERO, MEMO, true),
-                (Scope::External, NoteValue::ZERO, [0; MEMO_SIZE], true),
-                (Scope::Internal, NoteValue::ZERO, [0; MEMO_SIZE], false),
-                (Scope::Internal, NoteValue::ZERO, [0; MEMO_SIZE], true),
-            ] {
-                builder
-                    .add_output(
-                        with_sender_ovk.then(|| fvk.to_ovk(Scope::External)),
-                        fvk.address_at(0u32, scope),
-                        value,
-                        memo,
-                    )
-                    .unwrap();
-            }
-            let (mut bundle, metadata) = builder.build_for_pczt(&mut rng).unwrap();
-            let displayed_text = Review::Displayed(Some(MemoDisplay::Text(MEMO_SIZE)));
-            for (output_index, (zero, legacy, authenticated)) in [
-                (false, Review::Change, Review::Change),
-                (false, displayed_text, displayed_text),
-                (true, Review::Change, Review::UnreviewedPayment),
-                (true, displayed_text, Review::UnreviewedPayment),
-                (
-                    true,
-                    Review::Displayed(Some(MemoDisplay::Empty)),
-                    Review::UnreviewedPayment,
-                ),
-                (true, Review::Change, Review::Dummy),
-                (true, Review::Change, Review::UnreviewedPayment),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let index = metadata.output_action_index(output_index).unwrap();
-                let action = &bundle.actions()[index];
-                let classified = ShieldedOutput::classify(
-                    action,
-                    *bundle.bundle_version(),
-                    Some(&keys),
-                    section,
-                    index,
-                )
-                .unwrap();
-                assert!(classified.review(ShieldedOutputPolicy::Legacy) == legacy);
-                assert!(
-                    classified.review(ShieldedOutputPolicy::AuthenticatedChange) == authenticated
-                );
-                assert_eq!(format!("{classified:?}"), "ShieldedOutput([redacted])");
-
-                let blind =
-                    ShieldedOutput::classify(action, version, None, section, index).unwrap();
-                let expected = if zero {
-                    Review::Unknown
-                } else {
-                    Review::Displayed(None)
-                };
-                assert!(blind.opening == Opening::KeysAbsent);
-                assert!(blind.review(ShieldedOutputPolicy::Legacy) == expected);
-                assert!(blind.review(ShieldedOutputPolicy::AuthenticatedChange) == expected);
-
-                if !zero {
-                    assert_eq!(
-                        ShieldedOutput::classify(action, other_domain, Some(&keys), section, index),
-                        Err(PlanError::UndecryptableOutput { section, index })
-                    );
-                }
-            }
-
-            // A validated annotation identifies a zero-valued payment even
-            // without the OVK. Finalize the dummy spends so the ordinary
-            // bundle conversion checks both the note and the annotation.
-            bundle.finalize_io([0; 32], UnwrapErr(SysRng)).unwrap();
-            let empty_memo_payment = metadata.output_action_index(EMPTY_MEMO_PAYMENT).unwrap();
-            let address = |scope, network: Network| {
-                unified::Address::try_from_items(
-                    Revision::R0,
-                    vec![unified::Uitem::Data(unified::Receiver::Orchard(
-                        fvk.address_at(0u32, scope).to_raw_address_bytes(),
-                    ))],
-                )
-                .unwrap()
-                .encode(&network.network_type())
-            };
-            for (encoded, expected) in [
-                (
-                    address(Scope::Internal, Network::Main),
-                    Some(UserAddressRefusal::MissingPaidReceiver),
-                ),
-                (
-                    address(Scope::External, Network::Test),
-                    Some(UserAddressRefusal::WrongNetwork {
-                        expected: Network::Main.network_type(),
-                        actual: Network::Test.network_type(),
-                    }),
-                ),
-                (address(Scope::External, Network::Main), None),
-            ] {
-                bundle
-                    .update_with(|mut updater| {
-                        updater.update_action_with(empty_memo_payment, |mut action| {
-                            action.set_output_user_address(encoded);
-                            Ok(())
-                        })
-                    })
-                    .unwrap();
-                let converted = convert_bundle(
-                    section,
-                    &bundle,
-                    Some(anchor.to_bytes()),
-                    None,
-                    Some(Network::Main.network_type()),
-                    None,
-                    None,
-                );
-                if let Some(reason) = expected {
-                    assert_eq!(
-                        converted.unwrap_err(),
-                        PlanError::UserAddressRefused {
-                            section,
-                            index: empty_memo_payment,
-                            reason
-                        }
-                    );
-                } else {
-                    let blind = converted.unwrap().outputs[empty_memo_payment];
-                    assert!(blind.review(ShieldedOutputPolicy::Legacy) == Review::Unknown);
-                    assert!(
-                        blind.review(ShieldedOutputPolicy::AuthenticatedChange)
-                            == Review::UnreviewedPayment
-                    );
-                }
-            }
-
-            // A matching annotation also identifies a payment when the IVK
-            // opens the note and its memo is empty.
-            let internal = metadata.output_action_index(EMPTY_MEMO_CHANGE).unwrap();
-            bundle
-                .update_with(|mut updater| {
-                    updater.update_action_with(internal, |mut action| {
-                        action.set_output_user_address(address(Scope::Internal, Network::Main));
-                        Ok(())
-                    })
-                })
-                .unwrap();
-            for keys in [None, Some(&keys)] {
-                let classified = convert_bundle(
-                    section,
-                    &bundle,
-                    Some(anchor.to_bytes()),
-                    keys,
-                    Some(Network::Main.network_type()),
-                    None,
-                    None,
-                )
-                .unwrap()
-                .outputs[internal];
-                let legacy = if keys.is_some() {
-                    Review::Change
-                } else {
-                    Review::Unknown
-                };
-                assert!(classified.review(ShieldedOutputPolicy::Legacy) == legacy);
-                assert!(
-                    classified.review(ShieldedOutputPolicy::AuthenticatedChange)
-                        == Review::UnreviewedPayment
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn restricted_spend_paired_outputs_need_no_outgoing_recovery() {
-        let mut rng = UnwrapErr(SysRng);
-        let fvk = FullViewingKey::from(&SpendingKey::from_bytes(TEST_KEY).unwrap());
-        let keys = AccountViewingKeys::from_orchard_fvk(fvk.clone());
-        let version = BundleVersion::orchard_v3();
-        let rho = Rho::from_bytes(&[0; 32]).unwrap();
-        let rseed = RandomSeed::from_bytes([0; 32], &rho).unwrap();
-        let path_node = MerkleHashOrchard::from_bytes(&[0; 32]).unwrap();
-
-        for scope in [Scope::External, Scope::Internal] {
-            let note = Note::from_parts(
-                fvk.address_at(0u32, scope),
-                NoteValue::from_raw(VALUE),
-                rho,
-                rseed,
-                version.note_version(),
-            )
-            .unwrap();
-            let path = MerklePath::from_parts(0, [path_node; NOTE_COMMITMENT_TREE_DEPTH]);
-            let mut builder = Builder::new(
-                BundleType::DEFAULT,
-                version,
-                version.default_flags(),
-                path.root(note.commitment().into()),
-            )
-            .unwrap();
-            builder.add_spend(fvk.clone(), note, path).unwrap();
-            let (bundle, metadata) = builder.build_for_pczt(&mut rng).unwrap();
-            let index = metadata.spend_action_index(0).unwrap();
-            let action = &bundle.actions()[index];
-            assert_eq!(*action.output().value(), Some(NoteValue::ZERO));
-            action
-                .output()
-                .verify_note_commitment(action.spend())
-                .unwrap();
-            let output =
-                ShieldedOutput::classify(action, version, Some(&keys), Section::Orchard, index)
-                    .unwrap();
-            let (opening, legacy) = match scope {
-                Scope::External => (Opening::Unopened, Review::Dummy),
-                Scope::Internal => (
-                    Opening::Change {
-                        memo: MemoDisplay::Empty,
-                        sender_recoverable: false,
-                    },
-                    Review::Change,
-                ),
-            };
-            assert!(output.opening == opening);
-            assert!(output.review(ShieldedOutputPolicy::Legacy) == legacy);
-            assert!(output.review(ShieldedOutputPolicy::AuthenticatedChange) == Review::Dummy);
-        }
-    }
-
-    #[test]
-    fn compact_only_change_requires_full_authentication_under_newer_bounds() {
-        let output = ShieldedOutput {
-            value: OutputValue::Nonzero,
-            opening: Opening::CompactOnly { outgoing: None },
-        };
-        assert!(output.review(ShieldedOutputPolicy::Legacy) == Review::Change);
-        assert!(output.review(ShieldedOutputPolicy::AuthenticatedChange) == Review::Unopened);
-    }
-}
+mod tests;
