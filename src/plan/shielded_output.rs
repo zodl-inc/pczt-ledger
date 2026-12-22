@@ -382,6 +382,7 @@ mod tests {
                     None,
                     Some(Network::Main.network_type()),
                     None,
+                    None,
                 );
                 if let Some(reason) = expected {
                     assert_eq!(
@@ -420,6 +421,7 @@ mod tests {
                     Some(anchor.to_bytes()),
                     keys,
                     Some(Network::Main.network_type()),
+                    None,
                     None,
                 )
                 .unwrap()

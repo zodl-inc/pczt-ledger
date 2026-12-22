@@ -26,6 +26,7 @@
 //!   `alpha` or `zip32_derivation`.
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use core::convert::Infallible;
 
 use ff::PrimeField;
 use orchard::{bundle::BundleVersion, pczt::VerifyError};
@@ -33,8 +34,8 @@ use pczt::{
     roles::verifier::{OrchardError, TransparentError, Verifier},
     Pczt,
 };
-use zcash_address::{ConversionError, ZcashAddress};
-use zcash_keys::address::{Address, Receiver};
+use zcash_address::{unified, ConversionError, TryFromAddress, ZcashAddress};
+use zcash_keys::address::Receiver;
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType},
     constants::V7_TX_VERSION,
@@ -43,9 +44,9 @@ use zcash_protocol::{
 use zcash_transparent::address::TransparentAddress;
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, DerivationPath, ShieldedActionRecord, StreamPlan, TransparentDerivation,
-    TransparentInputRecord, TransparentOutputRecord, TxFormat, Zip32Derivation,
-    NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
+    BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord, ShieldedPool,
+    StreamPlan, TransparentDerivation, TransparentInputRecord, TransparentOutputRecord, TxFormat,
+    Zip32Derivation, NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
     hash160, p2pkh_hash, valid_in_branch, validate_pczt_records, DeviceBounds, LimitViolation,
@@ -222,6 +223,11 @@ pub enum PlanError {
         index: usize,
         /// Number of entries found.
         got: usize,
+    },
+    /// Shaping did not preserve the number of outputs in a section.
+    ShapedOutputCountChanged {
+        /// The affected section.
+        section: Section,
     },
     /// A transparent input requires a lock time.
     ///
@@ -569,6 +575,9 @@ impl core::fmt::Display for PlanError {
                 "transparent output {index} carries {got} bip32_derivation entries; the wire \
                  format has a slot for zero or one"
             ),
+            PlanError::ShapedOutputCountChanged { section } => {
+                write!(f, "shaping changed the number of {section} outputs")
+            }
             PlanError::TransparentLockTimeRequired { index } => write!(
                 f,
                 "transparent input {index} requires a lock time, which the device's compact APDU \
@@ -748,22 +757,41 @@ impl core::fmt::Display for UserAddressRefusal {
 
 impl core::error::Error for UserAddressRefusal {}
 
+/// Retains the original ZIP 316 revision and items from a parsed address.
+struct DecodedUnifiedAddress(unified::Address);
+
+impl TryFromAddress for DecodedUnifiedAddress {
+    type Error = Infallible;
+
+    fn try_from_unified(
+        _: NetworkType,
+        address: unified::Address,
+    ) -> Result<Self, ConversionError<Self::Error>> {
+        Ok(Self(address))
+    }
+}
+
 fn check_user_address(
     encoded: &str,
     receiver: Option<Receiver>,
     network: Option<NetworkType>,
-) -> Result<(), UserAddressRefusal> {
+) -> Result<Option<unified::Address>, UserAddressRefusal> {
     let address =
         ZcashAddress::try_from_encoded(encoded).map_err(|_| UserAddressRefusal::NotAnAddress)?;
     let receiver = receiver.ok_or(UserAddressRefusal::MissingPaidReceiver)?;
     let network = network.ok_or(UserAddressRefusal::UnknownNetwork)?;
     if receiver.corresponds_on(network, &address) {
-        return Ok(());
+        // Conversion borrows no encoded text and preserves all UA items.
+        // A matching legacy transparent or TEX address has no UA to return.
+        return Ok(address
+            .convert::<DecodedUnifiedAddress>()
+            .ok()
+            .map(|address| address.0));
     }
     if !receiver.corresponds(&address) {
         return Err(UserAddressRefusal::MissingPaidReceiver);
     }
-    match address.convert_if_network::<Address>(network) {
+    match address.convert_if_network::<DecodedUnifiedAddress>(network) {
         Err(ConversionError::IncorrectNetwork { expected, actual }) => {
             Err(UserAddressRefusal::WrongNetwork { expected, actual })
         }
@@ -862,7 +890,7 @@ pub struct Plan {
 
 /// Classifications in action order, with the policy used for the plan's getters.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ShieldedOutputClassifications {
+struct ShieldedOutputClassifications {
     orchard: Vec<ShieldedOutput>,
     ironwood: Vec<ShieldedOutput>,
     policy: ShieldedOutputPolicy,
@@ -937,10 +965,6 @@ impl Plan {
     /// This is exact when the plan was built with the account's viewing keys.
     pub fn displayed_count_is_exact(&self) -> bool {
         self.displayed_memos.is_some()
-    }
-
-    pub(crate) fn into_shielded_outputs(self) -> ShieldedOutputClassifications {
-        self.shielded_outputs
     }
 
     /// One classification per shielded action, in stream order.
@@ -1358,35 +1382,104 @@ pub fn build_plan_with_keys(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
 ) -> Result<Plan, PlanError> {
-    build_with_policy(pczt, keys, ShieldedOutputPolicy::Legacy, None)
+    build_with_policy(pczt, keys, ShieldedOutputPolicy::Legacy, false, None)
 }
 
 pub(crate) fn build_plan_for_bounds(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
     bounds: &DeviceBounds,
+    report_to_device: bool,
 ) -> Result<Plan, PlanError> {
-    build_with_policy(pczt, keys, bounds.shielded_output_policy(), None)
+    build_with_policy(
+        pczt,
+        keys,
+        bounds.shielded_output_policy(),
+        report_to_device && bounds.output_extension_support().supports_user_address(),
+        None,
+    )
 }
 
 /// Rebuilds the validated plan after the shaping Updater. `pczt` must be the
 /// result of shaping the same PCZT that produced `before`, with the same
 /// viewing keys. Shaping changes derivation metadata only; the shielded
-/// action order, values, recipients, ciphertexts and bundle domains are
-/// unchanged. All other plan-building checks run again.
+/// action order, values, recipients, ciphertexts, bundle domains, and user
+/// addresses are unchanged. A transparent output marked as change during
+/// shaping drops its extension.
 pub(crate) fn rebuild_plan_after_shape(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
-    before: ShieldedOutputClassifications,
+    before: Plan,
 ) -> Result<Plan, PlanError> {
-    build_with_policy(pczt, keys, before.policy, Some(before))
+    let Plan {
+        mut stream,
+        shielded_outputs,
+        ..
+    } = before;
+    for (section, before, after) in [
+        (
+            Section::TransparentOutput,
+            stream.transparent_outputs.len(),
+            pczt.transparent().outputs().len(),
+        ),
+        (
+            Section::Orchard,
+            stream.orchard_actions.len(),
+            pczt.orchard().actions().len(),
+        ),
+        (
+            Section::Ironwood,
+            stream.ironwood_actions.as_deref().unwrap_or_default().len(),
+            pczt.ironwood().actions().len(),
+        ),
+    ] {
+        if before != after {
+            return Err(PlanError::ShapedOutputCountChanged { section });
+        }
+    }
+    let verified = VerifiedOutputs {
+        classifications: shielded_outputs,
+        transparent_extensions: stream
+            .transparent_outputs
+            .iter_mut()
+            .map(TransparentOutputRecord::take_extension)
+            .collect(),
+        orchard_extensions: stream
+            .orchard_actions
+            .iter_mut()
+            .map(|action| action.extension.take())
+            .collect(),
+        ironwood_extensions: stream
+            .ironwood_actions
+            .as_deref_mut()
+            .unwrap_or_default()
+            .iter_mut()
+            .map(|action| action.extension.take())
+            .collect(),
+    };
+    drop(stream);
+    build_with_policy(
+        pczt,
+        keys,
+        verified.classifications.policy,
+        false,
+        Some(&verified),
+    )
+}
+
+struct VerifiedOutputs {
+    classifications: ShieldedOutputClassifications,
+    transparent_extensions: Vec<Option<OutputExtension>>,
+    orchard_extensions: Vec<Option<OutputExtension>>,
+    ironwood_extensions: Vec<Option<OutputExtension>>,
 }
 
 fn build_with_policy(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
     policy: ShieldedOutputPolicy,
-    before_shape: Option<ShieldedOutputClassifications>,
+    review_user_address: bool,
+    before_shape: Option<&VerifiedOutputs>,
 ) -> Result<Plan, PlanError> {
     let global = read_global(pczt)?;
     // No pool this plan cannot carry may hold data: a bundle the stream
@@ -1492,17 +1585,23 @@ fn build_with_policy(
             }
 
             for (index, output) in bundle.outputs().iter().enumerate() {
-                if let Some(address) = output.user_address().as_deref() {
-                    let receiver = TransparentAddress::from_script_pubkey(output.script_pubkey())
-                        .map(Receiver::Transparent);
-                    check_user_address(address, receiver, network).map_err(|reason| {
-                        TransparentError::Custom(PlanError::UserAddressRefused {
-                            section: Section::TransparentOutput,
-                            index,
-                            reason,
-                        })
-                    })?;
-                }
+                let user_address = if let (None, Some(address)) =
+                    (before_shape, output.user_address().as_deref())
+                {
+                    let paid = TransparentAddress::from_script_pubkey(output.script_pubkey());
+                    let address =
+                        check_user_address(address, paid.map(Receiver::Transparent), network)
+                            .map_err(|reason| {
+                                TransparentError::Custom(PlanError::UserAddressRefused {
+                                    section: Section::TransparentOutput,
+                                    index,
+                                    reason,
+                                })
+                            })?;
+                    address.zip(paid)
+                } else {
+                    None
+                };
                 let wire = wire_outputs.get(index).ok_or_else(|| {
                     TransparentError::Custom(PlanError::TransparentParse(format!(
                         "output {index} is missing from the wire bundle"
@@ -1519,10 +1618,24 @@ fn build_with_policy(
                     }
                 };
 
-                transparent_outputs.push(TransparentOutputRecord {
-                    value: *wire.value(),
-                    script_pubkey: wire.script_pubkey().clone(),
+                let record = TransparentOutputRecord::new(
+                    *wire.value(),
+                    wire.script_pubkey().clone(),
                     derivation,
+                );
+                transparent_outputs.push(match (before_shape, user_address) {
+                    (Some(before), _) => {
+                        let previous = before.transparent_extensions.get(index).ok_or(
+                            TransparentError::Custom(PlanError::ShapedOutputCountChanged {
+                                section: Section::TransparentOutput,
+                            }),
+                        )?;
+                        record.with_previous_extension(previous.as_ref())
+                    }
+                    (None, Some((address, paid))) if review_user_address => {
+                        record.with_user_address(&address, paid)
+                    }
+                    _ => record,
                 });
             }
 
@@ -1541,9 +1654,13 @@ fn build_with_policy(
                 wire_orchard_anchor,
                 keys,
                 network,
-                before_shape
-                    .as_ref()
-                    .map(|outputs| outputs.orchard.as_slice()),
+                before_shape.map(|before| {
+                    (
+                        before.classifications.orchard.as_slice(),
+                        before.orchard_extensions.as_slice(),
+                    )
+                }),
+                review_user_address.then_some(policy),
             )
             .map_err(OrchardError::Custom)?;
             Ok(())
@@ -1564,9 +1681,13 @@ fn build_with_policy(
                     wire_ironwood_anchor,
                     keys,
                     network,
-                    before_shape
-                        .as_ref()
-                        .map(|outputs| outputs.ironwood.as_slice()),
+                    before_shape.map(|before| {
+                        (
+                            before.classifications.ironwood.as_slice(),
+                            before.ironwood_extensions.as_slice(),
+                        )
+                    }),
+                    review_user_address.then_some(policy),
                 )
                 .map_err(OrchardError::Custom)?;
                 Ok(())
@@ -1652,7 +1773,8 @@ fn convert_bundle(
     wire_anchor: Option<[u8; 32]>,
     keys: Option<&crate::viewing::AccountViewingKeys>,
     network: Option<NetworkType>,
-    before_shape: Option<&[ShieldedOutput]>,
+    before_shape: Option<(&[ShieldedOutput], &[Option<OutputExtension>])>,
+    user_address_policy: Option<ShieldedOutputPolicy>,
 ) -> Result<BundleRecords, PlanError> {
     let mut out = BundleRecords::default();
 
@@ -1828,16 +1950,19 @@ fn convert_bundle(
             });
         }
 
-        if let Some(address) = output.user_address().as_deref() {
-            let receiver = output.recipient().map(Receiver::Orchard);
-            check_user_address(address, receiver, network).map_err(|reason| {
-                PlanError::UserAddressRefused {
-                    section,
-                    index,
-                    reason,
-                }
-            })?;
-        }
+        let user_address =
+            if let (None, Some(address)) = (before_shape, output.user_address().as_deref()) {
+                let receiver = output.recipient().map(Receiver::Orchard);
+                check_user_address(address, receiver, network).map_err(|reason| {
+                    PlanError::UserAddressRefused {
+                        section,
+                        index,
+                        reason,
+                    }
+                })?
+            } else {
+                None
+            };
 
         let note = output.encrypted_note();
 
@@ -1920,12 +2045,20 @@ fn convert_bundle(
             out.real_spends.push(index);
         }
 
-        out.outputs.push(match before_shape {
-            Some(outputs) => outputs[index],
-            None => ShieldedOutput::classify(action, bundle_version, keys, section, index)?,
-        });
+        let (classification, extension) = match before_shape {
+            Some((outputs, extensions)) => outputs
+                .get(index)
+                .copied()
+                .zip(extensions.get(index).cloned())
+                .ok_or(PlanError::ShapedOutputCountChanged { section })?,
+            None => (
+                ShieldedOutput::classify(action, bundle_version, keys, section, index)?,
+                None,
+            ),
+        };
+        out.outputs.push(classification);
 
-        out.actions.push(ShieldedActionRecord {
+        let record = ShieldedActionRecord {
             cv_net: action.cv_net().to_bytes(),
             nullifier: spend.nullifier().to_bytes(),
             rk: spend.rk().into(),
@@ -1944,6 +2077,20 @@ fn convert_bundle(
             rseed,
             rcv,
             note_plaintext_version,
+            extension,
+        };
+        out.actions.push(match (user_address, user_address_policy) {
+            (Some(address), Some(policy))
+                if matches!(classification.review(policy), Review::Displayed(Some(_))) =>
+            {
+                let pool = if section == Section::Ironwood {
+                    ShieldedPool::Ironwood
+                } else {
+                    ShieldedPool::Orchard
+                };
+                record.with_user_address(pool, &address)
+            }
+            _ => record,
         });
     }
 

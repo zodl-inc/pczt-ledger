@@ -13,11 +13,8 @@ use super::{ShieldedOutput, ShieldedOutputClassifications};
 /// not wait for the shielded half to become countable.
 #[test]
 fn two_transparent_change_outputs_are_refused_without_viewing_keys() {
-    let change = || TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_change_derivation()),
-    };
+    let change =
+        || TransparentOutputRecord::new(1, p2pkh_script(), Some(transparent_change_derivation()));
 
     assert_eq!(
         validate_plan(&v5_plan_with_outputs(vec![change()]), &DeviceBounds::V3_9_2),
@@ -44,11 +41,8 @@ fn two_transparent_change_outputs_are_refused_without_viewing_keys() {
 /// limit of two, two transparent change outputs pass and a third is refused.
 #[test]
 fn the_change_output_limit_comes_from_the_bounds() {
-    let change = || TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_change_derivation()),
-    };
+    let change =
+        || TransparentOutputRecord::new(1, p2pkh_script(), Some(transparent_change_derivation()));
     let mut raised = DeviceBounds::V3_9_4;
     raised.rules.change = ChangeRule::Shared { max: 2 };
 
@@ -112,11 +106,7 @@ fn a_review_with_no_outputs_is_refused_with_viewing_keys() {
             ironwood: Vec::new(),
             policy: ShieldedOutputPolicy::Legacy,
         },
-        ..v5_plan_with_outputs(vec![TransparentOutputRecord {
-            value: 1,
-            script_pubkey: p2pkh_script(),
-            derivation: None,
-        }])
+        ..v5_plan_with_outputs(vec![TransparentOutputRecord::new(1, p2pkh_script(), None)])
     };
     assert!(!refused(&with_transparent));
 }
@@ -176,11 +166,7 @@ fn modern_review_detects_all_zero_shielded_outputs_without_viewing_keys() {
     );
     plan.stream
         .transparent_outputs
-        .push(TransparentOutputRecord {
-            value: 1,
-            script_pubkey: p2pkh_script(),
-            derivation: None,
-        });
+        .push(TransparentOutputRecord::new(1, p2pkh_script(), None));
     assert!(validate_plan(&plan, &modern).is_ok());
 }
 
@@ -272,24 +258,13 @@ fn v5_plan_with_outputs(outputs: Vec<TransparentOutputRecord>) -> crate::plan::P
 /// anywhere else is the ordinary recipient.
 #[test]
 fn an_unmarked_output_paying_the_change_address_is_refused() {
-    let change = TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_change_derivation()),
-    };
-    let twin = TransparentOutputRecord {
-        value: 2,
-        script_pubkey: p2pkh_script(),
-        derivation: None,
-    };
+    let change =
+        TransparentOutputRecord::new(1, p2pkh_script(), Some(transparent_change_derivation()));
+    let twin = TransparentOutputRecord::new(2, p2pkh_script(), None);
     let mut elsewhere = vec![0x76, 0xA9, 0x14];
     elsewhere.extend_from_slice(&[0x42; 20]);
     elsewhere.extend_from_slice(&[0x88, 0xAC]);
-    let recipient = TransparentOutputRecord {
-        value: 3,
-        script_pubkey: elsewhere,
-        derivation: None,
-    };
+    let recipient = TransparentOutputRecord::new(3, elsewhere, None);
 
     assert_eq!(
         validate_plan(

@@ -63,7 +63,7 @@ use pczt::{
     },
     Pczt,
 };
-use zcash_address::unified::Encoding;
+use zcash_address::unified::{self, Encoding, Uitem};
 use zcash_keys::{
     address::Receiver,
     keys::transparent::{
@@ -98,16 +98,17 @@ use pczt_ledger::{
             MAX_VK_RESPONSE_LEN,
         },
         encode::{
-            BundleTrailerRecord, StreamPlan, TransparentInputRecord, TransparentOutputRecord,
-            TxFormat, SIGHASH_ALL,
+            BundleTrailerRecord, OutputExtension, StreamPlan, TransparentInputRecord,
+            TransparentOutputRecord, TxFormat, OUTPUT_EXTENSION_USER_ADDRESS, SIGHASH_ALL,
         },
         Ins, StatusWord,
     },
     apply::{apply_device_signatures, normalize_ledger_der, ApplyError, DeviceSignatures},
     limits::{
-        BranchSupport, DeviceBounds, DeviceCaps, LimitViolation, Section, FIRMWARE_PIN,
-        MIN_VERSION_IRONWOOD, MIN_VERSION_MEMO_HASH_FIX, MIN_VERSION_NU7, MIN_VERSION_NU8,
-        MIN_VERSION_PCZT, MIN_VERSION_RAISED_BOUNDS, MIN_VERSION_USER_ADDRESS,
+        validate_against_caps, validate_records, BranchSupport, DeviceBounds, DeviceCaps,
+        LimitViolation, Section, FIRMWARE_PIN, MIN_VERSION_IRONWOOD, MIN_VERSION_MEMO_HASH_FIX,
+        MIN_VERSION_NU7, MIN_VERSION_NU8, MIN_VERSION_PCZT, MIN_VERSION_RAISED_BOUNDS,
+        MIN_VERSION_SPLIT_CHANGE, MIN_VERSION_USER_ADDRESS,
     },
     pairing::{self, VkStep},
     plan::{build_plan, build_plan_with_keys, validate_plan, PlanError, UserAddressRefusal},
@@ -7835,15 +7836,17 @@ fn invalid_pczt_bytes_preserve_the_validation_error() {
 fn transparent_user_addresses_are_checked_before_signing() {
     let fixture = fixture_v5_transparent_only();
     let pczt = fixture.pczt();
-    let with_address = |network| {
+    let with_address = |network, override_address: Option<String>| {
         Updater::new(pczt.clone())
             .expect("valid PCZT")
             .update_transparent_with(|mut updater| {
                 let script = updater.bundle().outputs()[0].script_pubkey();
                 let receiver = TransparentAddress::from_script_pubkey(script).expect("P2PKH");
-                let address = Receiver::Transparent(receiver)
-                    .to_zcash_address(network)
-                    .encode();
+                let address = override_address.unwrap_or_else(|| {
+                    Receiver::Transparent(receiver)
+                        .to_zcash_address(network)
+                        .encode()
+                });
                 updater.update_output_with(0, |mut output| {
                     output.set_user_address(address);
                     Ok(())
@@ -7852,11 +7855,11 @@ fn transparent_user_addresses_are_checked_before_signing() {
             .expect("output update")
             .finish()
     };
-    let correct = with_address(NetworkType::Test);
+    let correct = with_address(NetworkType::Test, None);
     assert_eq!(build_plan(&correct), build_plan(&pczt));
     apply_device_signatures(correct, &DeviceSignatures::default()).expect("signer accepts address");
 
-    let wrong = with_address(NetworkType::Main);
+    let wrong = with_address(NetworkType::Main, None);
     assert_eq!(
         preflight(&wrong, caps(), &fixture.params(None)),
         Err(SessionError::Validation(vec![LedgerViolation::Plan(
@@ -7870,6 +7873,202 @@ fn transparent_user_addresses_are_checked_before_signing() {
             }
         )]))
     );
+
+    // The diagnostic must never contain the supplied address, even when it
+    // is arbitrary caller-controlled text.
+    const MARKER: &str = "untrusted user_address contents";
+    const LONG_INPUT_REPEATS: usize = 1024;
+    let malformed = with_address(NetworkType::Test, Some(MARKER.repeat(LONG_INPUT_REPEATS)));
+    let refusal = preflight(&malformed, caps(), &fixture.params(None)).unwrap_err();
+    assert_eq!(
+        refusal,
+        SessionError::Validation(vec![LedgerViolation::Plan(PlanError::UserAddressRefused {
+            section: Section::TransparentOutput,
+            index: 0,
+            reason: UserAddressRefusal::NotAnAddress,
+        })])
+    );
+    assert!(!format!("{refusal:?} {refusal}").contains(MARKER));
+}
+
+#[test]
+fn transparent_unified_address_display_follows_effective_bounds() {
+    /// A version above the supported pin and one between known releases.
+    const FUTURE_VERSION: (u8, u8, u8) = (3, 12, 1);
+    const HISTORICAL_GAP: (u8, u8, u8) = (3, 10, 1);
+    let fixture = fixture_v5_transparent_only();
+    let pczt = Updater::new(fixture.pczt())
+        .expect("valid PCZT")
+        .update_transparent_with(|mut updater| {
+            let paid = TransparentAddress::from_script_pubkey(
+                updater.bundle().outputs()[0].script_pubkey(),
+            )
+            .expect("a standard transparent output");
+            let paid = match paid {
+                TransparentAddress::PublicKeyHash(hash) => unified::Receiver::P2pkh(hash),
+                TransparentAddress::ScriptHash(hash) => unified::Receiver::P2sh(hash),
+            };
+            let orchard = orchard_keys().1.address_at(0u32, Scope::External);
+            let address = unified::Address::try_from_items(
+                unified::Revision::R0,
+                vec![
+                    Uitem::Data(paid),
+                    Uitem::Data(unified::Receiver::Orchard(orchard.to_raw_address_bytes())),
+                ],
+            )
+            .expect("representable address")
+            .encode(&NetworkType::Test);
+            updater.update_output_with(0, |mut output| {
+                output.set_user_address(address);
+                Ok(())
+            })
+        })
+        .expect("output update")
+        .finish();
+
+    let uses_unified_address = |plan: &pczt_ledger::plan::Plan| {
+        plan.stream().to_apdus().unwrap().iter().any(|apdu| {
+            apdu.ins() == Ins::PcztTransparentOutput as u8
+                && apdu.data().starts_with(&[0, OUTPUT_EXTENSION_USER_ADDRESS])
+        })
+    };
+    assert!(!uses_unified_address(&build_plan(&pczt).unwrap()));
+    assert!(!uses_unified_address(
+        &validate_for_ledger(&pczt, &DeviceBounds::V3_12_0).unwrap()
+    ));
+
+    let caps_at = |(major, minor, patch)| DeviceCaps::from_version(major, minor, patch);
+    let params = fixture.params(None);
+    let older = preflight(&pczt, caps_at(MIN_VERSION_SPLIT_CHANGE), &params).unwrap();
+    let first = preflight(&pczt, caps_at(MIN_VERSION_USER_ADDRESS), &params).unwrap();
+    assert!(!uses_unified_address(&older));
+    assert!(uses_unified_address(&first));
+    let older_bounds = caps_at(MIN_VERSION_SPLIT_CHANGE).bounds().unwrap();
+    let supported_bounds = caps_at(MIN_VERSION_USER_ADDRESS).bounds().unwrap();
+    assert_eq!(validate_records(first.stream(), &supported_bounds), Ok(()));
+    assert_eq!(validate_plan(&first, &supported_bounds), Ok(()));
+    let refusal = LimitViolation::OutputExtensionUnsupportedByBounds {
+        section: Section::TransparentOutput,
+        index: 0,
+        tag: OUTPUT_EXTENSION_USER_ADDRESS,
+    };
+    for bounds in [older_bounds, DeviceBounds::MOST_RESTRICTIVE] {
+        assert_eq!(
+            validate_records(first.stream(), &bounds),
+            Err(vec![refusal.clone()])
+        );
+        assert_eq!(validate_plan(&first, &bounds), Err(vec![refusal.clone()]));
+    }
+    let change = preflight(
+        &pczt,
+        caps_at(MIN_VERSION_USER_ADDRESS),
+        &fixture.params(fixture.change_info()),
+    )
+    .unwrap();
+    assert!(!uses_unified_address(&change));
+    assert!(
+        validate_against_caps(first.stream(), &caps_at(MIN_VERSION_SPLIT_CHANGE))
+            .unwrap_err()
+            .contains(&LimitViolation::OutputExtensionUnsupported {
+                section: Section::TransparentOutput,
+                index: 0,
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                version: MIN_VERSION_SPLIT_CHANGE,
+            })
+    );
+
+    let permissive = params
+        .clone()
+        .with_unknown_version_bounds(Some(DeviceBounds::V3_12_0));
+    let restrictive = params.with_unknown_version_bounds(Some(DeviceBounds::MOST_RESTRICTIVE));
+    let future = preflight(&pczt, caps_at(FUTURE_VERSION), &permissive).unwrap();
+    assert!(uses_unified_address(&future));
+    let future = preflight(&pczt, caps_at(FUTURE_VERSION), &restrictive).unwrap();
+    assert!(!uses_unified_address(&future));
+    let historical_gap = preflight(&pczt, caps_at(HISTORICAL_GAP), &permissive).unwrap();
+    assert!(!uses_unified_address(&historical_gap));
+}
+
+#[test]
+fn shielded_unified_address_display_requires_proven_non_change() {
+    let (major, minor, patch) = MIN_VERSION_USER_ADDRESS;
+    let supported = DeviceCaps::from_version(major, minor, patch);
+    let supported_bounds = supported.bounds().unwrap();
+    let (major, minor, patch) = MIN_VERSION_SPLIT_CHANGE;
+    let older = DeviceCaps::from_version(major, minor, patch);
+    let older_bounds = older.bounds().unwrap();
+    for (fixture, section) in [
+        (fixture_v5_orchard_spend(), Section::Orchard),
+        (fixture_v6_ironwood_with_change(), Section::Ironwood),
+    ] {
+        let update = |mut updater: orchard::pczt::Updater<'_>| {
+            for index in 0..updater.bundle().actions().len() {
+                let output = updater.bundle().actions()[index].output();
+                if output.value() == &Some(NoteValue::ZERO) {
+                    continue;
+                }
+                let paid = output.recipient().unwrap();
+                let address = Receiver::Orchard(paid)
+                    .to_zcash_address_revision(NetworkType::Test, unified::Revision::R0)
+                    .encode();
+                updater.update_action_with(index, |mut action| {
+                    action.set_output_user_address(address);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        };
+        let updater = Updater::new(fixture.pczt()).expect("valid PCZT");
+        let pczt = match section {
+            Section::Orchard => updater.update_orchard_with(update),
+            Section::Ironwood => updater.update_ironwood_with(update),
+            _ => unreachable!("shielded fixture"),
+        }
+        .unwrap()
+        .finish();
+        let plan = preflight(&pczt, supported, &fixture.params(fixture.change_info())).unwrap();
+        let records = |plan: &pczt_ledger::plan::Plan| {
+            match section {
+                Section::Orchard => plan.stream().orchard_actions(),
+                Section::Ironwood => plan.stream().ironwood_actions().unwrap(),
+                _ => unreachable!("shielded fixture"),
+            }
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                matches!(record.extension(), Some(OutputExtension::UserAddress(_))).then_some(index)
+            })
+            .collect::<Vec<_>>()
+        };
+        assert!(records(&plan).is_empty());
+        let account_keys = AccountViewingKeys::from_orchard_fvk(orchard_keys().1);
+        let params = fixture.params_with_keys(fixture.change_info(), account_keys);
+        let plan = preflight(&pczt, supported, &params).unwrap();
+        let indexes = records(&plan);
+        assert_eq!(indexes.len(), 1);
+        let index = indexes[0];
+        let refusal = LimitViolation::OutputExtensionUnsupportedByBounds {
+            section,
+            index,
+            tag: OUTPUT_EXTENSION_USER_ADDRESS,
+        };
+        assert_eq!(validate_records(plan.stream(), &supported_bounds), Ok(()));
+        assert_eq!(validate_plan(&plan, &supported_bounds), Ok(()));
+        assert_eq!(
+            validate_records(plan.stream(), &older_bounds),
+            Err(vec![refusal.clone()])
+        );
+        assert_eq!(validate_plan(&plan, &older_bounds), Err(vec![refusal]));
+        assert_eq!(
+            validate_against_caps(plan.stream(), &older),
+            Err(vec![LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                version: MIN_VERSION_SPLIT_CHANGE,
+            }])
+        );
+    }
 }
 
 #[test]
@@ -7908,6 +8107,17 @@ fn shielded_user_addresses_are_checked_without_selecting_an_extension() {
     };
     let correct = with_address(true);
     assert_eq!(build_plan(&correct), build_plan(&pczt));
+    let keys = AccountViewingKeys::from_orchard_fvk(orchard_keys().1);
+    let (major, minor, patch) = FIRMWARE_PIN;
+    let supported = preflight(
+        &correct,
+        DeviceCaps::from_version(major, minor, patch),
+        &fixture.params_with_keys(None, keys),
+    )
+    .unwrap();
+    assert!(supported.stream().orchard_actions()[index]
+        .extension()
+        .is_none());
     let signed = apply_device_signatures(correct.clone(), &DeviceSignatures::default())
         .expect("signer accepts R2");
     assert_eq!(

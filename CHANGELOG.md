@@ -22,6 +22,10 @@ and this library adheres to Rust's notion of
 - `limits::DeviceBounds::retained_shielded_outputs`.
 - `limits::LimitViolation::{TooManyTransparentChangeOutputs, MixedTransparentAndShieldedChange,
   TooManyRetainedShieldedOutputs, TooManyRevealedChangeOutputs}`.
+- `apdu::encode::{OutputExtension, UserAddress, OUTPUT_EXTENSION_USER_ADDRESS}`,
+  `apdu::encode::ShieldedActionRecord::extension`,
+  and `limits::LimitViolation::{OutputExtensionUnsupported, OutputExtensionUnsupportedByBounds}`.
+- `plan::PlanError::ShapedOutputCountChanged`.
 
 ### Changed
 
@@ -72,6 +76,10 @@ and this library adheres to Rust's notion of
   `limits::DeviceBounds::change_outputs` returns the upper bound of six for
   split-change profiles; the displayed and retained budgets determine how
   much of that bound is available in a given transaction.
+- From app v3.11.0, eligible payments can show the PCZT's original Unified
+  Address instead of the paid receiver. Unsupported firmware or address formats
+  and shielded outputs without a confirmed review classification retain the
+  legacy display.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

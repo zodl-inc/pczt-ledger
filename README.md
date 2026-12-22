@@ -53,6 +53,12 @@ The wallet owns transaction construction, proving, and broadcast.
   are rejected before any command is sent. For supported transactions,
   preflight checks that every supplied `user_address` identifies the receiver
   actually paid on the transaction's network.
+- **Recipient addresses on the device.** With app v3.11.0 or later, a
+  transparent payment or a shielded payment confirmed by the account's
+  viewing keys can display its original Unified Address. The app must be
+  able to reconstruct the complete Revision 0 address. If it cannot, or
+  the effective firmware profile does not support the extension, the app
+  uses its standard receiver display.
 - **Shielded outputs the device can open.** The app reviews a shielded output
   only by decrypting it: change under the account's internal IVK, anything
   else under the account's external OVK. A Ledger account's transactions must

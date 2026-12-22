@@ -39,7 +39,7 @@ use zcash_primitives::transaction::TxVersion;
 use zcash_protocol::consensus::{BranchId, NetworkType};
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
+    BundleTrailerRecord, OutputExtension, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
     TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD, PCZT_VERSION_V5,
     PCZT_VERSION_V6, SIGHASH_ALL,
 };
@@ -142,6 +142,7 @@ pub(crate) struct DeviceRules {
     latest_branch: BranchCeiling,
     shielded_output_policy: ShieldedOutputPolicy,
     pub(crate) change: ChangeRule,
+    output_extension_support: OutputExtensionSupport,
 }
 
 /// The device's change and shielded-output retention limits.
@@ -158,6 +159,35 @@ impl ChangeRule {
         match self {
             Self::Shared { max } => max,
             Self::Split { transparent, .. } => transparent,
+        }
+    }
+}
+
+/// The output extensions a firmware profile can carry, ordered by inclusion.
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+pub(crate) enum OutputExtensionSupport {
+    /// No extensions.
+    None,
+    /// A destination-account declaration on a shielded output.
+    DestinationAccount,
+    /// Either extension, but not both on the same output.
+    Separate,
+    /// Both extensions may accompany the same shielded output.
+    Combined,
+}
+
+impl OutputExtensionSupport {
+    pub(crate) const fn supports_destination_account(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) const fn supports_user_address(self) -> bool {
+        matches!(self, Self::Separate | Self::Combined)
+    }
+
+    fn supports(self, extension: &OutputExtension) -> bool {
+        match extension {
+            OutputExtension::UserAddress(_) => self.supports_user_address(),
         }
     }
 }
@@ -193,6 +223,11 @@ impl DeviceBounds {
     /// How the app recognizes undeclared shielded outputs.
     pub(crate) const fn shielded_output_policy(&self) -> ShieldedOutputPolicy {
         self.rules.shielded_output_policy
+    }
+
+    /// Which output extensions this profile permits.
+    pub(crate) const fn output_extension_support(&self) -> OutputExtensionSupport {
+        self.rules.output_extension_support
     }
 
     /// `MAX_PCZT_TRANSPARENT_INPUTS_NUMBER`.
@@ -312,6 +347,7 @@ impl DeviceBounds {
             change: ChangeRule::Shared {
                 max: MAX_CHANGE_OUTPUTS,
             },
+            output_extension_support: OutputExtensionSupport::None,
         },
     };
 
@@ -358,7 +394,7 @@ impl DeviceBounds {
         ..Self::V3_9_3
     };
 
-    /// Standard-stream profile for v3.10.0 and v3.11.0.
+    /// The v3.10.0 profile.
     const NU7: DeviceBounds = DeviceBounds {
         rules: DeviceRules {
             latest_branch: BranchCeiling::Nu7,
@@ -366,24 +402,35 @@ impl DeviceBounds {
                 transparent: MAX_CHANGE_OUTPUTS,
                 retained: MAX_RETAINED_SHIELDED_OUTPUTS,
             },
+            output_extension_support: OutputExtensionSupport::DestinationAccount,
             ..Self::V3_9_4.rules
         },
         ..Self::V3_9_4
+    };
+
+    /// v3.11.0 introduces the user-address extension (`parse_user_address_receivers`).
+    const V3_11_0: DeviceBounds = DeviceBounds {
+        rules: DeviceRules {
+            output_extension_support: OutputExtensionSupport::Separate,
+            ..Self::NU7.rules
+        },
+        ..Self::NU7
     };
 
     /// Standard-stream profile for v3.11.1, v3.11.2 and v3.11.3.
     const AUTHENTICATED_NU7: DeviceBounds = DeviceBounds {
         rules: DeviceRules {
             shielded_output_policy: ShieldedOutputPolicy::AuthenticatedChange,
-            ..Self::NU7.rules
+            ..Self::V3_11_0.rules
         },
-        ..Self::NU7
+        ..Self::V3_11_0
     };
 
     /// Standard-stream bounds for v3.12.0 (`3cabb654`).
     pub const V3_12_0: DeviceBounds = DeviceBounds {
         rules: DeviceRules {
             latest_branch: BranchCeiling::Nu8,
+            output_extension_support: OutputExtensionSupport::Combined,
             ..Self::AUTHENTICATED_NU7.rules
         },
         ..Self::AUTHENTICATED_NU7
@@ -441,19 +488,22 @@ impl DeviceBounds {
             MIN_VERSION_IRONWOOD => Some(Self::V3_9_2),
             MIN_VERSION_RAISED_BOUNDS => Some(Self::V3_9_3),
             MIN_VERSION_MEMO_HASH_FIX => Some(Self::V3_9_4),
-            MIN_VERSION_NU7 | MIN_VERSION_USER_ADDRESS => Some(Self::NU7),
+            MIN_VERSION_NU7 => Some(Self::NU7),
+            MIN_VERSION_USER_ADDRESS => Some(Self::V3_11_0),
             MIN_VERSION_AUTHENTICATED_REVIEW | V3_11_2 | V3_11_3 => Some(Self::AUTHENTICATED_NU7),
             MIN_VERSION_NU8 => Some(Self::V3_12_0),
             _ => None,
         }
     }
 
-    /// Intersects caller-selected fallback bounds with historical introductions.
-    pub(crate) fn for_unknown_version(self, version: (u8, u8, u8)) -> Self {
-        let introduced = if version >= MIN_VERSION_NU8 {
+    /// The latest known profile at or below the reported version.
+    fn historical_profile(version: (u8, u8, u8)) -> Self {
+        if version >= MIN_VERSION_NU8 {
             Self::V3_12_0
         } else if version >= MIN_VERSION_AUTHENTICATED_REVIEW {
             Self::AUTHENTICATED_NU7
+        } else if version >= MIN_VERSION_USER_ADDRESS {
+            Self::V3_11_0
         } else if version >= MIN_VERSION_NU7 {
             Self::NU7
         } else if version >= MIN_VERSION_MEMO_HASH_FIX {
@@ -464,7 +514,12 @@ impl DeviceBounds {
             Self::V3_9_2
         } else {
             Self::V3_6_0
-        };
+        }
+    }
+
+    /// Intersects caller-selected fallback bounds with historical introductions.
+    pub(crate) fn for_unknown_version(self, version: (u8, u8, u8)) -> Self {
+        let introduced = Self::historical_profile(version);
         let transparent = self
             .rules
             .change
@@ -495,6 +550,9 @@ impl DeviceBounds {
                 // records, independently of the caller's resource limits.
                 shielded_output_policy: introduced.rules.shielded_output_policy,
                 change,
+                output_extension_support: self
+                    .output_extension_support()
+                    .min(introduced.output_extension_support()),
             },
             ..self
         }
@@ -692,8 +750,7 @@ pub struct DeviceCaps {
     /// Whether `PCZT_IRONWOOD_ACTION` / `PCZT_SIGN_IRONWOOD` are available,
     /// i.e. whether a V6 transaction can be signed at all.
     pub(crate) ironwood: bool,
-    account_extension: bool,
-    user_address_extension: bool,
+    output_extension_support: OutputExtensionSupport,
 }
 
 impl DeviceCaps {
@@ -704,8 +761,8 @@ impl DeviceCaps {
             version: v,
             pczt: v >= MIN_VERSION_PCZT,
             ironwood: v >= MIN_VERSION_IRONWOOD,
-            account_extension: v >= MIN_VERSION_SPLIT_CHANGE,
-            user_address_extension: v >= MIN_VERSION_USER_ADDRESS,
+            output_extension_support: DeviceBounds::historical_profile(v)
+                .output_extension_support(),
         }
     }
 
@@ -731,16 +788,15 @@ impl DeviceCaps {
     /// Per-output use of the extension depends on the effective
     /// [`DeviceBounds`] and the output's classification.
     pub const fn account_extension(&self) -> bool {
-        self.account_extension
+        self.output_extension_support.supports_destination_account()
     }
 
     /// Whether this firmware version is at or beyond the introduction of
     /// the user address output extension (tag `0x02`).
     ///
-    /// This is a device capability; the standard stream does not send the
-    /// extension.
+    /// The stream selects the extension using the effective [`DeviceBounds`].
     pub const fn user_address_extension(&self) -> bool {
-        self.user_address_extension
+        self.output_extension_support.supports_user_address()
     }
 
     /// The record bounds this app version enforces, or `None` for a version
@@ -952,6 +1008,26 @@ pub enum LimitViolation {
         version: (u8, u8, u8),
         /// The version that first supports them.
         required: (u8, u8, u8),
+    },
+    /// An output extension is absent from the connected app's protocol.
+    OutputExtensionUnsupported {
+        /// Which output bundle.
+        section: Section,
+        /// Index of the output or action.
+        index: usize,
+        /// The wire tag of the extension.
+        tag: u8,
+        /// The version reported by the device.
+        version: (u8, u8, u8),
+    },
+    /// The selected device bounds do not permit an output extension.
+    OutputExtensionUnsupportedByBounds {
+        /// Which output bundle.
+        section: Section,
+        /// Index of the output or action.
+        index: usize,
+        /// The wire tag of the extension.
+        tag: u8,
     },
     /// More shielded outputs would reach the device's review screen than the
     /// `MAX_PCZT_SHIELDED_DISPLAYED_OUTPUTS_NUMBER` budget allows.
@@ -1353,6 +1429,25 @@ impl core::fmt::Display for LimitViolation {
                 "the connected app is v{}.{}.{}, and the PCZT instructions first appear in \
                  v{}.{}.{}",
                 version.0, version.1, version.2, required.0, required.1, required.2,
+            ),
+            LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag,
+                version: (major, minor, patch),
+            } => write!(
+                f,
+                "{section} {index} uses output extension {tag:#04x}, unsupported by app \
+                 v{major}.{minor}.{patch}"
+            ),
+            LimitViolation::OutputExtensionUnsupportedByBounds {
+                section,
+                index,
+                tag,
+            } => write!(
+                f,
+                "{section} {index} uses output extension {tag:#04x}, which the selected \
+                 device bounds do not permit"
             ),
             LimitViolation::TooManyDisplayedShieldedOutputs {
                 got,
@@ -1815,6 +1910,8 @@ fn orchard_pool_closed_to_deposits(branch: BranchId) -> bool {
 /// bounds, record shapes and derivations, header version and branch
 /// compatibility, trailer presence and balance consistency, a negative fee,
 /// and Orchard deposits under branches that close that pool.
+/// An extension the bounds do not permit
+/// yields [`LimitViolation::OutputExtensionUnsupportedByBounds`].
 pub fn validate_records(
     plan: &StreamPlan,
     bounds: &DeviceBounds,
@@ -1998,6 +2095,16 @@ fn validate_record_shapes(
         out.push(LimitViolation::NegativeFee);
     }
 
+    out.extend(
+        unsupported_output_extensions(plan, bounds.output_extension_support()).map(
+            |(section, index, tag)| LimitViolation::OutputExtensionUnsupportedByBounds {
+                section,
+                index,
+                tag,
+            },
+        ),
+    );
+
     if out.is_empty() {
         Ok(())
     } else {
@@ -2011,7 +2118,8 @@ fn validate_record_shapes(
 ///
 /// `Err` with [`LimitViolation::PcztUnsupported`] when the app predates the
 /// PCZT protocol, and [`LimitViolation::IronwoodUnsupported`] for a V6 plan on
-/// an app without the Ironwood pool.
+/// an app without the Ironwood pool. An extension the app does not support
+/// yields [`LimitViolation::OutputExtensionUnsupported`].
 pub fn validate_against_caps(
     plan: &StreamPlan,
     caps: &DeviceCaps,
@@ -2029,11 +2137,60 @@ pub fn validate_against_caps(
             required: MIN_VERSION_IRONWOOD,
         });
     }
+    let support = DeviceBounds::historical_profile(caps.version).output_extension_support();
+    out.extend(
+        unsupported_output_extensions(plan, support).map(|(section, index, tag)| {
+            LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag,
+                version: caps.version,
+            }
+        }),
+    );
     if out.is_empty() {
         Ok(())
     } else {
         Err(out)
     }
+}
+
+fn unsupported_output_extensions(
+    plan: &StreamPlan,
+    support: OutputExtensionSupport,
+) -> impl Iterator<Item = (Section, usize, u8)> + '_ {
+    let transparent =
+        plan.transparent_outputs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| {
+                output
+                    .extension()
+                    .map(|extension| (Section::TransparentOutput, index, extension))
+            });
+    let shielded = [
+        (Section::Orchard, plan.orchard_actions()),
+        (
+            Section::Ironwood,
+            plan.ironwood_actions().unwrap_or_default(),
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(section, actions)| {
+        actions
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, action)| {
+                action
+                    .extension()
+                    .map(|extension| (section, index, extension))
+            })
+    });
+    transparent
+        .chain(shielded)
+        .filter_map(move |(section, index, extension)| {
+            (!support.supports(extension)).then_some((section, index, extension.tag()))
+        })
 }
 
 #[cfg(test)]

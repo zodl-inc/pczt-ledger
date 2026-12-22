@@ -1,5 +1,5 @@
 //! Wire-record encoders, one per `PCZT_*` record in `docs/PCZT_APDU.md`
-//! (`LedgerHQ/app-zcash` @ `22dc385`).
+//! (`LedgerHQ/app-zcash` @ `3cabb654`).
 //!
 //! These take *plain* records of raw fields. Nothing here parses a PCZT: the
 //! session layer maps `pczt`-crate types (via the Verifier role) into the
@@ -25,13 +25,15 @@
 //! published `rk` back to the account's `ak`; `rcv`, which opens the value
 //! commitment; and both `rseed`s, which open the note commitments. It is
 //! wiped when dropped, its `Debug` form redacts those fields along with the
-//! two addresses, and the `*_apdus` builders wipe the intermediate group
-//! buffers they encode from. The `*_groups` builders hand their buffers to the
-//! caller, who owns the wiping from there.
+//! two addresses. User-address extensions are also redacted and wiped. The
+//! `*_apdus` builders wipe the intermediate group buffers they encode from;
+//! the caller owns any buffers returned by the `*_groups` builders.
 
 use alloc::{vec, vec::Vec};
 
+use zcash_address::unified::{Address, Container, Receiver, Revision, Uitem};
 use zcash_encoding::CompactSize;
+use zcash_transparent::address::{Script, TransparentAddress};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{chunk_command, p1, p2, Apdu, Finish, Ins};
@@ -62,6 +64,108 @@ pub const PCZT_VERSION_V6: u32 = 2;
 /// `NOTE_VERSION_IRONWOOD` — the only `notePlaintextVersion` the Ironwood pool
 /// accepts.
 pub const NOTE_VERSION_IRONWOOD: u8 = 0x03;
+
+/// Output extension tag for the recipient's Unified Address.
+///
+/// `PCZT_OUTPUT_EXTENSION_USER_ADDRESS` in the firmware's `parse_output_extensions`.
+pub const OUTPUT_EXTENSION_USER_ADDRESS: u8 = 0x02;
+/// Bytes for the tag and length that precede an output extension's value.
+const OUTPUT_EXTENSION_HEADER_SIZE: usize = 2;
+/// Receiver typecodes accepted by `parse_user_address_receivers`.
+const UA_P2PKH: u8 = 0x00;
+const UA_P2SH: u8 = 0x01;
+const UA_SAPLING: u8 = 0x02;
+const UA_ORCHARD: u8 = 0x03;
+/// At most two 43-byte receivers, each preceded by its one-byte typecode.
+const MAX_USER_ADDRESS_VALUE_SIZE: usize = 2 * (1 + ORCHARD_RAW_ADDRESS_SIZE);
+/// Size of shielded output metadata before the optional version and extensions.
+const SHIELDED_OUTPUT_METADATA_SIZE: usize = ORCHARD_RAW_ADDRESS_SIZE + 8 + 32 + 32;
+
+// The largest metadata packet is Ironwood's, including its version byte.
+const _: () = assert!(
+    SHIELDED_OUTPUT_METADATA_SIZE + 1 + OUTPUT_EXTENSION_HEADER_SIZE + MAX_USER_ADDRESS_VALUE_SIZE
+        <= super::MAX_APDU_DATA
+);
+
+/// A [ZIP 316](https://zips.z.cash/zip-0316) Revision 0 Unified Address
+/// representable by the firmware's user-address extension.
+///
+/// The paid receiver is supplied by the output itself; this holds the other
+/// receivers in wire order. Its bytes are redacted in `Debug` and wiped on drop.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct UserAddress(Vec<u8>);
+
+impl core::fmt::Debug for UserAddress {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("UserAddress").field(&REDACTED).finish()
+    }
+}
+
+impl UserAddress {
+    /// Mirrors `parse_user_address_receivers`. ZIP 316 already guarantees
+    /// canonical typecode order, uniqueness and at most one transparent receiver.
+    fn from_unified(address: &Address, paid: &Receiver) -> Option<Self> {
+        if address.revision() != Revision::R0 {
+            return None;
+        }
+
+        let mut value = Self(Vec::with_capacity(MAX_USER_ADDRESS_VALUE_SIZE));
+        let mut found_paid = false;
+        let shielded = matches!(paid, Receiver::Orchard(_));
+        for item in address.items_as_parsed() {
+            let Uitem::Data(receiver) = item else {
+                return None;
+            };
+            if receiver == paid {
+                found_paid = true;
+                continue;
+            }
+            let (typecode, bytes): (_, &[u8]) = match receiver {
+                Receiver::P2pkh(bytes) if shielded => (UA_P2PKH, bytes),
+                Receiver::P2sh(bytes) if shielded => (UA_P2SH, bytes),
+                Receiver::Sapling(bytes) => (UA_SAPLING, bytes),
+                Receiver::Orchard(bytes) if !shielded => (UA_ORCHARD, bytes),
+                _ => return None,
+            };
+            value.0.push(typecode);
+            value.0.extend_from_slice(bytes);
+        }
+        (found_paid && (shielded || !value.0.is_empty())).then_some(value)
+    }
+}
+
+/// A typed metadata extension attached to an output record.
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize)]
+pub enum OutputExtension {
+    /// Display the recipient's original Unified Address on the device.
+    UserAddress(UserAddress),
+}
+
+impl OutputExtension {
+    pub(crate) const fn tag(&self) -> u8 {
+        match self {
+            Self::UserAddress(_) => OUTPUT_EXTENSION_USER_ADDRESS,
+        }
+    }
+
+    fn encoded_size(&self) -> usize {
+        OUTPUT_EXTENSION_HEADER_SIZE
+            + match self {
+                Self::UserAddress(address) => address.0.len(),
+            }
+    }
+
+    /// Appends one `tag · length · value` entry to the current APDU group.
+    fn write(&self, group: &mut Vec<u8>) {
+        group.push(self.tag());
+        match self {
+            Self::UserAddress(address) => {
+                group.push(address.0.len() as u8);
+                group.extend_from_slice(&address.0);
+            }
+        }
+    }
+}
 
 /// The transaction format a PCZT describes, which fixes the PCZT wire-format
 /// revision the device requires and which bundle command carries the FINISHED
@@ -105,6 +209,11 @@ pub enum EncodeError {
     ///
     /// Refused here so the APDU is never built.
     OrchardAddressCannotBeDisplayed,
+    /// A shielded output extension was paired with the wrong pool's note prefix.
+    OutputExtensionNoteVersion {
+        /// The pool command requested for the record.
+        pool: ShieldedPool,
+    },
 }
 
 impl core::fmt::Display for EncodeError {
@@ -124,6 +233,9 @@ impl core::fmt::Display for EncodeError {
                 "a raw Orchard receiver has no screen to show: GET_SHIELD_ADDR P2 0x01 \
                  accepts P1 0x00 only"
             ),
+            EncodeError::OutputExtensionNoteVersion { pool } => {
+                write!(f, "invalid {pool:?} note version before output extension")
+            }
         }
     }
 }
@@ -545,6 +657,7 @@ pub struct TransparentOutputRecord {
     /// Optional `bip32_derivation`; `Some` marks the output as change, and the
     /// device then verifies the pubkey against its own derivation.
     pub(crate) derivation: Option<TransparentDerivation>,
+    extension: Option<OutputExtension>,
 }
 
 impl core::fmt::Debug for TransparentOutputRecord {
@@ -553,6 +666,7 @@ impl core::fmt::Debug for TransparentOutputRecord {
             .field("value", &self.value)
             .field("script_pubkey", &Redacted(self.script_pubkey.len()))
             .field("derivation", &self.derivation)
+            .field("extension", &self.extension)
             .finish()
     }
 }
@@ -568,7 +682,42 @@ impl TransparentOutputRecord {
             value,
             script_pubkey,
             derivation,
+            extension: None,
         }
+    }
+
+    /// Adds a representable address if it pays this non-change output.
+    pub(crate) fn with_user_address(mut self, address: &Address, paid: TransparentAddress) -> Self {
+        if self.derivation.is_none() && self.value != 0 {
+            let Script(script) = Script::from(paid.script());
+            let script = Zeroizing::new(script.0);
+            if *script == self.script_pubkey {
+                let paid = match paid {
+                    TransparentAddress::PublicKeyHash(bytes) => Receiver::P2pkh(bytes),
+                    TransparentAddress::ScriptHash(bytes) => Receiver::P2sh(bytes),
+                };
+                self.extension =
+                    UserAddress::from_unified(address, &paid).map(OutputExtension::UserAddress);
+            }
+        }
+        self
+    }
+
+    pub(crate) fn extension(&self) -> Option<&OutputExtension> {
+        self.extension.as_ref()
+    }
+
+    /// Reuses the extension of the same output before shaping, unless shaping
+    /// marked it as change.
+    pub(crate) fn with_previous_extension(mut self, previous: Option<&OutputExtension>) -> Self {
+        if self.derivation.is_none() {
+            self.extension = previous.cloned();
+        }
+        self
+    }
+
+    pub(crate) fn take_extension(&mut self) -> Option<OutputExtension> {
+        self.extension.take()
     }
 
     /// The value in zatoshis.
@@ -658,6 +807,9 @@ pub fn transparent_input_groups(
 
 /// Packet groups for the whole `PCZT_TRANSPARENT_OUTPUT` command.
 ///
+/// A user-address extension, if present, shares the group with the empty
+/// `bip32_derivation` count (`parse_transparent_output_bip32_derivation`).
+///
 /// # Errors
 ///
 /// [`EncodeError::PathTooLong`] for a change derivation path longer than
@@ -665,7 +817,7 @@ pub fn transparent_input_groups(
 pub fn transparent_output_groups(
     outputs: &[TransparentOutputRecord],
 ) -> Result<Vec<Vec<u8>>, EncodeError> {
-    let mut groups = Vec::new();
+    let mut groups = Zeroizing::new(Vec::new());
 
     let mut count = Vec::new();
     write_compact_size(&mut count, outputs.len());
@@ -678,7 +830,12 @@ pub fn transparent_output_groups(
         groups.push(script_group(&output.script_pubkey));
 
         // bip32_derivation packet: CompactSize count 0 or 1, then the entry.
-        let mut deriv = Vec::new();
+        let mut deriv = match &output.derivation {
+            None => {
+                Vec::with_capacity(1 + output.extension().map_or(0, OutputExtension::encoded_size))
+            }
+            Some(_) => Vec::new(),
+        };
         match &output.derivation {
             None => write_compact_size(&mut deriv, 0),
             Some(d) => {
@@ -686,10 +843,13 @@ pub fn transparent_output_groups(
                 d.write_entry(&mut deriv)?;
             }
         }
+        if let Some(extension) = output.extension() {
+            extension.write(&mut deriv);
+        }
         groups.push(deriv);
     }
 
-    Ok(groups)
+    Ok(core::mem::take(&mut *groups))
 }
 
 /// The `PCZT_TRANSPARENT_INPUT` APDUs. P2 is always `P2_PCZT_CONTINUE`:
@@ -778,7 +938,7 @@ impl Zip32Derivation {
 ///
 /// `docs/PCZT_APDU.md#pczt_orchard_action`; the Ironwood per-action layout is
 /// declared identical ("the same packet types in the same order") apart from
-/// the optional trailing `notePlaintextVersion`.
+/// the optional `notePlaintextVersion` before any metadata extension.
 ///
 /// Wiped on drop, and `Debug` redacts `alpha`, `rcv`, both `rseed`s and both
 /// addresses; see the module docs.
@@ -826,14 +986,11 @@ pub struct ShieldedActionRecord {
     /// `rcv [u8; 32]`. The device rejects the 83-byte metadata packet that
     /// omits it (`"Missing PCZT orchard rcv"`).
     pub(crate) rcv: [u8; 32],
-    /// Ironwood only: the optional trailing `notePlaintextVersion` byte, which
-    /// makes the output-metadata packet 116 bytes instead of 115. It must be
-    /// [`NOTE_VERSION_IRONWOOD`] (`0x03`); the 115-byte form means the same
-    /// thing, since the parser's per-action reset leaves the field at `0x03`.
-    ///
-    /// Must be `None` for an Orchard action: `parse_orchard_output_metadata`
-    /// accepts only the 115-byte packet.
+    /// Ironwood only: the `notePlaintextVersion` byte, required before any
+    /// extension. When there is no extension, omitting the byte implies
+    /// [`NOTE_VERSION_IRONWOOD`] (`0x03`).
     pub(crate) note_plaintext_version: Option<u8>,
+    pub(crate) extension: Option<OutputExtension>,
 }
 
 impl core::fmt::Debug for ShieldedActionRecord {
@@ -863,11 +1020,42 @@ impl core::fmt::Debug for ShieldedActionRecord {
             .field("rseed", &REDACTED)
             .field("rcv", &REDACTED)
             .field("note_plaintext_version", &self.note_plaintext_version)
+            .field("extension", &self.extension)
             .finish()
     }
 }
 
 impl ShieldedActionRecord {
+    /// Adds a representable address if it pays this confirmed displayed output.
+    ///
+    /// The caller has already opened the output with the outgoing viewing key
+    /// after ruling out change with the incoming viewing key.
+    pub(crate) fn with_user_address(mut self, pool: ShieldedPool, address: &Address) -> Self {
+        if let Some(address) =
+            UserAddress::from_unified(address, &Receiver::Orchard(self.recipient))
+        {
+            self.note_plaintext_version = match pool {
+                ShieldedPool::Orchard => None,
+                ShieldedPool::Ironwood => Some(NOTE_VERSION_IRONWOOD),
+            };
+            self.extension = Some(OutputExtension::UserAddress(address));
+        }
+        self
+    }
+
+    fn check_extension_note_version(&self, pool: ShieldedPool) -> Result<(), EncodeError> {
+        match (pool, self.note_plaintext_version) {
+            (ShieldedPool::Orchard, None)
+            | (ShieldedPool::Ironwood, Some(NOTE_VERSION_IRONWOOD)) => Ok(()),
+            _ => Err(EncodeError::OutputExtensionNoteVersion { pool }),
+        }
+    }
+
+    /// The extension sent with the output metadata, if any.
+    pub fn extension(&self) -> Option<&OutputExtension> {
+        self.extension.as_ref()
+    }
+
     /// `cv_net`, the action's value commitment.
     pub fn cv_net(&self) -> &[u8; 32] {
         &self.cv_net
@@ -1089,15 +1277,22 @@ pub fn shielded_action_groups(
         out_ct.extend_from_slice(&a.out_ciphertext);
         groups.push(out_ct);
 
-        // 2f. Output metadata — 115 bytes, or 116 with the Ironwood
-        //     notePlaintextVersion byte.
-        let mut meta = Vec::with_capacity(116);
+        // 2f. Output metadata, including the Ironwood note version (if
+        //     present) and the extension, all in the same packet.
+        let mut meta = Vec::with_capacity(
+            SHIELDED_OUTPUT_METADATA_SIZE
+                + usize::from(a.note_plaintext_version.is_some())
+                + a.extension().map_or(0, OutputExtension::encoded_size),
+        );
         meta.extend_from_slice(&a.recipient);
         meta.extend_from_slice(&a.value.to_le_bytes());
         meta.extend_from_slice(&a.rseed);
         meta.extend_from_slice(&a.rcv);
         if let Some(v) = a.note_plaintext_version {
             meta.push(v);
+        }
+        if let Some(extension) = a.extension() {
+            extension.write(&mut meta);
         }
         groups.push(meta);
     }
@@ -1119,13 +1314,17 @@ pub fn shielded_action_groups(
 ///
 /// # Errors
 ///
-/// As [`shielded_action_groups`].
+/// As [`shielded_action_groups`], or [`EncodeError::OutputExtensionNoteVersion`]
+/// if an output extension's note prefix does not match `pool`.
 pub fn shielded_action_apdus(
     pool: ShieldedPool,
     actions: &[ShieldedActionRecord],
     trailer: Option<&BundleTrailerRecord>,
     finish: Finish,
 ) -> Result<Vec<Apdu>, EncodeError> {
+    for action in actions.iter().filter(|action| action.extension().is_some()) {
+        action.check_extension_note_version(pool)?;
+    }
     let groups = shielded_action_groups(actions, trailer)?;
     Ok(chunk_command(pool.bundle_ins(), &groups, finish))
 }
@@ -1414,7 +1613,8 @@ impl StreamPlan {
     ///
     /// This encodes; it does not validate, and it issues no probe. See the
     /// type docs: the stream is only safe to send from a
-    /// [`crate::session::LedgerSignSession`].
+    /// [`crate::session::LedgerSignSession`]. Any extension already attached
+    /// to an output record is encoded with the record.
     ///
     /// # Errors
     ///

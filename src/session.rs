@@ -408,7 +408,7 @@ fn validate_pczt(
     replacement_change: Option<&ChangeInfo>,
     caps: Option<&DeviceCaps>,
 ) -> Result<Plan, Vec<LedgerViolation>> {
-    let plan = build_plan_for_bounds(pczt, keys, bounds).map_err(|e| match e {
+    let plan = build_plan_for_bounds(pczt, keys, bounds, caps.is_some()).map_err(|e| match e {
         PlanError::SaplingPresent => vec![LedgerViolation::SaplingPresent],
         other => vec![LedgerViolation::Plan(other)],
     })?;
@@ -1064,9 +1064,9 @@ impl core::fmt::Debug for LedgerSignSession {
 /// path of an existing change derivation being replaced is checked after
 /// shaping; its original pubkey and script are still checked beforehand.
 ///
-/// The second pass reuses the first pass's output classifications. Shaping
-/// only edits derivation metadata; it cannot change the trial inputs or
-/// reorder actions.
+/// The second pass reuses the first pass's output classifications and
+/// checked user addresses. Shaping only edits derivation metadata; it cannot
+/// change the trial inputs, addresses, or output order.
 fn prepare(
     pczt: Pczt,
     caps: &DeviceCaps,
@@ -1122,8 +1122,7 @@ fn prepare(
             }
             _ => SessionError::Validation(violations),
         }
-    })?
-    .into_shielded_outputs();
+    })?;
 
     let shaped = crate::shape::shape_for_device(
         pczt,

@@ -7,6 +7,10 @@
 //! `DefaultApduSenderService.test.ts` in `LedgerHQ/device-sdk-ts`.
 
 use proptest::prelude::*;
+use zcash_address::unified::{
+    Address, Encoding, MetadataItem, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem,
+};
+use zcash_transparent::address::{Script, TransparentAddress};
 
 use crate::apdu::encode::*;
 use crate::apdu::*;
@@ -426,11 +430,7 @@ fn transparent_input_with_explicit_sequence_is_four_bytes_longer() {
 
 #[test]
 fn transparent_output_without_derivation_ends_in_a_zero_count() {
-    let output = TransparentOutputRecord {
-        value: 42,
-        script_pubkey: p2pkh_script(),
-        derivation: None,
-    };
+    let output = TransparentOutputRecord::new(42, p2pkh_script(), None);
     let groups = transparent_output_groups(&[output]).unwrap();
     assert_eq!(
         groups.iter().map(|g| g.len()).collect::<Vec<_>>(),
@@ -442,11 +442,7 @@ fn transparent_output_without_derivation_ends_in_a_zero_count() {
 
 #[test]
 fn transparent_output_with_change_derivation() {
-    let output = TransparentOutputRecord {
-        value: 42,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_derivation()),
-    };
+    let output = TransparentOutputRecord::new(42, p2pkh_script(), Some(transparent_derivation()));
     let groups = transparent_output_groups(&[output]).unwrap();
     // 1 count + 33 pubkey + 32 fingerprint + 21 path, byte for byte
     // (`docs/PCZT_APDU.md#pczt_transparent_output` @ `22dc385`).
@@ -459,6 +455,160 @@ fn transparent_output_with_change_derivation() {
     ]);
     assert_eq!(groups[3].len(), 87);
     assert_eq!(groups[3], expected);
+}
+
+#[test]
+fn transparent_user_address_follows_empty_derivation_in_the_same_packet() {
+    let address = Address::try_from_items(
+        Revision::R0,
+        vec![
+            Uitem::Data(Receiver::Orchard([0x88; 43])),
+            Uitem::Data(Receiver::Sapling([0x77; 43])),
+            Uitem::Data(Receiver::P2sh([0x66; 20])),
+        ],
+    )
+    .unwrap();
+    let paid = TransparentAddress::ScriptHash([0x66; 20]);
+    let script = Script::from(paid.script()).0 .0;
+    let output =
+        TransparentOutputRecord::new(42, script.clone(), None).with_user_address(&address, paid);
+
+    // `parse_transparent_output_bip32_derivation` reads count zero, then
+    // tag 2 and both shielded receivers in ascending ZIP 316 typecode order.
+    let mut expected = vec![0x00, 0x02, 88, 0x02];
+    expected.extend_from_slice(&[0x77; 43]);
+    expected.push(0x03);
+    expected.extend_from_slice(&[0x88; 43]);
+    let apdus = transparent_output_apdus(&[output]).unwrap();
+    assert_eq!(apdus.len(), 4);
+    assert_eq!(apdus[3].data(), expected);
+
+    let change = TransparentOutputRecord::new(42, script, Some(transparent_derivation()))
+        .with_user_address(&address, paid);
+    assert!(change.extension().is_none());
+    let wrong_script =
+        TransparentOutputRecord::new(42, p2pkh_script(), None).with_user_address(&address, paid);
+    assert!(wrong_script.extension().is_none());
+}
+
+#[test]
+fn shielded_user_address_follows_metadata_and_ironwood_version() {
+    let action = orchard_action_vector();
+    let address = Address::try_from_items(
+        Revision::R0,
+        vec![
+            Uitem::Data(Receiver::Orchard(action.recipient)),
+            Uitem::Data(Receiver::P2pkh([0x66; 20])),
+            Uitem::Data(Receiver::Sapling([0x77; 43])),
+        ],
+    )
+    .unwrap();
+    for (pool, version) in [
+        (ShieldedPool::Orchard, &[][..]),
+        (ShieldedPool::Ironwood, &[0x03][..]),
+    ] {
+        let record = action.clone().with_user_address(pool, &address);
+        assert!(matches!(
+            record.extension(),
+            Some(OutputExtension::UserAddress(_))
+        ));
+        assert_eq!(
+            format!("{:?}", record.extension()),
+            "Some(UserAddress(UserAddress(\"[redacted]\")))"
+        );
+        let mut expected = version.to_vec();
+        expected.extend_from_slice(&[0x02, 65, 0x00]);
+        expected.extend_from_slice(&[0x66; 20]);
+        expected.push(0x02);
+        expected.extend_from_slice(&[0x77; 43]);
+        let apdus = shielded_action_apdus(
+            pool,
+            &[record],
+            Some(&orchard_trailer_vector()),
+            Finish::Finished,
+        )
+        .unwrap();
+        // The trailer follows the single metadata packet.
+        assert_eq!(&apdus[apdus.len() - 2].data()[115..], expected);
+    }
+}
+
+#[test]
+fn orchard_only_user_address_has_an_empty_but_present_extension() {
+    let action = orchard_action_vector();
+    let address = Address::try_from_items(
+        Revision::R0,
+        vec![Uitem::Data(Receiver::Orchard(action.recipient))],
+    )
+    .unwrap();
+    let orchard = action.with_user_address(ShieldedPool::Orchard, &address);
+    let groups = shielded_action_groups(core::slice::from_ref(&orchard), None).unwrap();
+    assert_eq!(&groups.last().unwrap()[115..], &[0x02, 0x00]);
+
+    // A raw caller cannot reassign the output to an Ironwood command
+    // without the prefix that separates native metadata from TLVs.
+    assert_eq!(
+        shielded_action_apdus(ShieldedPool::Ironwood, &[orchard], None, Finish::Finished),
+        Err(EncodeError::OutputExtensionNoteVersion {
+            pool: ShieldedPool::Ironwood,
+        })
+    );
+}
+
+#[test]
+fn valid_but_unrepresentable_user_addresses_leave_the_record_unchanged() {
+    // A data item and a SHOULD-understand metadata item unknown to the firmware.
+    const UNKNOWN_RECEIVER_TYPECODE: u32 = 0x05;
+    const OPTIONAL_METADATA_TYPECODE: u32 = 0xC0;
+    /// Fixture-only format-0 commitment for a post-quantum P2SH receiver.
+    const PQ_P2SH_COMMITMENT: [u8; 32] = [0x42; 32];
+
+    let action = orchard_action_vector();
+    let orchard = || Uitem::Data(Receiver::Orchard(action.recipient));
+    let addresses = [
+        Address::try_from_items(Revision::R2, vec![orchard()]).unwrap(),
+        Address::try_from_items(
+            Revision::R2,
+            vec![
+                orchard(),
+                Uitem::Data(Receiver::PqP2sh(PqP2shReceiver::from_parts(
+                    PqScheme::BONSAI,
+                    PQ_P2SH_COMMITMENT,
+                ))),
+            ],
+        )
+        .unwrap(),
+        Address::try_from_items(
+            Revision::R0,
+            vec![
+                orchard(),
+                Uitem::Data(Receiver::Unknown {
+                    typecode: UNKNOWN_RECEIVER_TYPECODE,
+                    data: vec![0],
+                }),
+            ],
+        )
+        .unwrap(),
+        Address::try_from_items(
+            Revision::R0,
+            vec![
+                orchard(),
+                Uitem::Metadata(MetadataItem::Unknown {
+                    typecode: OPTIONAL_METADATA_TYPECODE,
+                    data: vec![0],
+                }),
+            ],
+        )
+        .unwrap(),
+    ];
+    for address in addresses {
+        assert_eq!(
+            action
+                .clone()
+                .with_user_address(ShieldedPool::Orchard, &address),
+            action
+        );
+    }
 }
 
 #[test]

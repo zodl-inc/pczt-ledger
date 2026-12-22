@@ -43,6 +43,37 @@ fn output_extension_capabilities_follow_their_firmware_introductions() {
 }
 
 #[test]
+fn effective_output_extension_support_respects_version_and_selected_bounds() {
+    /// A release above the firmware pin.
+    const FUTURE: (u8, u8, u8) = (3, 12, 1);
+    for (version, expected) in [
+        (MIN_VERSION_MEMO_HASH_FIX, OutputExtensionSupport::None),
+        (
+            MIN_VERSION_SPLIT_CHANGE,
+            OutputExtensionSupport::DestinationAccount,
+        ),
+        (MIN_VERSION_USER_ADDRESS, OutputExtensionSupport::Separate),
+        (FIRMWARE_PIN, OutputExtensionSupport::Combined),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        let bounds = caps.bounds().unwrap();
+        assert_eq!(bounds.output_extension_support(), expected);
+        assert_eq!(
+            DeviceBounds::V3_12_0
+                .for_unknown_version(version)
+                .output_extension_support(),
+            expected
+        );
+        assert_eq!(
+            bounds
+                .for_unknown_version(FUTURE)
+                .output_extension_support(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn fallback_bounds_cannot_cross_historical_introductions() {
     let permissive = DeviceBounds::V3_12_0;
     for (version, expected) in [
@@ -353,11 +384,7 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
         sighash_type: SIGHASH_ALL,
         derivation: transparent_derivation(),
     };
-    let output = || TransparentOutputRecord {
-        value: 40_000,
-        script_pubkey: p2pkh_script(),
-        derivation: None,
-    };
+    let output = || TransparentOutputRecord::new(40_000, p2pkh_script(), None);
     let sections = [
         Section::TransparentInput,
         Section::TransparentOutput,
@@ -542,11 +569,11 @@ fn an_oversized_script_is_rejected() {
 #[test]
 fn a_non_standard_output_script_is_rejected() {
     let mut plan = v5_plan();
-    plan.transparent_outputs.push(TransparentOutputRecord {
-        value: 1,
-        script_pubkey: vec![0x6A, 0x04, 1, 2, 3, 4], // OP_RETURN
-        derivation: None,
-    });
+    plan.transparent_outputs.push(TransparentOutputRecord::new(
+        1,
+        vec![0x6A, 0x04, 1, 2, 3, 4], // OP_RETURN
+        None,
+    ));
     let errs = validate_records(&plan, &DeviceBounds::V3_9_2).unwrap_err();
     assert!(errs
         .iter()
@@ -559,11 +586,8 @@ fn a_non_standard_output_script_is_rejected() {
 #[test]
 fn a_zero_valued_transparent_output_is_rejected() {
     let mut plan = v5_plan();
-    plan.transparent_outputs.push(TransparentOutputRecord {
-        value: 0,
-        script_pubkey: p2pkh_script(),
-        derivation: None,
-    });
+    plan.transparent_outputs
+        .push(TransparentOutputRecord::new(0, p2pkh_script(), None));
     let errs = validate_records(&plan, &DeviceBounds::V3_9_3).unwrap_err();
     assert_eq!(
         errs,
@@ -612,11 +636,11 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     let mut plan = v5_plan();
     let mut derivation = transparent_change_derivation();
     derivation.pubkey[1] ^= 0xFF;
-    plan.transparent_outputs.push(TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(derivation),
-    });
+    plan.transparent_outputs.push(TransparentOutputRecord::new(
+        1,
+        p2pkh_script(),
+        Some(derivation),
+    ));
     let errs = validate_records(&plan, &DeviceBounds::V3_9_2).unwrap_err();
     assert_eq!(
         errs,
@@ -630,11 +654,8 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     let mut p2sh = vec![0xA9, 0x14];
     p2sh.extend_from_slice(&[0x33; 20]);
     p2sh.push(0x87);
-    plan.transparent_outputs[0] = TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2sh,
-        derivation: Some(transparent_change_derivation()),
-    };
+    plan.transparent_outputs[0] =
+        TransparentOutputRecord::new(1, p2sh, Some(transparent_change_derivation()));
     let errs = validate_records(&plan, &DeviceBounds::V3_9_2).unwrap_err();
     assert_eq!(
         errs,
@@ -645,11 +666,8 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     );
 
     // Consistent, and without a derivation at all, both pass.
-    plan.transparent_outputs[0] = TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_change_derivation()),
-    };
+    plan.transparent_outputs[0] =
+        TransparentOutputRecord::new(1, p2pkh_script(), Some(transparent_change_derivation()));
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_2), Ok(()));
     plan.transparent_outputs[0].derivation = None;
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_2), Ok(()));
@@ -840,11 +858,11 @@ fn records_require_the_path_kind_for_each_section() {
     let bip44 = transparent.derivation.path.clone();
     let zip32 = plan.orchard_actions[0].zip32_derivation.path.clone();
     plan.transparent_inputs.push(transparent);
-    plan.transparent_outputs.push(TransparentOutputRecord {
-        value: plan.transparent_inputs[0].value,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_change_derivation()),
-    });
+    plan.transparent_outputs.push(TransparentOutputRecord::new(
+        plan.transparent_inputs[0].value,
+        p2pkh_script(),
+        Some(transparent_change_derivation()),
+    ));
     plan.ironwood_actions = Some(vec![orchard_action_vector()]);
     plan.ironwood_trailer = Some(orchard_trailer_vector());
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_4), Ok(()));
@@ -942,11 +960,7 @@ fn main_and_test_map_and_regtest_is_refused() {
 /// `P2_PCZT_FINISHED`, after everything has been streamed.
 #[test]
 fn a_negative_fee_is_rejected() {
-    let paying = |value: u64| TransparentOutputRecord {
-        value,
-        script_pubkey: p2pkh_script(),
-        derivation: None,
-    };
+    let paying = |value: u64| TransparentOutputRecord::new(value, p2pkh_script(), None);
     let negative_fee = |errs: &[LimitViolation]| {
         errs.iter()
             .any(|e| matches!(e, LimitViolation::NegativeFee))
