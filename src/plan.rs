@@ -28,10 +28,7 @@
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use ff::PrimeField;
-use orchard::{
-    bundle::BundleVersion,
-    pczt::{UnsupportedBundleVersion, VerifyError},
-};
+use orchard::{bundle::BundleVersion, pczt::VerifyError};
 use pczt::{
     roles::verifier::{OrchardError, TransparentError, Verifier},
     Pczt,
@@ -52,9 +49,13 @@ use crate::apdu::encode::{
 };
 use crate::limits::{
     hash160, p2pkh_hash, valid_in_branch, validate_pczt_records, DeviceBounds, LimitViolation,
-    Network, Section, MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION,
-    V6_VERSION_GROUP_ID,
+    Network, Section, ShieldedOutputPolicy, MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION,
+    V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
+
+mod shielded_output;
+
+pub(crate) use self::shielded_output::{Review, ShieldedOutput};
 
 /// The `common::Global` fields the `PCZT_HEADER` record needs.
 ///
@@ -382,7 +383,7 @@ pub enum PlanError {
     ///
     /// Which domain an output was encrypted under is a property of its
     /// bundle — the value pool paired with the protocol version — and
-    /// `orchard` owns that mapping ([`UnsupportedBundleVersion`]).
+    /// `orchard` owns that mapping ([`orchard::pczt::UnsupportedBundleVersion`]).
     /// For a pair it has no domain for, neither of the two trials
     /// [`Plan::displayed_shielded_outputs`] reproduces can be run, so the
     /// output is not classifiable as change, as displayed or as a dummy.
@@ -420,9 +421,8 @@ pub enum PlanError {
     /// `OvkPolicy::Custom` under any other key — and a PCZT built for another
     /// account whose spends do not name a key, a transparent-to-shielded
     /// transaction, which the spend-side binding cannot catch. Without keys
-    /// the host cannot tell, and streams it. See
-    /// [`Plan::displayed_shielded_outputs`], "Which outgoing viewing keys an
-    /// account can use".
+    /// the host cannot tell, and streams it. See [`crate::viewing`] for the
+    /// supported outgoing viewing keys.
     UndecryptableOutput {
         /// Which pool.
         section: Section,
@@ -837,7 +837,7 @@ pub(crate) fn memo_display(memo: &[u8; crate::viewing::MEMO_SIZE]) -> MemoDispla
 /// it stamps, so the PCZT a wallet gets back is attributable. A firmware that
 /// starts checking the field moves the pin; the crate docs list it among the
 /// things a pin move re-checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Plan {
     /// The records to stream, in wire order.
     pub(crate) stream: StreamPlan,
@@ -849,124 +849,36 @@ pub struct Plan {
     pub(crate) orchard_real_spends: Vec<usize>,
     /// The same for the Ironwood bundle.
     pub(crate) ironwood_real_spends: Vec<usize>,
-    /// How many shielded outputs the device will put on its review screen,
-    /// counted across *both* pools — the quantity
-    /// `MAX_PCZT_SHIELDED_DISPLAYED_OUTPUTS_NUMBER` bounds on v3.9.3 and later
-    /// (`claim_displayed_shielded_output` in `src/parser/pczt.rs` @
-    /// `22dc385`), and [`crate::limits::DeviceBounds`] bounds on every
-    /// version.
-    ///
-    /// # The device's rule
-    ///
-    /// The device runs a decryption trial per action
-    /// (`try_decipher_current_orchard_output`, `src/parser/pczt/orchard.rs`,
-    /// and its Ironwood twin), in this order:
-    ///
-    /// 1. the output opens under the account's **internal IVK** → it is change:
-    ///    kept off the review, and it claims no slot;
-    /// 2. else it opens under the account's **external OVK** → it is displayed
-    ///    and claims a slot;
-    /// 3. else it must be a zero-valued dummy whose `cmx` re-derives
-    ///    (`validate_current_orchard_dummy_output`) → not shown, no slot;
-    /// 4. else the device refuses the transaction outright, with
-    ///    `"PCZT orchard output could not be decrypted"`.
-    ///
-    /// # Which outgoing viewing keys an account can use
-    ///
-    /// Both trials run under keys the device derives from its own account
-    /// key, and only those: `OrchardDecipherKeys::from_fvk`
-    /// (`src/parser/orchard_decipher.rs` @ `22dc385`) holds the internal IVK
-    /// and the external OVK, and there is no third trial. So an output whose
-    /// `out_ciphertext` does not open under the account's **external** OVK
-    /// falls to step 3, and a nonzero one is refused there at step 4. In the
-    /// terms a wallet builds transactions with, `OvkPolicy::Sender` is the
-    /// only policy a Ledger account can use: under `OvkPolicy::Discard` there
-    /// is no recoverable `out_ciphertext` at all, and `OvkPolicy::Custom` is
-    /// refused unless the key it names is the account's own external OVK.
-    /// Change is unaffected — step 1 is an IVK trial, which no outgoing
-    /// viewing key takes part in — so what the refusal reaches is exactly the
-    /// nonzero outputs that are not change.
-    ///
-    /// # What this field holds
-    ///
-    /// **With the account's viewing keys** — a
-    /// [`AccountViewingKeys`](crate::viewing::AccountViewingKeys) passed to
-    /// [`build_plan_with_keys`] — this is the device's own count. An output is
-    /// counted iff it does not open under the account's internal IVK (step 1,
-    /// reproduced by
-    /// [`AccountViewingKeys::opens_as_change`](crate::viewing::AccountViewingKeys::opens_as_change))
-    /// *and* either its value is nonzero or it opens under the account's
-    /// external OVK (step 2, reproduced by
-    /// [`AccountViewingKeys::recover_output`](crate::viewing::AccountViewingKeys::recover_output)).
-    /// The OVK trial matters for zero-valued outputs alone: the device runs it
-    /// *before* the dummy check, so a memo-only output the wallet encrypted
-    /// under the account's own OVK takes a slot even though its value is zero,
-    /// while a padding dummy — encrypted under a throwaway key — does not. A
-    /// nonzero output is counted without the trial, which is the fail-closed
-    /// direction; see below for why.
-    ///
-    /// **Without them** this is the count of the *nonzero* outputs, change
-    /// included, and no zero-valued output is counted. It is neither an upper
-    /// bound on the device's count nor a lower one. It over-counts once a
-    /// wallet splits its change — a note-management policy targeting four
-    /// change notes turns a one-recipient send into five nonzero outputs,
-    /// counted here as five against a budget of four while the device counts
-    /// one — and it *under*-counts a zero-valued output the account's OVK
-    /// opens, which the device displays and the host cannot recognise without
-    /// the key: four recipients plus one such output pass a budget of four
-    /// here and are refused at the fifth slot on the device. The second gap
-    /// cannot be closed blind: nothing in the PCZT plaintext tells such an
-    /// output from a padding dummy, and counting every zero-valued output
-    /// would refuse every padded bundle. A caller that wants the budget
-    /// checked exactly supplies the keys.
-    ///
-    /// [`Plan::displayed_count_is_exact`] says which of the two a given plan
-    /// carries, and [`crate::limits::LimitViolation::TooManyDisplayedShieldedOutputs`]
-    /// reports it.
-    ///
-    /// # Step 4, with keys
-    ///
-    /// A nonzero output that opens under neither key is refused by the device
-    /// mid-stream, and with the account's keys the host refuses it first
-    /// ([`PlanError::UndecryptableOutput`]): the two trials it runs are the
-    /// device's own, under the device's own key, on the same bytes, so the
-    /// refusal is exact. Such an output is a note built with no outgoing
-    /// viewing key, a PCZT built for another account whose spends name no key
-    /// at all, or an output addressed to one of the account's own internal
-    /// addresses whose ciphertext does not open — which the device does not
-    /// take for change either. Without keys the output is counted as
-    /// displayed, which is the fail-closed direction: the host either refuses
-    /// it for the budget or streams it and the device refuses it. Nothing is
-    /// signed either way.
-    pub(crate) displayed_shielded_outputs: usize,
-    /// How many shielded outputs, across both pools, open under the account's
-    /// **internal** scope — the device's `is_change` outputs.
-    ///
-    /// `None` when [`build_plan`] was given no viewing keys, which is also what
-    /// leaves [`Self::displayed_shielded_outputs`] a count over the nonzero
-    /// outputs rather than the device's own.
-    ///
-    /// The device limits the change outputs in a transaction, across the
-    /// shielded pools and the transparent one together
-    /// ([`crate::limits::DeviceBounds::change_outputs`], one on every known
-    /// version). That is checked in [`validate_plan`], which is the only place
-    /// that can see the transparent half as well.
-    pub(crate) shielded_change_outputs: Option<usize>,
-    /// The memo of every displayed shielded output, classified the way the
-    /// device's `memo_display` classifies it, in the order the device meets
-    /// them — every Orchard action, then every Ironwood one.
-    ///
-    /// `None` when [`build_plan`] was given no viewing keys: the memos are
-    /// recovered under the account's external OVK, so without the key the
-    /// device is the first to count them against its retention budget
-    /// ([`crate::limits::DeviceBounds::retained_memo_bytes`]).
-    pub(crate) displayed_memos: Option<Vec<(Section, usize, MemoDisplay)>>,
+    shielded_outputs: ShieldedOutputClassifications,
+    /// A projection for the public borrowed-slice getter. `None` also records
+    /// missing viewing keys even when there are no shielded outputs.
+    displayed_memos: Option<Vec<(Section, usize, MemoDisplay)>>,
     /// Actions whose `zip32_derivation` was absent and was replaced by a
     /// placeholder so the plan could still be built for validation.
     ///
     /// A plan built after [`crate::shape`] has run must have this empty; the
     /// session layer asserts that.
     pub(crate) missing_zip32: Vec<(Section, usize)>,
+}
+
+/// Classifications in action order, with the policy used for the plan's getters.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ShieldedOutputClassifications {
+    orchard: Vec<ShieldedOutput>,
+    ironwood: Vec<ShieldedOutput>,
+    policy: ShieldedOutputPolicy,
+}
+
+impl core::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Plan")
+            .field("stream", &self.stream)
+            .field("global", &self.global)
+            .field("orchard_real_spends", &self.orchard_real_spends)
+            .field("ironwood_real_spends", &self.ironwood_real_spends)
+            .field("missing_zip32", &self.missing_zip32)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Plan {
@@ -995,22 +907,22 @@ impl Plan {
         &self.missing_zip32
     }
 
-    /// How many shielded outputs the device will put on its screen, or, for a
-    /// plan built without viewing keys, how many nonzero shielded outputs the
-    /// transaction has — a count the device's own can be above or below; see
-    /// the field's docs and [`Plan::displayed_count_is_exact`].
+    /// The shielded outputs charged against the displayed-output budget
+    /// before any change is revealed. The final review can also show change.
+    /// Without viewing keys this counts nonzero shielded outputs, which can
+    /// overcount change and undercount zero-valued payments on legacy firmware.
     pub fn displayed_shielded_outputs(&self) -> usize {
-        self.displayed_shielded_outputs
+        self.displayed_count(self.shielded_outputs.policy)
     }
 
-    /// How many shielded outputs the account's viewing keys recognise as
-    /// change, or `None` when the plan was built without them.
+    /// The shielded outputs retained as change before deciding which outputs
+    /// to show, or `None` when the plan was built without viewing keys.
     pub fn shielded_change_outputs(&self) -> Option<usize> {
-        self.shielded_change_outputs
+        self.change_count(self.shielded_outputs.policy)
     }
 
-    /// The memo each displayed output shows, in stream order, or `None` when
-    /// the plan was built without the viewing keys that reveal them.
+    /// Memo dispositions for the pre-reveal displayed-output slots, in stream
+    /// order, before applying the retention budget. `None` without viewing keys.
     pub fn displayed_memos(&self) -> Option<&[(Section, usize, MemoDisplay)]> {
         self.displayed_memos.as_deref()
     }
@@ -1020,14 +932,67 @@ impl Plan {
         self.stream.format()
     }
 
-    /// Whether [`Self::displayed_shielded_outputs`] is the device's own count
-    /// (`true`) or the count of the nonzero outputs (`false`), which the
-    /// device's can exceed as well as fall short of.
+    /// Whether [`Self::displayed_shielded_outputs`] is exact for the device's
+    /// pre-reveal budget (`true`) or counts the nonzero outputs (`false`).
     ///
-    /// It is exact exactly when the plan was built with the account's viewing
-    /// keys; see that field's docs.
+    /// This is exact when the plan was built with the account's viewing keys.
     pub fn displayed_count_is_exact(&self) -> bool {
-        self.shielded_change_outputs.is_some()
+        self.displayed_memos.is_some()
+    }
+
+    pub(crate) fn into_shielded_outputs(self) -> ShieldedOutputClassifications {
+        self.shielded_outputs
+    }
+
+    /// One classification per shielded action, in stream order.
+    pub(crate) fn shielded_outputs(
+        &self,
+    ) -> impl Iterator<Item = (Section, usize, ShieldedOutput)> + '_ {
+        [
+            (Section::Orchard, self.shielded_outputs.orchard.as_slice()),
+            (Section::Ironwood, self.shielded_outputs.ironwood.as_slice()),
+        ]
+        .into_iter()
+        .flat_map(|(section, outputs)| {
+            outputs
+                .iter()
+                .copied()
+                .enumerate()
+                .map(move |(index, output)| (section, index, output))
+        })
+    }
+
+    fn reviews(
+        &self,
+        policy: ShieldedOutputPolicy,
+    ) -> impl Iterator<Item = (Section, usize, Review)> + '_ {
+        self.shielded_outputs()
+            .map(move |(section, index, output)| (section, index, output.review(policy)))
+    }
+
+    fn displayed_count(&self, policy: ShieldedOutputPolicy) -> usize {
+        self.reviews(policy)
+            .filter(|(_, _, review)| matches!(review, Review::Displayed(_)))
+            .count()
+    }
+
+    fn review_memos(
+        &self,
+        policy: ShieldedOutputPolicy,
+    ) -> impl Iterator<Item = (Section, usize, MemoDisplay)> + '_ {
+        self.reviews(policy)
+            .filter_map(|(section, index, review)| match review {
+                Review::Displayed(Some(memo)) => Some((section, index, memo)),
+                _ => None,
+            })
+    }
+
+    fn change_count(&self, policy: ShieldedOutputPolicy) -> Option<usize> {
+        self.displayed_count_is_exact().then(|| {
+            self.reviews(policy)
+                .filter(|(_, _, review)| *review == Review::Change)
+                .count()
+        })
     }
 }
 
@@ -1072,12 +1037,10 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
 /// PCZT (see [`Plan::displayed_shielded_outputs`]) and has no representation
 /// in the [`crate::apdu::encode::StreamPlan`] the device is sent; the memo
 /// retention budget and, on an app before v3.9.4, any memo the review would
-/// hash, for a plan built with viewing keys; a review with no output on it,
-/// likewise with keys; a consensus branch the app does not know; the device's
-/// change-output limit, whose
-/// shielded half is likewise counted from the PCZT and whose transparent half
-/// is read off the records; and the unmarked twin of a change output, which
-/// the device would display as a third-party recipient.
+/// hash, for a plan built with viewing keys; identifiable shielded payments
+/// that would go unreviewed under the supplied bounds; a review with no output
+/// on it; the change-output limit across all pools; and an unmarked twin of a
+/// transparent change output.
 ///
 /// # Errors
 ///
@@ -1087,6 +1050,8 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
 /// [`LimitViolation::MemoRetentionBudgetExceeded`],
 /// [`LimitViolation::HashedMemoUnsupported`],
 /// [`LimitViolation::NoReviewableOutputs`],
+/// [`LimitViolation::ZeroValuedOutputNotReviewed`],
+/// [`LimitViolation::ShieldedOutputAuthenticationRequired`],
 /// [`LimitViolation::TooManyChangeOutputs`] and
 /// [`LimitViolation::UnmarkedChangeOutput`].
 pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<LimitViolation>> {
@@ -1095,10 +1060,24 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         Err(violations) => violations,
     };
 
+    let policy = bounds.shielded_output_policy;
+    for (section, index, review) in plan.reviews(policy) {
+        match review {
+            Review::UnreviewedPayment => {
+                out.push(LimitViolation::ZeroValuedOutputNotReviewed { section, index });
+            }
+            Review::Unopened => {
+                out.push(LimitViolation::ShieldedOutputAuthenticationRequired { section, index });
+            }
+            Review::Change | Review::Displayed(_) | Review::Dummy | Review::Unknown => {}
+        }
+    }
+
+    let displayed = plan.displayed_count(policy);
     let max = bounds.displayed_shielded_outputs;
-    if plan.displayed_shielded_outputs > max {
+    if displayed > max {
         out.push(LimitViolation::TooManyDisplayedShieldedOutputs {
-            got: plan.displayed_shielded_outputs,
+            got: displayed,
             max,
             exact: plan.displayed_count_is_exact(),
         });
@@ -1108,44 +1087,44 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     // the device meets them. Only a plan built with the account's viewing keys
     // knows the memos; without them the budget cannot be checked here and the
     // device is the first to see it.
-    if let Some(memos) = &plan.displayed_memos {
-        let max = bounds.retained_memo_bytes;
-        let mut retained = 0usize;
-        for &(section, index, memo) in memos {
-            let budget = max.saturating_sub(retained);
-            match memo {
-                MemoDisplay::Empty => {}
-                MemoDisplay::Text(len) if len <= budget => retained += len,
-                // Text past the budget is shown as its hash, like a hashed memo.
-                MemoDisplay::Text(_) | MemoDisplay::Hashed => {
-                    if MEMO_HASH_DISPLAY_LEN > budget {
-                        out.push(LimitViolation::MemoRetentionBudgetExceeded {
-                            section,
-                            index,
-                            max,
-                        });
-                        break;
-                    }
-                    // An app before v3.9.4 hashes it with an uninitialized
-                    // context; see `DeviceBounds::hashed_memo_review`.
-                    if !bounds.hashed_memo_review {
-                        out.push(LimitViolation::HashedMemoUnsupported { section, index });
-                    }
-                    retained += MEMO_HASH_DISPLAY_LEN;
+    let max = bounds.retained_memo_bytes;
+    let mut retained = 0usize;
+    for (section, index, memo) in plan.review_memos(policy) {
+        let budget = max.saturating_sub(retained);
+        match memo {
+            MemoDisplay::Empty => {}
+            MemoDisplay::Text(len) if len <= budget => retained += len,
+            // Text past the budget is shown as its hash, like a hashed memo.
+            MemoDisplay::Text(_) | MemoDisplay::Hashed => {
+                if MEMO_HASH_DISPLAY_LEN > budget {
+                    out.push(LimitViolation::MemoRetentionBudgetExceeded {
+                        section,
+                        index,
+                        max,
+                    });
+                    break;
                 }
+                // An app before v3.9.4 hashes it with an uninitialized
+                // context; see `DeviceBounds::hashed_memo_review`.
+                if !bounds.hashed_memo_review {
+                    out.push(LimitViolation::HashedMemoUnsupported { section, index });
+                }
+                retained += MEMO_HASH_DISPLAY_LEN;
             }
         }
     }
 
-    // `review_outputs` refuses a review with nothing on it. The device lists
-    // every transparent output and every shielded output it opens, change
-    // included; with the keys the plan's counts are the device's own, and
-    // without them a zero-valued output the OVK opens is invisible, so the
-    // check runs only with them. See `LimitViolation::NoReviewableOutputs`.
-    if plan.stream.transparent_outputs.is_empty()
-        && plan.shielded_change_outputs == Some(0)
-        && plan.displayed_shielded_outputs == 0
-    {
+    // Change can be revealed when there are no displayed outputs. Legacy
+    // firmware can also review a zero-valued note if a key opens it; firmware
+    // that skips all undeclared zero-valued notes needs no keys for this check:
+    // the keyless displayed count is zero exactly when there is no nonzero note.
+    let shielded = plan.change_count(policy);
+    let no_shielded_review = displayed == 0
+        && match shielded {
+            Some(count) => count == 0,
+            None => policy == ShieldedOutputPolicy::AuthenticatedChange,
+        };
+    if plan.stream.transparent_outputs.is_empty() && no_shielded_review {
         out.push(LimitViolation::NoReviewableOutputs);
     }
 
@@ -1167,7 +1146,6 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
         .iter()
         .filter(|o| o.derivation.is_some())
         .count();
-    let shielded = plan.shielded_change_outputs;
     let got = shielded.unwrap_or(0) + transparent;
     let max = bounds.change_outputs;
     if got > max {
@@ -1254,6 +1232,12 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 
 /// [`build_plan`], with the account's shielded viewing keys.
 ///
+/// The review getters use the legacy classification: a match of the compact
+/// ciphertext under the internal IVK is change, and a payment recoverable
+/// under the external OVK is displayed even at zero value. Use
+/// [`crate::session::validate_for_ledger_with_keys`] to build against specific
+/// device bounds.
+///
 /// The keys do two things. They classify each shielded output as change or as
 /// displayed, the way the device does: with them,
 /// [`Plan::displayed_shielded_outputs`] is the device's own count and
@@ -1336,6 +1320,36 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 pub fn build_plan_with_keys(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
+) -> Result<Plan, PlanError> {
+    build_with_policy(pczt, keys, ShieldedOutputPolicy::Legacy, None)
+}
+
+pub(crate) fn build_plan_for_bounds(
+    pczt: &Pczt,
+    keys: Option<&crate::viewing::AccountViewingKeys>,
+    bounds: &DeviceBounds,
+) -> Result<Plan, PlanError> {
+    build_with_policy(pczt, keys, bounds.shielded_output_policy, None)
+}
+
+/// Rebuilds the validated plan after the shaping Updater. `pczt` must be the
+/// result of shaping the same PCZT that produced `before`, with the same
+/// viewing keys. Shaping changes derivation metadata only; the shielded
+/// action order, values, recipients, ciphertexts and bundle domains are
+/// unchanged. All other plan-building checks run again.
+pub(crate) fn rebuild_plan_after_shape(
+    pczt: &Pczt,
+    keys: Option<&crate::viewing::AccountViewingKeys>,
+    before: ShieldedOutputClassifications,
+) -> Result<Plan, PlanError> {
+    build_with_policy(pczt, keys, before.policy, Some(before))
+}
+
+fn build_with_policy(
+    pczt: &Pczt,
+    keys: Option<&crate::viewing::AccountViewingKeys>,
+    policy: ShieldedOutputPolicy,
+    before_shape: Option<ShieldedOutputClassifications>,
 ) -> Result<Plan, PlanError> {
     let global = read_global(pczt)?;
     // No pool this plan cannot carry may hold data: a bundle the stream
@@ -1484,8 +1498,17 @@ pub fn build_plan_with_keys(
 
     let verifier = verifier
         .with_orchard::<PlanError, _>(|bundle| {
-            orchard = convert_bundle(Section::Orchard, bundle, wire_orchard_anchor, keys, network)
-                .map_err(OrchardError::Custom)?;
+            orchard = convert_bundle(
+                Section::Orchard,
+                bundle,
+                wire_orchard_anchor,
+                keys,
+                network,
+                before_shape
+                    .as_ref()
+                    .map(|outputs| outputs.orchard.as_slice()),
+            )
+            .map_err(OrchardError::Custom)?;
             Ok(())
         })
         .map_err(|e| match e {
@@ -1504,6 +1527,9 @@ pub fn build_plan_with_keys(
                     wire_ironwood_anchor,
                     keys,
                     network,
+                    before_shape
+                        .as_ref()
+                        .map(|outputs| outputs.ironwood.as_slice()),
                 )
                 .map_err(OrchardError::Custom)?;
                 Ok(())
@@ -1527,24 +1553,21 @@ pub fn build_plan_with_keys(
         ironwood_trailer: ironwood.trailer,
     };
 
-    Ok(Plan {
+    let mut plan = Plan {
         stream,
         global,
         orchard_real_spends: orchard.real_spends,
         ironwood_real_spends: ironwood.real_spends,
-        // Across both pools: the device spends one shared budget, because
-        // Ironwood repeats Orchard's note format
-        // (`claim_displayed_shielded_output` takes `TxInfo`, not a per-pool
-        // slot).
-        displayed_shielded_outputs: orchard.displayed_outputs + ironwood.displayed_outputs,
-        shielded_change_outputs: keys.map(|_| orchard.change_outputs + ironwood.change_outputs),
-        displayed_memos: keys.map(|_| {
-            let mut memos = orchard.displayed_memos;
-            memos.extend(ironwood.displayed_memos);
-            memos
-        }),
+        shielded_outputs: ShieldedOutputClassifications {
+            orchard: orchard.outputs,
+            ironwood: ironwood.outputs,
+            policy,
+        },
+        displayed_memos: None,
         missing_zip32,
-    })
+    };
+    plan.displayed_memos = keys.map(|_| plan.review_memos(policy).collect());
+    Ok(plan)
 }
 
 /// One converted shielded bundle.
@@ -1553,16 +1576,7 @@ struct BundleRecords {
     actions: Vec<ShieldedActionRecord>,
     trailer: Option<BundleTrailerRecord>,
     real_spends: Vec<usize>,
-    /// Outputs of this bundle the device will display. See
-    /// [`Plan::displayed_shielded_outputs`] for the rule and its fallback.
-    displayed_outputs: usize,
-    /// Outputs of this bundle addressed to the account's internal scope. Zero
-    /// when no viewing keys were supplied, in which case the caller discards
-    /// it rather than reporting it as a count.
-    change_outputs: usize,
-    /// The displayed outputs' memos, classified, in action order. Empty when
-    /// no viewing keys were supplied.
-    displayed_memos: Vec<(Section, usize, MemoDisplay)>,
+    outputs: Vec<ShieldedOutput>,
     missing_zip32: Vec<(Section, usize)>,
 }
 
@@ -1601,12 +1615,14 @@ fn convert_bundle(
     wire_anchor: Option<[u8; 32]>,
     keys: Option<&crate::viewing::AccountViewingKeys>,
     network: Option<NetworkType>,
+    before_shape: Option<&[ShieldedOutput]>,
 ) -> Result<BundleRecords, PlanError> {
     let mut out = BundleRecords::default();
 
     // Sized up front: the records are wiped on drop, but a `Vec` that grows
     // moves them and leaves the old buffer behind unwiped.
     out.actions.reserve_exact(bundle.actions().len());
+    out.outputs.reserve_exact(bundle.actions().len());
 
     if bundle.actions().is_empty() {
         // An empty bundle carries no trailer: `docs/PCZT_APDU.md`, "Bundle
@@ -1867,60 +1883,10 @@ fn convert_bundle(
             out.real_spends.push(index);
         }
 
-        // The review-budget count. `value` is the *output's* value, not the
-        // spend's: it is the output that gets a screen.
-        //
-        // The device's order is: internal IVK (change, no screen) → external
-        // OVK (displayed) → zero-valued dummy (no screen) → refuse.
-        // `opens_as_change` is the first trial, with the same key on the same
-        // bytes. A nonzero output is then displayed without asking (a nonzero
-        // output that opens under neither key is one the device refuses
-        // outright, and counting it is the safe direction); a zero-valued one
-        // is displayed iff the external OVK opens it, which is what tells a
-        // memo-only output from a padding dummy. See
-        // [`Plan::displayed_shielded_outputs`] for the reasoning, and for what
-        // this count means when `keys` is `None`.
-        //
-        // Both trials select their domain from `bundle_version`, and a
-        // version `orchard` has no domain for stops the classification rather
-        // than answering it: see [`PlanError::UnsupportedBundleVersion`].
-        let no_domain = |error: UnsupportedBundleVersion| PlanError::UnsupportedBundleVersion {
-            section,
-            index,
-            bundle_version: error.bundle_version(),
-        };
-        let is_change = keys
-            .map(|k| k.opens_as_change(action, bundle_version))
-            .transpose()
-            .map_err(no_domain)?
-            .unwrap_or(false);
-        if is_change {
-            // Change gets no screen, and the device runs no further trial.
-            out.change_outputs += 1;
-        } else {
-            // `transpose` rather than a flatten: the two comparisons below
-            // read `None` (no keys were supplied) apart from `Some(None)`
-            // (keys were supplied and did not open the output), and only the
-            // second is the device's refusal.
-            let recovered = keys
-                .map(|k| k.recover_output(action, bundle_version))
-                .transpose()
-                .map_err(no_domain)?;
-            // The device's fourth step: a nonzero output that opened under
-            // neither key is refused outright, and with keys the host knows.
-            if recovered == Some(None) && value != 0 {
-                return Err(PlanError::UndecryptableOutput { section, index });
-            }
-            if value != 0 || matches!(recovered, Some(Some(_))) {
-                out.displayed_outputs += 1;
-                // With keys every displayed output was just opened, so its
-                // memo is in hand for the retention budget.
-                if let Some(Some(memo)) = &recovered {
-                    out.displayed_memos
-                        .push((section, index, memo_display(memo)));
-                }
-            }
-        }
+        out.outputs.push(match before_shape {
+            Some(outputs) => outputs[index],
+            None => ShieldedOutput::classify(action, bundle_version, keys, section, index)?,
+        });
 
         out.actions.push(ShieldedActionRecord {
             cv_net: action.cv_net().to_bytes(),

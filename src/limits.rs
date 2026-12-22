@@ -85,6 +85,8 @@ pub const MEMO_HASH_DISPLAY_LEN: usize = 64;
 /// tripwire that says so).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceBounds {
+    /// How the app recognizes undeclared shielded outputs.
+    pub(crate) shielded_output_policy: ShieldedOutputPolicy,
     /// `MAX_PCZT_TRANSPARENT_INPUTS_NUMBER`.
     pub(crate) transparent_inputs: usize,
     /// `MAX_PCZT_TRANSPARENT_OUTPUTS_NUMBER`.
@@ -179,6 +181,19 @@ pub struct DeviceBounds {
     pub(crate) nu7_branch: bool,
 }
 
+/// The device's recognition of undeclared shielded outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShieldedOutputPolicy {
+    /// A compact IVK match establishes change, and trials precede the dummy check.
+    Legacy,
+    /// Full IVK decryption establishes change, and zero-valued outputs are dummies.
+    #[allow(
+        dead_code,
+        reason = "no supported firmware bounds select this policy yet"
+    )]
+    AuthenticatedChange,
+}
+
 impl DeviceBounds {
     /// `MAX_PCZT_TRANSPARENT_INPUTS_NUMBER`.
     pub const fn transparent_inputs(&self) -> usize {
@@ -244,6 +259,7 @@ impl DeviceBounds {
     /// with an uninitialized context; see
     /// [`DeviceBounds::hashed_memo_review`].
     pub const V3_9_2: DeviceBounds = DeviceBounds {
+        shielded_output_policy: ShieldedOutputPolicy::Legacy,
         transparent_inputs: 10,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
         orchard_actions: 10,
@@ -267,6 +283,7 @@ impl DeviceBounds {
     /// reason. Its memo hash is still taken with an uninitialized context;
     /// see [`DeviceBounds::hashed_memo_review`].
     pub const V3_9_3: DeviceBounds = DeviceBounds {
+        shielded_output_policy: ShieldedOutputPolicy::Legacy,
         transparent_inputs: 32,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
         orchard_actions: 32,
@@ -286,6 +303,7 @@ impl DeviceBounds {
     /// taken with an initialized context, so a hashed memo is reviewable; see
     /// [`DeviceBounds::hashed_memo_review`].
     pub const V3_9_4: DeviceBounds = DeviceBounds {
+        shielded_output_policy: ShieldedOutputPolicy::Legacy,
         transparent_inputs: 32,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
         orchard_actions: 32,
@@ -315,6 +333,7 @@ impl DeviceBounds {
     /// [`DeviceBounds::for_caps`] declines to choose for it; the other is
     /// [`DeviceBounds::MOST_PERMISSIVE`].
     pub const MOST_RESTRICTIVE: DeviceBounds = DeviceBounds {
+        shielded_output_policy: ShieldedOutputPolicy::Legacy,
         transparent_inputs: 10,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
         orchard_actions: 10,
@@ -341,6 +360,7 @@ impl DeviceBounds {
     /// [`DeviceBounds::MOST_RESTRICTIVE`], which is the conservative one of the
     /// two.
     pub const MOST_PERMISSIVE: DeviceBounds = DeviceBounds {
+        shielded_output_policy: ShieldedOutputPolicy::Legacy,
         transparent_inputs: 32,
         transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
         orchard_actions: 32,
@@ -973,13 +993,29 @@ pub enum LimitViolation {
     /// included, so it is empty exactly when this plan counts no transparent
     /// output, no displayed shielded output and no shielded change.
     ///
-    /// Raised only for a plan built with the account's viewing keys, whose
-    /// shielded counts are the device's own. Without them the host cannot
-    /// tell a zero-valued output the account's OVK opens — which the device
-    /// lists — from a padding dummy, so a plan with no nonzero output is
-    /// streamed and the device decides. Only a degenerate or tampered PCZT
-    /// has this shape; no wallet builds one to spend.
+    /// Firmware that skips undeclared zero-valued shielded notes has an empty
+    /// review if every shielded output is zero and there are no transparent
+    /// outputs, even without viewing keys. On legacy firmware, the host
+    /// needs the keys to distinguish a reviewable zero-valued note from padding.
     NoReviewableOutputs,
+    /// A zero-valued shielded payment would be skipped by the device,
+    /// including any memo. The host identified it by outgoing recovery,
+    /// an authenticated internal memo with content, or a validated `user_address`.
+    ZeroValuedOutputNotReviewed {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
+    /// The compact incoming trial matched, but neither full incoming
+    /// decryption nor outgoing recovery succeeded on an app that requires
+    /// full authentication.
+    ShieldedOutputAuthenticationRequired {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
     /// The connected app is too old for the Ironwood pool.
     IronwoodUnsupported {
         /// The version reported by the device.
@@ -1257,6 +1293,14 @@ impl core::fmt::Display for LimitViolation {
                 "the transaction's transparent inputs plus its shielded value balances are less \
                  than its transparent outputs, so its fee is negative, which the device refuses \
                  at the review"
+            ),
+            LimitViolation::ZeroValuedOutputNotReviewed { section, index } => write!(
+                f,
+                "{section} {index} is a payment, but the app does not show zero-valued outputs"
+            ),
+            LimitViolation::ShieldedOutputAuthenticationRequired { section, index } => write!(
+                f,
+                "{section} {index} does not open under the app's authenticated output review"
             ),
             LimitViolation::NoReviewableOutputs => write!(
                 f,

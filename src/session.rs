@@ -73,7 +73,9 @@ use crate::limits::{
     path_compliance_error, validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation, Section,
 };
 use crate::pairing::{device_identity_path, DeviceIdentity};
-use crate::plan::{build_plan_with_keys, validate_plan, Plan, PlanError};
+use crate::plan::{
+    build_plan_for_bounds, rebuild_plan_after_shape, validate_plan, Plan, PlanError,
+};
 use crate::shape::{derivation_account, ChangeInfo, ShapeError, ShapeParams, HARDENED};
 use crate::viewing::{AccountViewingKeys, TransparentAccountKey};
 
@@ -359,7 +361,7 @@ impl core::error::Error for LedgerViolation {
 /// [`SessionError::AccountMismatch`], say — uses [`preflight`].
 ///
 /// It is deliberately callable *before* [`crate::shape`] has stamped the
-/// derivation paths: [`build_plan_with_keys`] substitutes a placeholder for a missing
+/// derivation paths: [`crate::plan::build_plan_with_keys`] substitutes a placeholder for a missing
 /// `zip32_derivation` and records it in [`Plan::missing_zip32`], so a
 /// not-yet-shaped PCZT still validates. Returns every violation found, not just
 /// the first.
@@ -399,7 +401,7 @@ pub fn validate_for_ledger(
 /// `Err` with every [`LedgerViolation`] found:
 /// [`LedgerViolation::SaplingPresent`] for a Sapling bundle,
 /// [`LedgerViolation::Plan`] when the plan cannot be built (see
-/// [`build_plan_with_keys`]), and one [`LedgerViolation::Limit`] per violation
+/// [`crate::plan::build_plan_with_keys`]), and one [`LedgerViolation::Limit`] per violation
 /// [`validate_plan`] reports.
 pub fn validate_for_ledger_with_keys(
     pczt: &Pczt,
@@ -415,7 +417,7 @@ fn validate_pczt(
     keys: Option<&AccountViewingKeys>,
     replacement_change: Option<&ChangeInfo>,
 ) -> Result<Plan, Vec<LedgerViolation>> {
-    let plan = build_plan_with_keys(pczt, keys).map_err(|e| match e {
+    let plan = build_plan_for_bounds(pczt, keys, bounds).map_err(|e| match e {
         PlanError::SaplingPresent => vec![LedgerViolation::SaplingPresent],
         other => vec![LedgerViolation::Plan(other)],
     })?;
@@ -1055,9 +1057,9 @@ impl core::fmt::Debug for LedgerSignSession {
 /// path of an existing change derivation being replaced is checked after
 /// shaping; its original pubkey and script are still checked beforehand.
 ///
-/// Both passes are wanted, so both run. The cost is one extra plan build per
-/// call, which for a transaction carrying viewing keys is also one extra
-/// trial decryption per action.
+/// The second pass reuses the first pass's output classifications. Shaping
+/// only edits derivation metadata; it cannot change the trial inputs or
+/// reorder actions.
 fn prepare(
     pczt: Pczt,
     caps: &DeviceCaps,
@@ -1077,7 +1079,7 @@ fn prepare(
                 version: caps.version(),
             })?,
     };
-    validate_pczt(
+    let before = validate_pczt(
         &pczt,
         &bounds,
         params.viewing_keys.as_ref(),
@@ -1106,7 +1108,8 @@ fn prepare(
             }
             _ => SessionError::Validation(violations),
         }
-    })?;
+    })?
+    .into_shielded_outputs();
 
     let shaped = crate::shape::shape_for_device(
         pczt,
@@ -1119,7 +1122,7 @@ fn prepare(
     )
     .map_err(SessionError::Shape)?;
 
-    let plan = build_plan_with_keys(shaped.pczt(), params.viewing_keys.as_ref())
+    let plan = rebuild_plan_after_shape(shaped.pczt(), params.viewing_keys.as_ref(), before)
         .map_err(|e| SessionError::Validation(vec![LedgerViolation::Plan(e)]))?;
 
     // Shaping is supposed to have removed every gap; if one survived, the

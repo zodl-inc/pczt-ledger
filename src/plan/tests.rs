@@ -3,6 +3,8 @@ use crate::limits::*;
 use crate::plan::validate_plan;
 use crate::test_support::{p2pkh_script, transparent_change_derivation, v5_plan};
 
+use super::{ShieldedOutput, ShieldedOutputClassifications};
+
 /// Two transparent change outputs are refused with no viewing key at all: the
 /// transparent half of the change-output limit is read off the records, so it does
 /// not wait for the shielded half to become countable.
@@ -73,10 +75,12 @@ fn the_change_output_limit_comes_from_the_bounds() {
 /// make those counts exact, and streamed when they do not.
 #[test]
 fn a_review_with_no_outputs_is_refused_with_viewing_keys() {
-    let empty_review = |displayed: usize, change: Option<usize>| crate::plan::Plan {
-        displayed_shielded_outputs: displayed,
-        shielded_change_outputs: change,
-        ..v5_plan_with_outputs(Vec::new())
+    let review = |orchard: Vec<ShieldedOutput>, keys_present: bool| {
+        let mut plan = v5_plan_with_outputs(Vec::new());
+        plan.shielded_outputs.orchard = orchard;
+        plan.displayed_memos =
+            keys_present.then(|| plan.review_memos(ShieldedOutputPolicy::Legacy).collect());
+        plan
     };
     let refused = |plan: &crate::plan::Plan| {
         validate_plan(plan, &DeviceBounds::V3_9_4)
@@ -85,18 +89,28 @@ fn a_review_with_no_outputs_is_refused_with_viewing_keys() {
             .contains(&LimitViolation::NoReviewableOutputs)
     };
 
-    assert!(refused(&empty_review(0, Some(0))));
+    assert!(refused(&review(Vec::new(), true)));
     // A shielded change output is on the device's list, and so is a
     // displayed one; either is enough.
-    assert!(!refused(&empty_review(0, Some(1))));
-    assert!(!refused(&empty_review(1, Some(0))));
+    assert!(!refused(&review(
+        vec![ShieldedOutput::TEST_NONZERO_CHANGE],
+        true
+    )));
+    assert!(!refused(&review(
+        vec![ShieldedOutput::TEST_NONZERO_PAYMENT],
+        true
+    )));
     // Without keys a zero-valued output the OVK opens cannot be told from
     // padding, so nothing is refused.
-    assert!(!refused(&empty_review(0, None)));
+    assert!(!refused(&review(Vec::new(), false)));
     // A transparent output is always on the list.
     let with_transparent = crate::plan::Plan {
-        displayed_shielded_outputs: 0,
-        shielded_change_outputs: Some(0),
+        displayed_memos: Some(Vec::new()),
+        shielded_outputs: ShieldedOutputClassifications {
+            orchard: Vec::new(),
+            ironwood: Vec::new(),
+            policy: ShieldedOutputPolicy::Legacy,
+        },
         ..v5_plan_with_outputs(vec![TransparentOutputRecord {
             value: 1,
             script_pubkey: p2pkh_script(),
@@ -104,6 +118,75 @@ fn a_review_with_no_outputs_is_refused_with_viewing_keys() {
         }])
     };
     assert!(!refused(&with_transparent));
+}
+
+#[test]
+fn modern_review_limits_exclude_zero_change_and_memos_but_refuse_zero_payments() {
+    let legacy = DeviceBounds::V3_9_3;
+    let modern = DeviceBounds {
+        shielded_output_policy: ShieldedOutputPolicy::AuthenticatedChange,
+        ..legacy
+    };
+    let plan_with = |output| {
+        let mut plan = v5_plan_with_outputs(Vec::new());
+        plan.shielded_outputs.orchard = vec![output];
+        plan.displayed_memos = Some(plan.review_memos(ShieldedOutputPolicy::Legacy).collect());
+        plan
+    };
+    let zero_change = plan_with(ShieldedOutput::TEST_NONZERO_CHANGE.with_zero_value());
+    assert_eq!(zero_change.shielded_change_outputs(), Some(1));
+    assert!(validate_plan(&zero_change, &legacy).is_ok());
+    assert_eq!(
+        validate_plan(&zero_change, &modern),
+        Err(vec![LimitViolation::NoReviewableOutputs])
+    );
+    assert!(validate_plan(&plan_with(ShieldedOutput::TEST_NONZERO_CHANGE), &modern).is_ok());
+
+    let zero_payment = plan_with(ShieldedOutput::TEST_NONZERO_PAYMENT.with_zero_value());
+    assert_eq!(zero_payment.displayed_shielded_outputs(), 1);
+    assert_eq!(
+        validate_plan(&zero_payment, &legacy),
+        Err(vec![LimitViolation::HashedMemoUnsupported {
+            section: Section::Orchard,
+            index: 0
+        }])
+    );
+    assert_eq!(
+        validate_plan(&zero_payment, &modern),
+        Err(vec![
+            LimitViolation::ZeroValuedOutputNotReviewed {
+                section: Section::Orchard,
+                index: 0
+            },
+            LimitViolation::NoReviewableOutputs,
+        ])
+    );
+}
+
+#[test]
+fn modern_review_detects_all_zero_shielded_outputs_without_viewing_keys() {
+    let legacy = DeviceBounds::V3_9_4;
+    let modern = DeviceBounds {
+        shielded_output_policy: ShieldedOutputPolicy::AuthenticatedChange,
+        ..legacy
+    };
+    let mut plan = v5_plan_with_outputs(Vec::new());
+    assert!(validate_plan(&plan, &modern).is_ok());
+    plan.shielded_outputs.orchard =
+        vec![ShieldedOutput::TEST_NONZERO_WITHOUT_KEYS.with_zero_value()];
+    assert!(validate_plan(&plan, &legacy).is_ok());
+    assert_eq!(
+        validate_plan(&plan, &modern),
+        Err(vec![LimitViolation::NoReviewableOutputs])
+    );
+    plan.stream
+        .transparent_outputs
+        .push(TransparentOutputRecord {
+            value: 1,
+            script_pubkey: p2pkh_script(),
+            derivation: None,
+        });
+    assert!(validate_plan(&plan, &modern).is_ok());
 }
 
 /// A V5 plan with no transparent inputs and the given outputs, built without
@@ -125,8 +208,11 @@ fn v5_plan_with_outputs(outputs: Vec<TransparentOutputRecord>) -> crate::plan::P
         },
         orchard_real_spends: Vec::new(),
         ironwood_real_spends: Vec::new(),
-        displayed_shielded_outputs: 1,
-        shielded_change_outputs: None,
+        shielded_outputs: ShieldedOutputClassifications {
+            orchard: vec![ShieldedOutput::TEST_NONZERO_WITHOUT_KEYS],
+            ironwood: Vec::new(),
+            policy: ShieldedOutputPolicy::Legacy,
+        },
         displayed_memos: None,
         missing_zip32: Vec::new(),
     }

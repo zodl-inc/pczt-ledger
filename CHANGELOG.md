@@ -14,6 +14,7 @@ and this library adheres to Rust's notion of
 - `plan::PlanError::UserAddressRefused` and `plan::UserAddressRefusal`.
 - `shape::ShapeError::Encoding` and `shape::PcztEncodingReason`.
 - `limits::LimitViolation::{ShieldedPathMismatch, ShieldedValueSumMismatch}`.
+- `limits::LimitViolation::{ShieldedOutputAuthenticationRequired, ZeroValuedOutputNotReviewed}`.
 
 ### Changed
 
@@ -39,6 +40,12 @@ and this library adheres to Rust's notion of
   replaces an existing change derivation. Ironwood deposits remain allowed.
   Raw shielded records must share a single ZIP 32 path, and each bundle
   trailer must match its recorded spends less outputs.
+- Ledger preflight reuses shielded output classifications after stamping
+  derivation metadata.
+- For bounds that skip undeclared zero-valued shielded outputs, a validated
+  `user_address` or nonempty authenticated internal memo identifies a payment
+  that would go unreviewed. Preflight also refuses all-zero shielded reviews
+  without transparent outputs even when no viewing keys were supplied.
 
 ## [0.1.0-pre.0] - 2026-10-02
 

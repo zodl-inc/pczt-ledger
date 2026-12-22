@@ -232,20 +232,33 @@ impl AccountViewingKeys {
         action: &orchard::pczt::Action,
         bundle_version: BundleVersion,
     ) -> Result<bool, UnsupportedBundleVersion> {
-        let Some((note, recipient)) =
-            action.decrypt_compact_output_with_ivk(&self.internal_ivk, bundle_version)?
-        else {
-            return Ok(false);
-        };
-        let output = action.output();
-        let (Some(declared_recipient), Some(declared_value)) = (output.recipient(), output.value())
-        else {
-            return Ok(false);
-        };
-        let same_value = note.value().inner().ct_eq(&declared_value.inner());
-        let same_recipient = recipient.to_raw_address_bytes()[..]
-            .ct_eq(&declared_recipient.to_raw_address_bytes()[..]);
-        Ok(bool::from(same_value & same_recipient))
+        Ok(action
+            .decrypt_compact_output_with_ivk(&self.internal_ivk, bundle_version)?
+            .is_some_and(|(note, recipient)| matches_declaration(action, &note, &recipient)))
+    }
+
+    /// Recovers the authenticated memo of an internal note matching the wire declaration.
+    pub(crate) fn decrypt_change_memo(
+        &self,
+        action: &orchard::pczt::Action,
+        bundle_version: BundleVersion,
+    ) -> Result<Option<[u8; MEMO_SIZE]>, UnsupportedBundleVersion> {
+        Ok(action
+            .decrypt_output_with_ivk(&self.internal_ivk, bundle_version)?
+            .filter(|(note, recipient, _)| matches_declaration(action, note, recipient))
+            .map(|(_, _, memo)| memo))
+    }
+
+    /// Recovers the memo of an outgoing note matching the wire declaration.
+    pub(crate) fn recover_declared_output(
+        &self,
+        action: &orchard::pczt::Action,
+        bundle_version: BundleVersion,
+    ) -> Result<Option<[u8; MEMO_SIZE]>, UnsupportedBundleVersion> {
+        Ok(self
+            .recover_note(action, bundle_version)?
+            .filter(|(note, recipient, _)| matches_declaration(action, note, recipient))
+            .map(|(_, _, memo)| memo))
     }
 
     /// Opens an action's output under this account's **external** outgoing
@@ -285,10 +298,35 @@ impl AccountViewingKeys {
         action: &orchard::pczt::Action,
         bundle_version: BundleVersion,
     ) -> Result<Option<[u8; MEMO_SIZE]>, UnsupportedBundleVersion> {
-        Ok(action
-            .recover_output_with_ovk(&self.fvk.to_ovk(Scope::External), bundle_version)?
+        Ok(self
+            .recover_note(action, bundle_version)?
             .map(|(_note, _recipient, memo)| memo))
     }
+
+    fn recover_note(
+        &self,
+        action: &orchard::pczt::Action,
+        bundle_version: BundleVersion,
+    ) -> Result<Option<(orchard::Note, orchard::Address, [u8; MEMO_SIZE])>, UnsupportedBundleVersion>
+    {
+        action.recover_output_with_ovk(&self.fvk.to_ovk(Scope::External), bundle_version)
+    }
+}
+
+fn matches_declaration(
+    action: &orchard::pczt::Action,
+    note: &orchard::Note,
+    recipient: &orchard::Address,
+) -> bool {
+    let output = action.output();
+    let (Some(declared_recipient), Some(declared_value)) = (output.recipient(), output.value())
+    else {
+        return false;
+    };
+    let same_value = note.value().inner().ct_eq(&declared_value.inner());
+    let same_recipient =
+        recipient.to_raw_address_bytes()[..].ct_eq(&declared_recipient.to_raw_address_bytes()[..]);
+    bool::from(same_value & same_recipient)
 }
 
 #[cfg(test)]
