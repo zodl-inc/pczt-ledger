@@ -1,11 +1,8 @@
 //! APDU layer: constants, command framing and the ≤255-byte chunker.
 //!
-//! Every constant and rule in this module is pinned to `LedgerHQ/app-zcash`
-//! commit `1a0f649` (v3.9.4, `main`); nothing it covers differs from
-//! `22dc385` (v3.9.3), which the citations below name. v3.9.3 and v3.9.2
-//! (`0e048bb`) are still supported; where they differ, the difference is
-//! version-gated through [`crate::limits::DeviceBounds`] rather than
-//! recompiled.
+//! The standard PCZT stream is pinned to `LedgerHQ/app-zcash` commit
+//! `3cabb654` (v3.12.0). Release-specific validation runs through
+//! [`crate::limits::DeviceCaps`] and [`crate::limits::DeviceBounds`].
 //!
 //! - `docs/APDU.md` — instruction table, P1/P2 semantics, response shapes.
 //! - `docs/PCZT_APDU.md` — PCZT payload framing and the packet-sequence rules.
@@ -384,11 +381,20 @@ pub fn chunk_bytes(data: &[u8]) -> Vec<&[u8]> {
 /// this crate builds is empty: every group opens with a `CompactSize` or a
 /// fixed field.
 pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    pack_groups_with_ends(groups, |_, _| {})
+}
+
+/// Reports `(group_index, packet_index)` after each group's last packet.
+fn pack_groups_with_ends(
+    groups: &[Vec<u8>],
+    mut group_end: impl FnMut(usize, usize),
+) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
-    for group in groups {
+    for (index, group) in groups.iter().enumerate() {
         for chunk in chunk_bytes(group) {
             packets.push(chunk.to_vec());
         }
+        group_end(index, packets.len() - 1);
     }
     if packets.is_empty() {
         packets.push(Vec::new());
@@ -409,7 +415,17 @@ pub fn pack_groups(groups: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// transparent commands ignore P2 and the crate's encoders pass
 /// [`Finish::Continue`] for them.
 pub fn chunk_command(ins: Ins, groups: &[Vec<u8>], finish: Finish) -> Vec<Apdu> {
-    let packets = pack_groups(groups);
+    chunk_command_with_group_ends(ins, groups, finish, |_, _| {})
+}
+
+/// Chunks the command and reports the packet that terminates each field group.
+fn chunk_command_with_group_ends(
+    ins: Ins,
+    groups: &[Vec<u8>],
+    finish: Finish,
+    group_end: impl FnMut(usize, usize),
+) -> Vec<Apdu> {
+    let packets = pack_groups_with_ends(groups, group_end);
     let total = packets.len();
 
     packets
@@ -456,11 +472,12 @@ pub const MAX_CMD_NOT_ACCEPTED_RETRIES: u32 = 32;
 pub enum StatusWord {
     /// `0x9000` — success.
     Ok,
-    /// `0x6985` — `AppSW::Deny`, the user rejected the review or the address.
+    /// `0x6985` — `AppSW::Deny`, a cancellation-like terminal response.
     ///
-    /// Note the app's own comment: 0x6985 is *user denial* here, and the ISO
-    /// "conditions of use not satisfied" meaning moved to the adjacent
-    /// [`StatusWord::ConditionsOfUseNotSatisfied`] (`0x6986`).
+    /// At final PCZT review on v3.11.1 and later, this also covers device
+    /// refusals (`refuse_reviewed_outputs` in `src/parser/pczt/common.rs`).
+    /// The app reports the ISO "conditions of use not satisfied" meaning
+    /// with [`StatusWord::ConditionsOfUseNotSatisfied`] (`0x6986`).
     Deny,
     /// `0x6986` — `AppSW::ConditionsOfUseNotSatisfied`: the request
     /// contradicts what the user approved. Chiefly a change output bound to an
@@ -608,7 +625,8 @@ pub enum StatusWord {
 pub enum StatusClass {
     /// `0x9000`; carry on.
     Ok,
-    /// The user declined on the device. Not an error to report as a fault.
+    /// The user declined or the device returned an indistinguishable refusal.
+    /// This ends the exchange without approval.
     UserCancel,
     /// The device is not running the Zcash app (or not a version that knows
     /// this instruction). Ask the user to open the right app.

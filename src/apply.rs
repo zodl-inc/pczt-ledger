@@ -31,18 +31,26 @@
 //! pubkey. A wrong, swapped or corrupted signature is an [`ApplyError`], never
 //! a signed PCZT with a bad signature in it.
 
-use alloc::{boxed::Box, format, string::String, vec::Vec};
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 use pczt::{
     roles::{
-        signer::{Signer, SpendAuthSignature},
-        updater::Updater,
+        signer::{self, Signer, SpendAuthSignature},
+        updater::{TransparentError, Updater},
     },
-    Pczt,
+    ExtractError, Pczt,
 };
+use zcash_protocol::constants::V7_TX_VERSION;
 
 use crate::apdu::decode::SPEND_AUTH_SIG_LEN;
 use crate::apdu::encode::SIGHASH_ALL;
+use crate::limits::Network;
+use crate::shape::PcztEncodingReason;
 
 /// Everything the device produced during one ceremony.
 ///
@@ -130,6 +138,8 @@ impl DeviceSignatures {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyError {
+    /// The PCZT violates a transaction-wide invariant checked by a role.
+    InvalidPczt(pczt::ValidationError),
     /// A transparent signature was shorter than the smallest possible DER
     /// header.
     DerTooShort {
@@ -220,6 +230,7 @@ pub enum ApplyError {
 impl core::fmt::Display for ApplyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            ApplyError::InvalidPczt(error) => write!(f, "invalid PCZT: {error}"),
             ApplyError::DerTooShort { got } => write!(
                 f,
                 "a transparent signature of {got} byte(s) is shorter than the smallest possible \
@@ -285,6 +296,7 @@ impl core::fmt::Display for ApplyError {
 impl core::error::Error for ApplyError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            ApplyError::InvalidPczt(error) => Some(error),
             // `secp256k1::Error` implements `Error` only with its `std` feature.
             #[cfg(feature = "std")]
             ApplyError::DerInvalid(source) => Some(source),
@@ -428,11 +440,13 @@ pub fn normalize_ledger_der(bytes: &[u8]) -> Result<secp256k1::ecdsa::Signature,
 /// # Errors
 ///
 /// [`ApplyError::MissingInputDerivation`] for an input that carries no
-/// `bip32_derivation`, and [`ApplyError::Updater`] when the `pczt` Updater role
-/// refuses the PCZT.
+/// `bip32_derivation`, [`ApplyError::InvalidPczt`] for an invalid PCZT, and
+/// [`ApplyError::Updater`] for other errors from the `pczt` Updater role.
 pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
-    if pczt.transparent().inputs().is_empty() {
-        return Ok(pczt);
+    let has_inputs = !pczt.transparent().inputs().is_empty();
+    let updater = Updater::new(pczt).map_err(ApplyError::InvalidPczt)?;
+    if !has_inputs {
+        return Ok(updater.finish());
     }
 
     // The transparent Updater closure can only surface its own `UpdaterError`,
@@ -440,7 +454,7 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
     // in a slot and converted once the borrow ends.
     let mut precondition: Option<ApplyError> = None;
 
-    let updated = Updater::new(pczt)
+    let updated = updater
         .update_transparent_with(|mut updater| {
             let pubkeys: Vec<Vec<[u8; 33]>> = updater
                 .bundle()
@@ -464,7 +478,10 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
             }
             Ok(())
         })
-        .map_err(|e| ApplyError::Updater(format!("hash160 preimage: {e:?}")))?;
+        .map_err(|e| match e {
+            TransparentError::InvalidPczt(error) => ApplyError::InvalidPczt(error),
+            other => ApplyError::Updater(format!("hash160 preimage: {other:?}")),
+        })?;
 
     match precondition {
         Some(e) => Err(e),
@@ -482,17 +499,28 @@ pub fn stamp_hash160_preimages(pczt: Pczt) -> Result<Pczt, ApplyError> {
 ///
 /// As [`stamp_hash160_preimages`], plus
 /// [`ApplyError::TransparentSignature`] — naming the input — around everything
-/// [`normalize_ledger_der`] refuses, and [`ApplyError::Signer`] when the
-/// `pczt` Signer role rejects a signature: one that does not verify against
-/// the action's `rk` or the input's pubkey, or one for an index the PCZT does
-/// not have.
+/// [`normalize_ledger_der`] refuses, and [`ApplyError::Signer`] for V7,
+/// unknown coin types, or other Signer refusals, including invalid output
+/// addresses and signatures that do not verify.
 pub fn apply_device_signatures(
     pczt: Pczt,
     signatures: &DeviceSignatures,
 ) -> Result<Pczt, ApplyError> {
+    if *pczt.global().tx_version() == V7_TX_VERSION {
+        return Err(ApplyError::Signer(
+            "Ledger signing does not support V7".into(),
+        ));
+    }
     let pczt = stamp_hash160_preimages(pczt)?;
 
-    let mut signer = Signer::new(pczt).map_err(|e| ApplyError::Signer(format!("new: {e:?}")))?;
+    let coin_type = *pczt.global().coin_type();
+    let network = Network::from_coin_type(coin_type)
+        .map(Network::network_type)
+        .ok_or_else(|| ApplyError::Signer(format!("unknown coin type {coin_type}")))?;
+    let mut signer = Signer::new(pczt, network).map_err(|e| match e {
+        signer::Error::Extract(ExtractError::InvalidPczt(error)) => ApplyError::InvalidPczt(error),
+        other => ApplyError::Signer(format!("new: {other:?}")),
+    })?;
 
     for (index, sig) in &signatures.orchard {
         signer
@@ -540,7 +568,10 @@ pub fn apply_device_signatures_to_bytes(
 ) -> Result<Vec<u8>, ApplyError> {
     apply_device_signatures(pczt, signatures)?
         .serialize()
-        .map_err(|e| ApplyError::Encoding(format!("{e:?}")))
+        .map_err(|error| match PcztEncodingReason::from_pczt(error) {
+            Ok(reason) => ApplyError::Encoding(reason.to_string()),
+            Err(error) => ApplyError::InvalidPczt(error),
+        })
 }
 
 #[cfg(test)]

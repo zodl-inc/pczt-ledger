@@ -26,30 +26,39 @@
 //!   `alpha` or `zip32_derivation`.
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use core::convert::Infallible;
 
 use ff::PrimeField;
-use orchard::{
-    bundle::BundleVersion,
-    pczt::{UnsupportedBundleVersion, VerifyError},
-};
+use orchard::{bundle::BundleVersion, keys::Scope, pczt::VerifyError};
 use pczt::{
     roles::verifier::{OrchardError, TransparentError, Verifier},
     Pczt,
 };
+use zcash_address::{unified, ConversionError, TryFromAddress, ZcashAddress};
+use zcash_keys::address::Receiver;
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, OrchardProtocolRevision},
+    consensus::{BlockHeight, BranchId, NetworkType},
+    constants::V7_TX_VERSION,
     value::Zatoshis,
 };
+use zcash_transparent::address::TransparentAddress;
+use zip32::AccountId;
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, DerivationPath, ShieldedActionRecord, StreamPlan, TransparentDerivation,
+    BundleTrailerRecord, DerivationPath, OutputExtension, ShieldedActionRecord,
+    ShieldedOutputExtensions, ShieldedPool, StreamPlan, TransparentDerivation,
     TransparentInputRecord, TransparentOutputRecord, TxFormat, Zip32Derivation,
     NOTE_VERSION_IRONWOOD, ORCHARD_RAW_ADDRESS_SIZE, SEED_FINGERPRINT_SIZE,
 };
 use crate::limits::{
-    hash160, p2pkh_hash, validate_records, DeviceBounds, LimitViolation, Section,
-    MEMO_HASH_DISPLAY_LEN, V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
+    hash160, p2pkh_hash, valid_in_branch, validate_pczt_records, DeviceBounds, LimitViolation,
+    Network, OutputExtensionSupport, Section, ShieldedOutputPolicy, MEMO_HASH_DISPLAY_LEN,
+    V5_TX_VERSION, V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID,
 };
+
+mod shielded_output;
+
+pub(crate) use self::shielded_output::{Review, ShieldedOutput};
 
 /// The `common::Global` fields the `PCZT_HEADER` record needs.
 ///
@@ -137,6 +146,18 @@ impl GlobalFields {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PlanError {
+    /// The PCZT violates a transaction-wide invariant checked by the Verifier.
+    InvalidPczt(pczt::ValidationError),
+    /// The output's `user_address` does not identify its paid receiver on the
+    /// transaction's network.
+    UserAddressRefused {
+        /// The output's section.
+        section: Section,
+        /// The output's index within the section.
+        index: usize,
+        /// Why the address was refused.
+        reason: UserAddressRefusal,
+    },
     /// `tx_version` / `version_group_id` are not a V5 or V6 pair.
     UnsupportedTxVersion {
         /// The transaction version.
@@ -150,8 +171,8 @@ pub enum PlanError {
     /// The device refuses it at the header (`BranchId::try_from` in
     /// `parse_global`, `src/parser/pczt/common.rs` @ `22dc385`) and the `pczt`
     /// extractor refuses it in the return path (`UnknownConsensusBranchId`).
-    /// The device's set is smaller: every known app also refuses NU7, which
-    /// this crate's `zcash_protocol` knows; that refusal is
+    /// The device's set can be smaller: older app versions also refuse newer
+    /// consensus branches this crate knows; that refusal is
     /// [`crate::limits::LimitViolation::BranchIdUnsupportedByDevice`].
     UnknownBranchId {
         /// The value in the PCZT.
@@ -164,18 +185,8 @@ pub enum PlanError {
         /// The value in the PCZT.
         got: u32,
     },
-    /// A V6 transaction tagged with a branch whose Orchard protocol revision
-    /// is below V3 — NU5 through NU6.2 — although the v6 format exists only
-    /// from NU6.3.
-    ///
-    /// Nothing before the return path notices: the host's version check reads
-    /// only the `(tx_version, version_group_id)` pair, the `pczt` Verifier
-    /// accepts any branch from NU5 on, and the device accepts whatever
-    /// `BranchId::try_from` accepts and uses it only in its digest
-    /// personalization. The user would review and approve, the device would
-    /// sign, and `Pczt::extract_tx_data` would then refuse the result with
-    /// `UnsupportedConsensusBranchId`. The `pczt` Creator never builds such a
-    /// PCZT; the edit is five bytes of the serialized `Global`.
+    /// The branch supports V5 but does not carry the declared transaction
+    /// version; V6 requires NU6.3 or later.
     BranchIdVersionMismatch {
         /// The value in the PCZT.
         got: u32,
@@ -214,6 +225,11 @@ pub enum PlanError {
         index: usize,
         /// Number of entries found.
         got: usize,
+    },
+    /// Shaping did not preserve the number of outputs in a section.
+    ShapedOutputCountChanged {
+        /// The affected section.
+        section: Section,
     },
     /// A transparent input requires a lock time.
     ///
@@ -375,7 +391,7 @@ pub enum PlanError {
     ///
     /// Which domain an output was encrypted under is a property of its
     /// bundle — the value pool paired with the protocol version — and
-    /// `orchard` owns that mapping ([`UnsupportedBundleVersion`]).
+    /// `orchard` owns that mapping ([`orchard::pczt::UnsupportedBundleVersion`]).
     /// For a pair it has no domain for, neither of the two trials
     /// [`Plan::displayed_shielded_outputs`] reproduces can be run, so the
     /// output is not classifiable as change, as displayed or as a dummy.
@@ -399,28 +415,26 @@ pub enum PlanError {
         /// The bundle version that has no note encryption domain.
         bundle_version: BundleVersion,
     },
-    /// A nonzero shielded output that opens under neither of the account's
-    /// keys, which the device refuses mid-stream with `"PCZT orchard output
-    /// could not be decrypted"`.
+    /// A nonzero shielded output that opens neither as change, as an
+    /// outgoing payment, nor under any supplied sibling account's key.
     ///
-    /// The device's trial order is internal IVK (change), then external OVK
-    /// (displayed), then the zero-value dummy check; a nonzero output that
-    /// fails the first two has nowhere to go. With the account's viewing keys
-    /// the host runs the same two trials, so this is exactly the device's
-    /// refusal pulled forward. It reaches every nonzero output the wallet did
-    /// not encrypt under the account's own external OVK — `OvkPolicy::Discard`,
-    /// which leaves no recoverable `out_ciphertext` (`ovk: None`), and
-    /// `OvkPolicy::Custom` under any other key — and a PCZT built for another
-    /// account whose spends do not name a key, a transparent-to-shielded
-    /// transaction, which the spend-side binding cannot catch. Without keys
-    /// the host cannot tell, and streams it. See
-    /// [`Plan::displayed_shielded_outputs`], "Which outgoing viewing keys an
-    /// account can use".
+    /// Without viewing keys the host cannot determine whether the device can
+    /// open an output. See [`crate::viewing`].
     UndecryptableOutput {
         /// Which pool.
         section: Section,
         /// Index of the action.
         index: usize,
+    },
+    /// An output opens under keys supplied for the spending account as a
+    /// destination account. The device does not accept this declaration.
+    DeclaredAccountIsSpent {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+        /// The spending account.
+        account: zip32::AccountId,
     },
     /// A note value above `MAX_MONEY`, which the device refuses at the
     /// action's value packet (`read_orchard_value` goes through
@@ -500,6 +514,17 @@ pub enum PlanError {
 impl core::fmt::Display for PlanError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            PlanError::InvalidPczt(error) => write!(f, "invalid PCZT: {error}"),
+            PlanError::UserAddressRefused {
+                section,
+                index,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "{section} {index} records the address the user entered, but {reason}"
+                )
+            }
             PlanError::UnsupportedTxVersion {
                 tx_version,
                 version_group_id,
@@ -551,6 +576,9 @@ impl core::fmt::Display for PlanError {
                 "transparent output {index} carries {got} bip32_derivation entries; the wire \
                  format has a slot for zero or one"
             ),
+            PlanError::ShapedOutputCountChanged { section } => {
+                write!(f, "shaping changed the number of {section} outputs")
+            }
             PlanError::TransparentLockTimeRequired { index } => write!(
                 f,
                 "transparent input {index} requires a lock time, which the device's compact APDU \
@@ -636,6 +664,15 @@ impl core::fmt::Display for PlanError {
                  internal incoming viewing key nor its external outgoing viewing key; the \
                  device refuses it mid-stream as an output it cannot decrypt"
             ),
+            PlanError::DeclaredAccountIsSpent {
+                section,
+                index,
+                account,
+            } => write!(
+                f,
+                "{section} {index} would declare the spending account {} as a destination",
+                u32::from(*account)
+            ),
             PlanError::ValueOutOfRange {
                 section,
                 index,
@@ -681,13 +718,101 @@ impl core::fmt::Display for PlanError {
     }
 }
 
-impl core::error::Error for PlanError {}
+impl core::error::Error for PlanError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidPczt(error) => Some(error),
+            Self::UserAddressRefused { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// Why an output's `user_address` was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UserAddressRefusal {
+    /// The string is not a Zcash address.
+    NotAnAddress,
+    /// The address is for a different network.
+    WrongNetwork {
+        /// The transaction's network.
+        expected: NetworkType,
+        /// The address's network.
+        actual: NetworkType,
+    },
+    /// The address does not contain the paid receiver, or the output has none.
+    MissingPaidReceiver,
+    /// The transaction's coin type does not name a supported network.
+    UnknownNetwork,
+}
+
+impl core::fmt::Display for UserAddressRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotAnAddress => f.write_str("it is not a Zcash address"),
+            Self::WrongNetwork { expected, actual } => {
+                write!(
+                    f,
+                    "it belongs to {actual:?}; the transaction uses {expected:?}"
+                )
+            }
+            Self::MissingPaidReceiver => {
+                f.write_str("it does not contain the receiver of this output")
+            }
+            Self::UnknownNetwork => f.write_str("the transaction's network is unknown"),
+        }
+    }
+}
+
+impl core::error::Error for UserAddressRefusal {}
+
+/// Retains the original ZIP 316 revision and items from a parsed address.
+struct DecodedUnifiedAddress(unified::Address);
+
+impl TryFromAddress for DecodedUnifiedAddress {
+    type Error = Infallible;
+
+    fn try_from_unified(
+        _: NetworkType,
+        address: unified::Address,
+    ) -> Result<Self, ConversionError<Self::Error>> {
+        Ok(Self(address))
+    }
+}
+
+fn check_user_address(
+    encoded: &str,
+    receiver: Option<Receiver>,
+    network: Option<NetworkType>,
+) -> Result<Option<unified::Address>, UserAddressRefusal> {
+    let address =
+        ZcashAddress::try_from_encoded(encoded).map_err(|_| UserAddressRefusal::NotAnAddress)?;
+    let receiver = receiver.ok_or(UserAddressRefusal::MissingPaidReceiver)?;
+    let network = network.ok_or(UserAddressRefusal::UnknownNetwork)?;
+    if receiver.corresponds_on(network, &address) {
+        // Conversion borrows no encoded text and preserves all UA items.
+        // A matching legacy transparent or TEX address has no UA to return.
+        return Ok(address
+            .convert::<DecodedUnifiedAddress>()
+            .ok()
+            .map(|address| address.0));
+    }
+    if !receiver.corresponds(&address) {
+        return Err(UserAddressRefusal::MissingPaidReceiver);
+    }
+    match address.convert_if_network::<DecodedUnifiedAddress>(network) {
+        Err(ConversionError::IncorrectNetwork { expected, actual }) => {
+            Err(UserAddressRefusal::WrongNetwork { expected, actual })
+        }
+        _ => Err(UserAddressRefusal::MissingPaidReceiver),
+    }
+}
 
 /// How the device renders one displayed shielded output's memo, which is
 /// what its memo retention budget is counted over.
 ///
-/// Mirrors `memo_display` in `src/parser/pczt.rs` @ `1a0f649`, which
-/// classifies memos as `22dc385` did. The budget
+/// Mirrors `memo_display` in `src/parser/pczt.rs` @ `3cabb654`. The budget
 /// itself is applied in [`validate_plan`], in stream order,
 /// because whether a text memo is kept as text depends on what the earlier
 /// outputs retained.
@@ -749,7 +874,7 @@ pub(crate) fn memo_display(memo: &[u8; crate::viewing::MEMO_SIZE]) -> MemoDispla
 /// it stamps, so the PCZT a wallet gets back is attributable. A firmware that
 /// starts checking the field moves the pin; the crate docs list it among the
 /// things a pin move re-checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Plan {
     /// The records to stream, in wire order.
     pub(crate) stream: StreamPlan,
@@ -761,124 +886,36 @@ pub struct Plan {
     pub(crate) orchard_real_spends: Vec<usize>,
     /// The same for the Ironwood bundle.
     pub(crate) ironwood_real_spends: Vec<usize>,
-    /// How many shielded outputs the device will put on its review screen,
-    /// counted across *both* pools — the quantity
-    /// `MAX_PCZT_SHIELDED_DISPLAYED_OUTPUTS_NUMBER` bounds on v3.9.3 and later
-    /// (`claim_displayed_shielded_output` in `src/parser/pczt.rs` @
-    /// `22dc385`), and [`crate::limits::DeviceBounds`] bounds on every
-    /// version.
-    ///
-    /// # The device's rule
-    ///
-    /// The device runs a decryption trial per action
-    /// (`try_decipher_current_orchard_output`, `src/parser/pczt/orchard.rs`,
-    /// and its Ironwood twin), in this order:
-    ///
-    /// 1. the output opens under the account's **internal IVK** → it is change:
-    ///    kept off the review, and it claims no slot;
-    /// 2. else it opens under the account's **external OVK** → it is displayed
-    ///    and claims a slot;
-    /// 3. else it must be a zero-valued dummy whose `cmx` re-derives
-    ///    (`validate_current_orchard_dummy_output`) → not shown, no slot;
-    /// 4. else the device refuses the transaction outright, with
-    ///    `"PCZT orchard output could not be decrypted"`.
-    ///
-    /// # Which outgoing viewing keys an account can use
-    ///
-    /// Both trials run under keys the device derives from its own account
-    /// key, and only those: `OrchardDecipherKeys::from_fvk`
-    /// (`src/parser/orchard_decipher.rs` @ `22dc385`) holds the internal IVK
-    /// and the external OVK, and there is no third trial. So an output whose
-    /// `out_ciphertext` does not open under the account's **external** OVK
-    /// falls to step 3, and a nonzero one is refused there at step 4. In the
-    /// terms a wallet builds transactions with, `OvkPolicy::Sender` is the
-    /// only policy a Ledger account can use: under `OvkPolicy::Discard` there
-    /// is no recoverable `out_ciphertext` at all, and `OvkPolicy::Custom` is
-    /// refused unless the key it names is the account's own external OVK.
-    /// Change is unaffected — step 1 is an IVK trial, which no outgoing
-    /// viewing key takes part in — so what the refusal reaches is exactly the
-    /// nonzero outputs that are not change.
-    ///
-    /// # What this field holds
-    ///
-    /// **With the account's viewing keys** — a
-    /// [`AccountViewingKeys`](crate::viewing::AccountViewingKeys) passed to
-    /// [`build_plan_with_keys`] — this is the device's own count. An output is
-    /// counted iff it does not open under the account's internal IVK (step 1,
-    /// reproduced by
-    /// [`AccountViewingKeys::opens_as_change`](crate::viewing::AccountViewingKeys::opens_as_change))
-    /// *and* either its value is nonzero or it opens under the account's
-    /// external OVK (step 2, reproduced by
-    /// [`AccountViewingKeys::recover_output`](crate::viewing::AccountViewingKeys::recover_output)).
-    /// The OVK trial matters for zero-valued outputs alone: the device runs it
-    /// *before* the dummy check, so a memo-only output the wallet encrypted
-    /// under the account's own OVK takes a slot even though its value is zero,
-    /// while a padding dummy — encrypted under a throwaway key — does not. A
-    /// nonzero output is counted without the trial, which is the fail-closed
-    /// direction; see below for why.
-    ///
-    /// **Without them** this is the count of the *nonzero* outputs, change
-    /// included, and no zero-valued output is counted. It is neither an upper
-    /// bound on the device's count nor a lower one. It over-counts once a
-    /// wallet splits its change — a note-management policy targeting four
-    /// change notes turns a one-recipient send into five nonzero outputs,
-    /// counted here as five against a budget of four while the device counts
-    /// one — and it *under*-counts a zero-valued output the account's OVK
-    /// opens, which the device displays and the host cannot recognise without
-    /// the key: four recipients plus one such output pass a budget of four
-    /// here and are refused at the fifth slot on the device. The second gap
-    /// cannot be closed blind: nothing in the PCZT plaintext tells such an
-    /// output from a padding dummy, and counting every zero-valued output
-    /// would refuse every padded bundle. A caller that wants the budget
-    /// checked exactly supplies the keys.
-    ///
-    /// [`Plan::displayed_count_is_exact`] says which of the two a given plan
-    /// carries, and [`crate::limits::LimitViolation::TooManyDisplayedShieldedOutputs`]
-    /// reports it.
-    ///
-    /// # Step 4, with keys
-    ///
-    /// A nonzero output that opens under neither key is refused by the device
-    /// mid-stream, and with the account's keys the host refuses it first
-    /// ([`PlanError::UndecryptableOutput`]): the two trials it runs are the
-    /// device's own, under the device's own key, on the same bytes, so the
-    /// refusal is exact. Such an output is a note built with no outgoing
-    /// viewing key, a PCZT built for another account whose spends name no key
-    /// at all, or an output addressed to one of the account's own internal
-    /// addresses whose ciphertext does not open — which the device does not
-    /// take for change either. Without keys the output is counted as
-    /// displayed, which is the fail-closed direction: the host either refuses
-    /// it for the budget or streams it and the device refuses it. Nothing is
-    /// signed either way.
-    pub(crate) displayed_shielded_outputs: usize,
-    /// How many shielded outputs, across both pools, open under the account's
-    /// **internal** scope — the device's `is_change` outputs.
-    ///
-    /// `None` when [`build_plan`] was given no viewing keys, which is also what
-    /// leaves [`Self::displayed_shielded_outputs`] a count over the nonzero
-    /// outputs rather than the device's own.
-    ///
-    /// The device limits the change outputs in a transaction, across the
-    /// shielded pools and the transparent one together
-    /// ([`crate::limits::DeviceBounds::change_outputs`], one on every known
-    /// version). That is checked in [`validate_plan`], which is the only place
-    /// that can see the transparent half as well.
-    pub(crate) shielded_change_outputs: Option<usize>,
-    /// The memo of every displayed shielded output, classified the way the
-    /// device's `memo_display` classifies it, in the order the device meets
-    /// them — every Orchard action, then every Ironwood one.
-    ///
-    /// `None` when [`build_plan`] was given no viewing keys: the memos are
-    /// recovered under the account's external OVK, so without the key the
-    /// device is the first to count them against its retention budget
-    /// ([`crate::limits::DeviceBounds::retained_memo_bytes`]).
-    pub(crate) displayed_memos: Option<Vec<(Section, usize, MemoDisplay)>>,
+    shielded_outputs: ShieldedOutputClassifications,
+    /// A projection for the public borrowed-slice getter. `None` also records
+    /// missing viewing keys even when there are no shielded outputs.
+    displayed_memos: Option<Vec<(Section, usize, MemoDisplay)>>,
     /// Actions whose `zip32_derivation` was absent and was replaced by a
     /// placeholder so the plan could still be built for validation.
     ///
     /// A plan built after [`crate::shape`] has run must have this empty; the
     /// session layer asserts that.
     pub(crate) missing_zip32: Vec<(Section, usize)>,
+}
+
+/// Classifications in action order, with the policy used for the plan's getters.
+#[derive(Clone, PartialEq, Eq)]
+struct ShieldedOutputClassifications {
+    orchard: Vec<ShieldedOutput>,
+    ironwood: Vec<ShieldedOutput>,
+    policy: ShieldedOutputPolicy,
+}
+
+impl core::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Plan")
+            .field("stream", &self.stream)
+            .field("global", &self.global)
+            .field("orchard_real_spends", &self.orchard_real_spends)
+            .field("ironwood_real_spends", &self.ironwood_real_spends)
+            .field("missing_zip32", &self.missing_zip32)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Plan {
@@ -907,22 +944,22 @@ impl Plan {
         &self.missing_zip32
     }
 
-    /// How many shielded outputs the device will put on its screen, or, for a
-    /// plan built without viewing keys, how many nonzero shielded outputs the
-    /// transaction has — a count the device's own can be above or below; see
-    /// the field's docs and [`Plan::displayed_count_is_exact`].
+    /// The shielded outputs charged against the displayed-output budget
+    /// before any change is revealed. The final review can also show change.
+    /// Without viewing keys this counts nonzero shielded outputs, which can
+    /// overcount change and undercount zero-valued payments on legacy firmware.
     pub fn displayed_shielded_outputs(&self) -> usize {
-        self.displayed_shielded_outputs
+        self.displayed_count(self.shielded_outputs.policy)
     }
 
-    /// How many shielded outputs the account's viewing keys recognise as
-    /// change, or `None` when the plan was built without them.
+    /// The shielded outputs retained as change before deciding which outputs
+    /// to show, or `None` when the plan was built without viewing keys.
     pub fn shielded_change_outputs(&self) -> Option<usize> {
-        self.shielded_change_outputs
+        self.change_count(self.shielded_outputs.policy)
     }
 
-    /// The memo each displayed output shows, in stream order, or `None` when
-    /// the plan was built without the viewing keys that reveal them.
+    /// Memo dispositions for the pre-reveal displayed-output slots, in stream
+    /// order, before applying the retention budget. `None` without viewing keys.
     pub fn displayed_memos(&self) -> Option<&[(Section, usize, MemoDisplay)]> {
         self.displayed_memos.as_deref()
     }
@@ -932,28 +969,111 @@ impl Plan {
         self.stream.format()
     }
 
-    /// Whether [`Self::displayed_shielded_outputs`] is the device's own count
-    /// (`true`) or the count of the nonzero outputs (`false`), which the
-    /// device's can exceed as well as fall short of.
+    /// Whether [`Self::displayed_shielded_outputs`] is exact for the device's
+    /// pre-reveal budget (`true`) or counts the nonzero outputs (`false`).
     ///
-    /// It is exact exactly when the plan was built with the account's viewing
-    /// keys; see that field's docs.
+    /// This is exact when the plan was built with the account's viewing keys.
     pub fn displayed_count_is_exact(&self) -> bool {
-        self.shielded_change_outputs.is_some()
+        self.displayed_memos.is_some()
+    }
+
+    /// One classification per shielded action, in stream order.
+    pub(crate) fn shielded_outputs(
+        &self,
+    ) -> impl Iterator<Item = (Section, usize, ShieldedOutput)> + '_ {
+        [
+            (Section::Orchard, self.shielded_outputs.orchard.as_slice()),
+            (Section::Ironwood, self.shielded_outputs.ironwood.as_slice()),
+        ]
+        .into_iter()
+        .flat_map(|(section, outputs)| {
+            outputs
+                .iter()
+                .copied()
+                .enumerate()
+                .map(move |(index, output)| (section, index, output))
+        })
+    }
+
+    fn reviews(
+        &self,
+        policy: ShieldedOutputPolicy,
+    ) -> impl Iterator<Item = (Section, usize, Review)> + '_ {
+        self.shielded_outputs()
+            .zip(
+                self.stream
+                    .orchard_actions()
+                    .iter()
+                    .chain(self.stream.ironwood_actions().unwrap_or_default()),
+            )
+            .map(move |((section, index, output), record)| {
+                let account = record
+                    .extension()
+                    .and_then(OutputExtension::destination_account);
+                (
+                    section,
+                    index,
+                    output.review_with_declaration(policy, account),
+                )
+            })
+    }
+
+    fn displayed_count(&self, policy: ShieldedOutputPolicy) -> usize {
+        self.reviews(policy)
+            .filter(|(_, _, review)| matches!(review, Review::Displayed(_)))
+            .count()
+    }
+
+    fn review_memos(
+        &self,
+        policy: ShieldedOutputPolicy,
+    ) -> impl Iterator<Item = (Section, usize, MemoDisplay)> + '_ {
+        self.reviews(policy)
+            .filter_map(|(section, index, review)| match review {
+                Review::Displayed(Some(memo)) => Some((section, index, memo)),
+                _ => None,
+            })
+    }
+
+    fn change_count(&self, policy: ShieldedOutputPolicy) -> Option<usize> {
+        self.displayed_count_is_exact().then(|| {
+            self.reviews(policy)
+                .filter(|(_, _, review)| *review == Review::Change)
+                .count()
+        })
+    }
+
+    /// `review_outputs` reveals change when there is no external recipient.
+    /// `reveal_transparent_change` on newer apps does not affect this
+    /// shielded count: a valid plan cannot have both kinds of change.
+    fn reveals_change(&self, displayed_shielded: usize) -> bool {
+        displayed_shielded == 0
+            && self
+                .stream
+                .transparent_outputs
+                .iter()
+                .all(|output| output.derivation.is_some())
     }
 }
 
 /// Reads the `common::Global` fields.
 ///
-/// Every field is taken through `pczt::common::Global`'s own accessor; see
-/// [`PlanError::UnknownBranchId`] for the one conversion applied here.
+/// Every field is taken through `pczt::common::Global`'s own accessor.
 ///
 /// # Errors
 ///
-/// [`PlanError::UnknownBranchId`] when `consensus_branch_id` is not a branch
-/// this crate's `zcash_protocol` knows.
+/// [`PlanError::UnsupportedTxVersion`] for V7, or [`PlanError::UnknownBranchId`]
+/// when `consensus_branch_id` is not a branch this crate's `zcash_protocol` knows.
 pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
     let global = pczt.global();
+
+    // V7 has no Ledger wire format, regardless of its branch or bundles.
+    if *global.tx_version() == V7_TX_VERSION {
+        return Err(PlanError::UnsupportedTxVersion {
+            tx_version: *global.tx_version(),
+            version_group_id: *global.version_group_id(),
+        });
+    }
 
     let got = *global.consensus_branch_id();
     let consensus_branch_id =
@@ -970,127 +1090,162 @@ pub fn read_global(pczt: &Pczt) -> Result<GlobalFields, PlanError> {
     })
 }
 
-/// [`validate_records`] plus the checks that need the whole [`Plan`]
+/// [`crate::limits::validate_records`] plus the checks that need the whole [`Plan`]
 /// rather than only its wire records.
 ///
 /// Those are: the shielded displayed-output budget, which is counted from the
 /// PCZT (see [`Plan::displayed_shielded_outputs`]) and has no representation
 /// in the [`crate::apdu::encode::StreamPlan`] the device is sent; the memo
 /// retention budget and, on an app before v3.9.4, any memo the review would
-/// hash, for a plan built with viewing keys; a review with no output on it,
-/// likewise with keys; a consensus branch the app does not know; the device's
-/// change-output limit, whose
-/// shielded half is likewise counted from the PCZT and whose transparent half
-/// is read off the records; and the unmarked twin of a change output, which
-/// the device would display as a third-party recipient.
+/// hash, for a plan built with viewing keys; identifiable shielded payments
+/// that would go unreviewed under the supplied bounds; a review with no output
+/// on it; change compatibility and the retained shielded output budget; and
+/// an unmarked twin of a transparent change output.
 ///
 /// # Errors
 ///
-/// `Err` with every violation [`validate_records`] finds plus, from the whole
+/// `Err` with every violation [`crate::limits::validate_records`] finds,
+/// except for missing ZIP 32 paths that shaping will fill, plus, from the whole
 /// plan, [`LimitViolation::TooManyDisplayedShieldedOutputs`],
 /// [`LimitViolation::MemoRetentionBudgetExceeded`],
 /// [`LimitViolation::HashedMemoUnsupported`],
 /// [`LimitViolation::NoReviewableOutputs`],
-/// [`LimitViolation::BranchIdUnsupportedByDevice`],
-/// [`LimitViolation::TooManyChangeOutputs`] and
+/// [`LimitViolation::ZeroValuedOutputNotReviewed`],
+/// [`LimitViolation::ShieldedOutputAuthenticationRequired`],
+/// [`LimitViolation::DeclaredOutputUnreadable`],
+/// [`LimitViolation::TooManyChangeOutputs`],
+/// [`LimitViolation::TooManyTransparentChangeOutputs`],
+/// [`LimitViolation::MixedTransparentAndShieldedChange`],
+/// [`LimitViolation::TooManyRetainedShieldedOutputs`],
+/// [`LimitViolation::TooManyRevealedChangeOutputs`], and
 /// [`LimitViolation::UnmarkedChangeOutput`].
 pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<LimitViolation>> {
-    let mut out = match validate_records(&plan.stream, bounds) {
+    let mut out = match validate_pczt_records(&plan.stream, bounds, &plan.missing_zip32) {
         Ok(()) => Vec::new(),
         Err(violations) => violations,
     };
 
-    let max = bounds.displayed_shielded_outputs;
-    if plan.displayed_shielded_outputs > max {
-        out.push(LimitViolation::TooManyDisplayedShieldedOutputs {
-            got: plan.displayed_shielded_outputs,
-            max,
-            exact: plan.displayed_count_is_exact(),
-        });
-    }
-
-    // `memo_display`'s accounting, run over the displayed outputs in the order
-    // the device meets them. Only a plan built with the account's viewing keys
-    // knows the memos; without them the budget cannot be checked here and the
-    // device is the first to see it.
-    if let Some(memos) = &plan.displayed_memos {
-        let max = bounds.retained_memo_bytes;
-        let mut retained = 0usize;
-        for &(section, index, memo) in memos {
-            let budget = max.saturating_sub(retained);
-            match memo {
-                MemoDisplay::Empty => {}
-                MemoDisplay::Text(len) if len <= budget => retained += len,
-                // Text past the budget is shown as its hash, like a hashed memo.
-                MemoDisplay::Text(_) | MemoDisplay::Hashed => {
-                    if MEMO_HASH_DISPLAY_LEN > budget {
-                        out.push(LimitViolation::MemoRetentionBudgetExceeded {
-                            section,
-                            index,
-                            max,
-                        });
-                        break;
+    let policy = bounds.shielded_output_policy();
+    let mut displayed = 0;
+    let mut shielded_change = 0;
+    let mut memo_budget = Some(bounds.retained_memo_bytes);
+    for (section, index, review) in plan.reviews(policy) {
+        match review {
+            Review::Change => shielded_change += 1,
+            Review::Displayed(memo) => {
+                displayed += 1;
+                let (Some(memo), Some(remaining)) = (memo, memo_budget.as_mut()) else {
+                    continue;
+                };
+                // `memo_display` runs in stream order and retains a hash
+                // for text that no longer fits. Stop charging memos after
+                // exhaustion, but continue counting the outputs.
+                match memo {
+                    MemoDisplay::Empty => continue,
+                    MemoDisplay::Text(len) if len <= *remaining => {
+                        *remaining -= len;
+                        continue;
                     }
-                    // An app before v3.9.4 hashes it with an uninitialized
-                    // context; see `DeviceBounds::hashed_memo_review`.
-                    if !bounds.hashed_memo_review {
+                    MemoDisplay::Text(_) | MemoDisplay::Hashed => {}
+                }
+                if MEMO_HASH_DISPLAY_LEN > *remaining {
+                    out.push(LimitViolation::MemoRetentionBudgetExceeded {
+                        section,
+                        index,
+                        max: bounds.retained_memo_bytes,
+                    });
+                    memo_budget = None;
+                } else {
+                    if !bounds.hashed_memo_review() {
                         out.push(LimitViolation::HashedMemoUnsupported { section, index });
                     }
-                    retained += MEMO_HASH_DISPLAY_LEN;
+                    *remaining -= MEMO_HASH_DISPLAY_LEN;
                 }
             }
+            Review::UnreviewedPayment => {
+                out.push(LimitViolation::ZeroValuedOutputNotReviewed { section, index });
+            }
+            Review::Unopened => {
+                out.push(LimitViolation::ShieldedOutputAuthenticationRequired { section, index });
+            }
+            Review::DeclaredUnreadable => {
+                out.push(LimitViolation::DeclaredOutputUnreadable { section, index });
+            }
+            Review::Dummy | Review::Unknown => {}
         }
     }
 
-    // `review_outputs` refuses a review with nothing on it. The device lists
-    // every transparent output and every shielded output it opens, change
-    // included; with the keys the plan's counts are the device's own, and
-    // without them a zero-valued output the OVK opens is invisible, so the
-    // check runs only with them. See `LimitViolation::NoReviewableOutputs`.
-    if plan.stream.transparent_outputs.is_empty()
-        && plan.shielded_change_outputs == Some(0)
-        && plan.displayed_shielded_outputs == 0
-    {
+    let exact = plan.displayed_count_is_exact();
+    let max_displayed = bounds.displayed_shielded_outputs;
+    if displayed > max_displayed {
+        out.push(LimitViolation::TooManyDisplayedShieldedOutputs {
+            got: displayed,
+            max: max_displayed,
+            exact,
+        });
+    }
+
+    // Change can be revealed when there are no displayed outputs. Legacy
+    // firmware can also review a zero-valued note if a key opens it; firmware
+    // that skips all undeclared zero-valued notes needs no keys for this check:
+    // the keyless displayed count is zero exactly when there is no nonzero note.
+    let shielded = exact.then_some(shielded_change);
+    let no_shielded_review = displayed == 0
+        && match shielded {
+            Some(count) => count == 0,
+            None => policy == ShieldedOutputPolicy::AuthenticatedChange,
+        };
+    if plan.stream.transparent_outputs.is_empty() && no_shielded_review {
         out.push(LimitViolation::NoReviewableOutputs);
     }
 
-    // The change-output limit, per app version (`DeviceBounds::change_outputs`).
-    //
-    // The transparent half needs no key: a transparent output is change to the
-    // device exactly when it carries a `bip32_derivation` — the one the shaping
-    // pass stamps, or one the PCZT arrived with, which shaping leaves in place
-    // (`change_pk_hash` is cleared as every output's script starts, in
-    // `parse_transparent_output_script_start` @ `22dc385`).
-    // The shielded half is countable only with the account's viewing keys,
-    // which are what turn a shielded output into "change" rather than "a
-    // payment"; without them it contributes nothing and is reported as
-    // uncounted, so a transaction with too many transparent change outputs is
-    // still refused here rather than mid-stream.
-    let transparent = plan
-        .stream
-        .transparent_outputs
+    // A transparent output is change exactly when its own record carries a
+    // derivation. This remains knowable with no shielded viewing keys.
+    let outputs = &plan.stream.transparent_outputs;
+    let transparent_change = outputs
         .iter()
-        .filter(|o| o.derivation.is_some())
+        .filter(|output| output.derivation.is_some())
         .count();
-    let shielded = plan.shielded_change_outputs;
-    let got = shielded.unwrap_or(0) + transparent;
-    let max = bounds.change_outputs;
-    if got > max {
-        out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
-    }
-
-    // A branch this crate knows and the connected app does not; see
-    // `DeviceBounds::nu7_branch`.
-    if !device_knows_branch(plan.global.consensus_branch_id, bounds) {
-        out.push(LimitViolation::BranchIdUnsupportedByDevice {
-            got: u32::from(plan.global.consensus_branch_id),
-        });
+    if let crate::limits::ChangeRule::Split {
+        transparent: max_transparent,
+        retained: max_retained,
+    } = bounds.rules.change
+    {
+        if transparent_change > max_transparent {
+            out.push(LimitViolation::TooManyTransparentChangeOutputs {
+                got: transparent_change,
+                max: max_transparent,
+            });
+        }
+        if let Some(shielded_change) = shielded {
+            if transparent_change != 0 && shielded_change != 0 {
+                out.push(LimitViolation::MixedTransparentAndShieldedChange);
+            }
+            let retained = displayed + shielded_change;
+            if retained > max_retained {
+                out.push(LimitViolation::TooManyRetainedShieldedOutputs {
+                    got: retained,
+                    max: max_retained,
+                });
+            }
+            if shielded_change > max_displayed && plan.reveals_change(displayed) {
+                out.push(LimitViolation::TooManyRevealedChangeOutputs {
+                    got: shielded_change,
+                    max: max_displayed,
+                });
+            }
+        }
+    } else {
+        let got = shielded.unwrap_or(0) + transparent_change;
+        let max = bounds.change_outputs();
+        if got > max {
+            out.push(LimitViolation::TooManyChangeOutputs { got, max, shielded });
+        }
     }
 
     // The same per-output rule means an unmarked output paying the change
     // address is shown as a payment to a third party; see
     // `LimitViolation::UnmarkedChangeOutput`.
-    let outputs = &plan.stream.transparent_outputs;
     for (change, marked) in outputs.iter().enumerate() {
         let Some(derivation) = &marked.derivation else {
             continue;
@@ -1110,58 +1265,28 @@ pub fn validate_plan(plan: &Plan, bounds: &DeviceBounds) -> Result<(), Vec<Limit
     }
 }
 
-/// Whether the connected app's header parser accepts `branch`.
-///
-/// Spelled out per branch, without a catch-all, so that a branch a newer
-/// `zcash_protocol` adds is a compile error here until someone decides
-/// whether the app knows it.
-const fn device_knows_branch(branch: BranchId, bounds: &DeviceBounds) -> bool {
-    match branch {
-        BranchId::Sprout
-        | BranchId::Overwinter
-        | BranchId::Sapling
-        | BranchId::Blossom
-        | BranchId::Heartwood
-        | BranchId::Canopy
-        | BranchId::Nu5
-        | BranchId::Nu6
-        | BranchId::Nu6_1
-        | BranchId::Nu6_2
-        | BranchId::Nu6_3 => true,
-        BranchId::Nu7 => bounds.nu7_branch,
-    }
-}
-
-/// Checks `consensus_branch_id` the way `Pczt::extract_tx_data` checks it in
-/// the return path, so that a PCZT the extractor would refuse after the
-/// ceremony is refused before the first APDU.
-///
-/// The extractor's rules, in its order: the id must be a known branch
-/// ([`PlanError::UnknownBranchId`], applied by [`read_global`]); that branch
-/// must have an Orchard protocol revision, i.e. be NU5 or later
-/// ([`PlanError::BranchIdPredatesV5`]); and a V6 transaction requires revision
-/// V3 or later, i.e. NU6.3 ([`PlanError::BranchIdVersionMismatch`]). A V5
-/// transaction is accepted under any NU5-or-later branch, as the extractor
-/// accepts it.
+/// Checks whether the consensus branch carries the transaction format, using
+/// the version predicate in `parse_global` from firmware 3.10.0. [`read_global`]
+/// has already rejected an unrecognized branch.
 ///
 /// # Errors
 ///
-/// [`PlanError::BranchIdPredatesV5`] for a branch older than the transaction
-/// version's first, and [`PlanError::BranchIdVersionMismatch`] when the branch
-/// and the version disagree about which format is current.
+/// [`PlanError::BranchIdPredatesV5`] for a branch that predates V5, and
+/// [`PlanError::BranchIdVersionMismatch`] for a branch that carries V5
+/// but not the requested format.
 pub fn check_branch_id(global: &GlobalFields, format: TxFormat) -> Result<(), PlanError> {
-    let got = u32::from(global.consensus_branch_id);
-    let revision = global
-        .consensus_branch_id
-        .orchard_protocol_revision()
-        .ok_or(PlanError::BranchIdPredatesV5 { got })?;
-    if format == TxFormat::V6 && revision < OrchardProtocolRevision::V3 {
-        return Err(PlanError::BranchIdVersionMismatch {
+    let branch = global.consensus_branch_id;
+    let got = u32::from(branch);
+    if valid_in_branch(format, branch) {
+        Ok(())
+    } else if !valid_in_branch(TxFormat::V5, branch) {
+        Err(PlanError::BranchIdPredatesV5 { got })
+    } else {
+        Err(PlanError::BranchIdVersionMismatch {
             got,
             tx_version: global.tx_version,
-        });
+        })
     }
-    Ok(())
 }
 
 /// Maps a PCZT onto the device's wire records.
@@ -1196,6 +1321,14 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 }
 
 /// [`build_plan`], with the account's shielded viewing keys.
+///
+/// The review getters use the legacy classification: a match of the compact
+/// ciphertext under the internal IVK is change, and a payment recoverable
+/// under the external OVK is displayed even at zero value. No destination
+/// declarations are attached without bounds. Use
+/// [`crate::session::validate_for_ledger_with_keys`] to build against specific
+/// device bounds, or [`crate::session::preflight`] for a particular device and
+/// spending account.
 ///
 /// The keys do two things. They classify each shielded output as change or as
 /// displayed, the way the device does: with them,
@@ -1271,21 +1404,196 @@ pub fn build_plan(pczt: &Pczt) -> Result<Plan, PlanError> {
 /// ([`PlanError::ActionInconsistent`]), a spend that contradicts its
 /// classification, a dummy spending key left in place, a missing anchor, a
 /// value sum that is not the actions' or does not fit the trailer, and,
-/// with keys, a viewing key for another account or an output that opens
-/// under neither key.
+/// with keys, a viewing key for another spending account or an output that
+/// none of the applicable keys open.
+/// [`PlanError::InvalidPczt`] reports a transaction-wide Verifier failure.
+/// [`PlanError::UserAddressRefused`] reports a `user_address` that does not
+/// identify the paid receiver on the transaction's network.
 pub fn build_plan_with_keys(
     pczt: &Pczt,
     keys: Option<&crate::viewing::AccountViewingKeys>,
 ) -> Result<Plan, PlanError> {
+    build_with_policy(
+        pczt,
+        keys,
+        OutputSelection {
+            review: ShieldedOutputPolicy::Legacy,
+            extensions: OutputExtensionSupport::None,
+            spending_account: None,
+        },
+        None,
+    )
+}
+
+pub(crate) fn build_plan_for_bounds(
+    pczt: &Pczt,
+    keys: Option<&crate::viewing::AccountViewingKeys>,
+    bounds: &DeviceBounds,
+    spending_account: Option<AccountId>,
+) -> Result<Plan, PlanError> {
+    build_with_policy(
+        pczt,
+        keys,
+        OutputSelection {
+            review: bounds.shielded_output_policy(),
+            extensions: bounds.output_extension_support(),
+            spending_account,
+        },
+        None,
+    )
+}
+
+/// Rebuilds the validated plan after the shaping Updater. `pczt` must be the
+/// result of shaping the same PCZT that produced `before`, with the same
+/// viewing keys. Shaping changes derivation metadata only; the shielded
+/// action order, values, recipients, ciphertexts, bundle domains, and user
+/// addresses are unchanged. A transparent output marked as change during
+/// shaping drops its extension.
+pub(crate) fn rebuild_plan_after_shape(
+    pczt: &Pczt,
+    keys: Option<&crate::viewing::AccountViewingKeys>,
+    before: Plan,
+) -> Result<Plan, PlanError> {
+    let Plan {
+        mut stream,
+        shielded_outputs,
+        ..
+    } = before;
+    for (section, before, after) in [
+        (
+            Section::TransparentOutput,
+            stream.transparent_outputs.len(),
+            pczt.transparent().outputs().len(),
+        ),
+        (
+            Section::Orchard,
+            stream.orchard_actions.len(),
+            pczt.orchard().actions().len(),
+        ),
+        (
+            Section::Ironwood,
+            stream.ironwood_actions.as_deref().unwrap_or_default().len(),
+            pczt.ironwood().actions().len(),
+        ),
+    ] {
+        if before != after {
+            return Err(PlanError::ShapedOutputCountChanged { section });
+        }
+    }
+    let verified = VerifiedOutputs {
+        classifications: shielded_outputs,
+        transparent_extensions: stream
+            .transparent_outputs
+            .iter_mut()
+            .map(TransparentOutputRecord::take_extension)
+            .collect(),
+        orchard_extensions: stream
+            .orchard_actions
+            .iter_mut()
+            .map(|action| action.extension.take())
+            .collect(),
+        ironwood_extensions: stream
+            .ironwood_actions
+            .as_deref_mut()
+            .unwrap_or_default()
+            .iter_mut()
+            .map(|action| action.extension.take())
+            .collect(),
+    };
+    drop(stream);
+    build_with_policy(
+        pczt,
+        keys,
+        OutputSelection {
+            review: verified.classifications.policy,
+            extensions: OutputExtensionSupport::None,
+            spending_account: None,
+        },
+        Some(&verified),
+    )
+}
+
+struct VerifiedOutputs {
+    classifications: ShieldedOutputClassifications,
+    transparent_extensions: Vec<Option<OutputExtension>>,
+    orchard_extensions: Vec<Option<ShieldedOutputExtensions>>,
+    ironwood_extensions: Vec<Option<ShieldedOutputExtensions>>,
+}
+
+/// Rules for choosing shielded metadata from a verified output classification.
+#[derive(Clone, Copy)]
+struct OutputSelection {
+    review: ShieldedOutputPolicy,
+    extensions: OutputExtensionSupport,
+    spending_account: Option<AccountId>,
+}
+
+impl OutputSelection {
+    fn reports_user_address(self) -> bool {
+        self.spending_account.is_some() && self.extensions.supports_user_address()
+    }
+
+    fn select_shielded_extension(
+        self,
+        record: ShieldedActionRecord,
+        output: ShieldedOutput,
+        user_address: Option<&unified::Address>,
+        section: Section,
+        index: usize,
+    ) -> Result<ShieldedActionRecord, PlanError> {
+        if let Some(spending_account) = self
+            .spending_account
+            .filter(|_| self.extensions.supports_destination_account())
+        {
+            if let Some(other) = output.other_account() {
+                if spending_account == other.account {
+                    return Err(PlanError::DeclaredAccountIsSpent {
+                        section,
+                        index,
+                        account: other.account,
+                    });
+                }
+                if !other.source_key_alias {
+                    let address = user_address.filter(|_| {
+                        self.extensions.supports_combined() && other.scope == Scope::External
+                    });
+                    return Ok(record.with_destination_account(other.account, address));
+                }
+            }
+        }
+
+        if let Some(address) = user_address.filter(|_| {
+            self.reports_user_address()
+                && matches!(output.review(self.review), Review::Displayed(Some(_)))
+        }) {
+            let pool = if section == Section::Ironwood {
+                ShieldedPool::Ironwood
+            } else {
+                ShieldedPool::Orchard
+            };
+            Ok(record.with_user_address(pool, address))
+        } else {
+            Ok(record)
+        }
+    }
+}
+
+fn build_with_policy(
+    pczt: &Pczt,
+    keys: Option<&crate::viewing::AccountViewingKeys>,
+    selection: OutputSelection,
+    before_shape: Option<&VerifiedOutputs>,
+) -> Result<Plan, PlanError> {
+    let global = read_global(pczt)?;
     // No pool this plan cannot carry may hold data: a bundle the stream
     // never sends would be invisible to the review and the signatures alike.
     if pczt.has_data_in_pool(zcash_protocol::PoolType::SAPLING) {
         return Err(PlanError::SaplingPresent);
     }
 
-    let global = read_global(pczt)?;
     let format = global.format()?;
     check_branch_id(&global, format)?;
+    let network = Network::from_coin_type(global.coin_type).map(Network::network_type);
 
     // The Ironwood section is parsed only for V6 below, so a V5 PCZT that
     // carries Ironwood actions has to be refused here rather than silently
@@ -1335,6 +1643,7 @@ pub fn build_plan_with_keys(
     // the `reserve_exact` discipline below covers this crate's own buffers
     // only.
     let verifier = Verifier::new(pczt.clone())
+        .map_err(PlanError::InvalidPczt)?
         .with_transparent::<PlanError, _>(|bundle| {
             for (index, input) in bundle.inputs().iter().enumerate() {
                 if input.required_time_lock_time().is_some()
@@ -1379,6 +1688,23 @@ pub fn build_plan_with_keys(
             }
 
             for (index, output) in bundle.outputs().iter().enumerate() {
+                let user_address = if let (None, Some(address)) =
+                    (before_shape, output.user_address().as_deref())
+                {
+                    let paid = TransparentAddress::from_script_pubkey(output.script_pubkey());
+                    let address =
+                        check_user_address(address, paid.map(Receiver::Transparent), network)
+                            .map_err(|reason| {
+                                TransparentError::Custom(PlanError::UserAddressRefused {
+                                    section: Section::TransparentOutput,
+                                    index,
+                                    reason,
+                                })
+                            })?;
+                    address.zip(paid)
+                } else {
+                    None
+                };
                 let wire = wire_outputs.get(index).ok_or_else(|| {
                     TransparentError::Custom(PlanError::TransparentParse(format!(
                         "output {index} is missing from the wire bundle"
@@ -1395,10 +1721,24 @@ pub fn build_plan_with_keys(
                     }
                 };
 
-                transparent_outputs.push(TransparentOutputRecord {
-                    value: *wire.value(),
-                    script_pubkey: wire.script_pubkey().clone(),
+                let record = TransparentOutputRecord::new(
+                    *wire.value(),
+                    wire.script_pubkey().clone(),
                     derivation,
+                );
+                transparent_outputs.push(match (before_shape, user_address) {
+                    (Some(before), _) => {
+                        let previous = before.transparent_extensions.get(index).ok_or(
+                            TransparentError::Custom(PlanError::ShapedOutputCountChanged {
+                                section: Section::TransparentOutput,
+                            }),
+                        )?;
+                        record.with_previous_extension(previous.as_ref())
+                    }
+                    (None, Some((address, paid))) if selection.reports_user_address() => {
+                        record.with_user_address(&address, paid)
+                    }
+                    _ => record,
                 });
             }
 
@@ -1411,8 +1751,21 @@ pub fn build_plan_with_keys(
 
     let verifier = verifier
         .with_orchard::<PlanError, _>(|bundle| {
-            orchard = convert_bundle(Section::Orchard, bundle, wire_orchard_anchor, keys)
-                .map_err(OrchardError::Custom)?;
+            orchard = convert_bundle(
+                Section::Orchard,
+                bundle,
+                wire_orchard_anchor,
+                keys,
+                network,
+                before_shape.map(|before| {
+                    (
+                        before.classifications.orchard.as_slice(),
+                        before.orchard_extensions.as_slice(),
+                    )
+                }),
+                before_shape.is_none().then_some(selection),
+            )
+            .map_err(OrchardError::Custom)?;
             Ok(())
         })
         .map_err(|e| match e {
@@ -1425,8 +1778,21 @@ pub fn build_plan_with_keys(
     if format == TxFormat::V6 {
         verifier
             .with_ironwood::<PlanError, _>(|bundle| {
-                ironwood = convert_bundle(Section::Ironwood, bundle, wire_ironwood_anchor, keys)
-                    .map_err(OrchardError::Custom)?;
+                ironwood = convert_bundle(
+                    Section::Ironwood,
+                    bundle,
+                    wire_ironwood_anchor,
+                    keys,
+                    network,
+                    before_shape.map(|before| {
+                        (
+                            before.classifications.ironwood.as_slice(),
+                            before.ironwood_extensions.as_slice(),
+                        )
+                    }),
+                    before_shape.is_none().then_some(selection),
+                )
+                .map_err(OrchardError::Custom)?;
                 Ok(())
             })
             .map_err(|e| match e {
@@ -1448,24 +1814,21 @@ pub fn build_plan_with_keys(
         ironwood_trailer: ironwood.trailer,
     };
 
-    Ok(Plan {
+    let mut plan = Plan {
         stream,
         global,
         orchard_real_spends: orchard.real_spends,
         ironwood_real_spends: ironwood.real_spends,
-        // Across both pools: the device spends one shared budget, because
-        // Ironwood repeats Orchard's note format
-        // (`claim_displayed_shielded_output` takes `TxInfo`, not a per-pool
-        // slot).
-        displayed_shielded_outputs: orchard.displayed_outputs + ironwood.displayed_outputs,
-        shielded_change_outputs: keys.map(|_| orchard.change_outputs + ironwood.change_outputs),
-        displayed_memos: keys.map(|_| {
-            let mut memos = orchard.displayed_memos;
-            memos.extend(ironwood.displayed_memos);
-            memos
-        }),
+        shielded_outputs: ShieldedOutputClassifications {
+            orchard: orchard.outputs,
+            ironwood: ironwood.outputs,
+            policy: selection.review,
+        },
+        displayed_memos: None,
         missing_zip32,
-    })
+    };
+    plan.displayed_memos = keys.map(|_| plan.review_memos(selection.review).collect());
+    Ok(plan)
 }
 
 /// One converted shielded bundle.
@@ -1474,16 +1837,7 @@ struct BundleRecords {
     actions: Vec<ShieldedActionRecord>,
     trailer: Option<BundleTrailerRecord>,
     real_spends: Vec<usize>,
-    /// Outputs of this bundle the device will display. See
-    /// [`Plan::displayed_shielded_outputs`] for the rule and its fallback.
-    displayed_outputs: usize,
-    /// Outputs of this bundle addressed to the account's internal scope. Zero
-    /// when no viewing keys were supplied, in which case the caller discards
-    /// it rather than reporting it as a count.
-    change_outputs: usize,
-    /// The displayed outputs' memos, classified, in action order. Empty when
-    /// no viewing keys were supplied.
-    displayed_memos: Vec<(Section, usize, MemoDisplay)>,
+    outputs: Vec<ShieldedOutput>,
     missing_zip32: Vec<(Section, usize)>,
 }
 
@@ -1521,12 +1875,16 @@ fn convert_bundle(
     bundle: &orchard::pczt::Bundle,
     wire_anchor: Option<[u8; 32]>,
     keys: Option<&crate::viewing::AccountViewingKeys>,
+    network: Option<NetworkType>,
+    before_shape: Option<(&[ShieldedOutput], &[Option<ShieldedOutputExtensions>])>,
+    selection: Option<OutputSelection>,
 ) -> Result<BundleRecords, PlanError> {
     let mut out = BundleRecords::default();
 
     // Sized up front: the records are wiped on drop, but a `Vec` that grows
     // moves them and leaves the old buffer behind unwiped.
     out.actions.reserve_exact(bundle.actions().len());
+    out.outputs.reserve_exact(bundle.actions().len());
 
     if bundle.actions().is_empty() {
         // An empty bundle carries no trailer: `docs/PCZT_APDU.md`, "Bundle
@@ -1695,6 +2053,20 @@ fn convert_bundle(
             });
         }
 
+        let user_address =
+            if let (None, Some(address)) = (before_shape, output.user_address().as_deref()) {
+                let receiver = output.recipient().map(Receiver::Orchard);
+                check_user_address(address, receiver, network).map_err(|reason| {
+                    PlanError::UserAddressRefused {
+                        section,
+                        index,
+                        reason,
+                    }
+                })?
+            } else {
+                None
+            };
+
         let note = output.encrypted_note();
 
         // The device's rule (`is_real_spend = spend_value != 0`,
@@ -1776,62 +2148,20 @@ fn convert_bundle(
             out.real_spends.push(index);
         }
 
-        // The review-budget count. `value` is the *output's* value, not the
-        // spend's: it is the output that gets a screen.
-        //
-        // The device's order is: internal IVK (change, no screen) → external
-        // OVK (displayed) → zero-valued dummy (no screen) → refuse.
-        // `opens_as_change` is the first trial, with the same key on the same
-        // bytes. A nonzero output is then displayed without asking (a nonzero
-        // output that opens under neither key is one the device refuses
-        // outright, and counting it is the safe direction); a zero-valued one
-        // is displayed iff the external OVK opens it, which is what tells a
-        // memo-only output from a padding dummy. See
-        // [`Plan::displayed_shielded_outputs`] for the reasoning, and for what
-        // this count means when `keys` is `None`.
-        //
-        // Both trials select their domain from `bundle_version`, and a
-        // version `orchard` has no domain for stops the classification rather
-        // than answering it: see [`PlanError::UnsupportedBundleVersion`].
-        let no_domain = |error: UnsupportedBundleVersion| PlanError::UnsupportedBundleVersion {
-            section,
-            index,
-            bundle_version: error.bundle_version(),
+        let (classification, extension) = match before_shape {
+            Some((outputs, extensions)) => outputs
+                .get(index)
+                .copied()
+                .zip(extensions.get(index).cloned())
+                .ok_or(PlanError::ShapedOutputCountChanged { section })?,
+            None => (
+                ShieldedOutput::classify(action, bundle_version, keys, section, index)?,
+                None,
+            ),
         };
-        let is_change = keys
-            .map(|k| k.opens_as_change(action, bundle_version))
-            .transpose()
-            .map_err(no_domain)?
-            .unwrap_or(false);
-        if is_change {
-            // Change gets no screen, and the device runs no further trial.
-            out.change_outputs += 1;
-        } else {
-            // `transpose` rather than a flatten: the two comparisons below
-            // read `None` (no keys were supplied) apart from `Some(None)`
-            // (keys were supplied and did not open the output), and only the
-            // second is the device's refusal.
-            let recovered = keys
-                .map(|k| k.recover_output(action, bundle_version))
-                .transpose()
-                .map_err(no_domain)?;
-            // The device's fourth step: a nonzero output that opened under
-            // neither key is refused outright, and with keys the host knows.
-            if recovered == Some(None) && value != 0 {
-                return Err(PlanError::UndecryptableOutput { section, index });
-            }
-            if value != 0 || matches!(recovered, Some(Some(_))) {
-                out.displayed_outputs += 1;
-                // With keys every displayed output was just opened, so its
-                // memo is in hand for the retention budget.
-                if let Some(Some(memo)) = &recovered {
-                    out.displayed_memos
-                        .push((section, index, memo_display(memo)));
-                }
-            }
-        }
+        out.outputs.push(classification);
 
-        out.actions.push(ShieldedActionRecord {
+        let record = ShieldedActionRecord {
             cv_net: action.cv_net().to_bytes(),
             nullifier: spend.nullifier().to_bytes(),
             rk: spend.rk().into(),
@@ -1850,6 +2180,17 @@ fn convert_bundle(
             rseed,
             rcv,
             note_plaintext_version,
+            extension,
+        };
+        out.actions.push(match selection {
+            Some(selection) => selection.select_shielded_extension(
+                record,
+                classification,
+                user_address.as_ref(),
+                section,
+                index,
+            )?,
+            None => record,
         });
     }
 

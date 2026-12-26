@@ -139,21 +139,16 @@ not a refactor; it is a redesign, and needs maintainer sign-off first.
    reply carries the account's first receiving address; the identity is
    extracted and the address is discarded. `#![deny(missing_docs)]` and
    `#![forbid(unsafe_code)]` stay.
-7. **Version-gate device bounds through `DeviceCaps` / `DeviceBounds`**, never
-   as compiled-in constants. The only version refusal is an app older than
-   v3.6.0, which has no PCZT instructions. Versions from v3.6.0 up to the
-   oldest supported commit share its constants and get its bounds; v3.9.3
-   and v3.9.4 each get their own. A version above the pin is one the crate has not been checked against, and it gets no
-   set: `DeviceBounds::for_caps` answers `None` rather than choosing one,
-   since a newer app is never assumed to be at least as permissive and the
-   crate has not read its constants either. The choice is the caller's and is
-   made explicitly — `SessionParams::with_unknown_version_bounds`, holding the
-   device to `DeviceBounds::MOST_RESTRICTIVE` (the strictest combination of the
-   known sets) or to `DeviceBounds::MOST_PERMISSIVE` — and a session built
-   without one refuses such a device before the first APDU
-   (`SessionError::UnknownDeviceVersion`). The session's first command is a
-   `GET_FIRMWARE_VERSION` whose reply must derive the caps the session was
-   built against, so the authoritative check cannot be skipped.
+7. **Version-gate device bounds through `DeviceCaps` / `DeviceBounds`.** Apps
+    older than v3.6.0 lack PCZT instructions. Versions from v3.6.0 up to
+    v3.9.2 (exclusive) share the legacy profile; starting at v3.9.2,
+    profiles match exact releases. For later version gaps and releases beyond the pin,
+    `DeviceBounds::for_caps` answers `None`. Require an explicit choice via
+    `SessionParams::with_unknown_version_bounds` for such a version, or refuse
+    it before the first APDU (`SessionError::UnknownDeviceVersion`). The
+    fallback must respect the firmware's historical capability introductions
+    and must not widen the caller's selection. The first two session commands
+    verify the version and device identity before any transaction data is sent.
 
 ## Code Conventions
 
@@ -207,10 +202,12 @@ cargo build --no-default-features
 cargo build --no-default-features --features std
 ```
 
-There are no emulator-backed tests yet. A test that needs a running speculos
-must read `SPECULOS_APDU_ADDR` (`transport::speculos::SPECULOS_ADDR_ENV`) and
-**skip cleanly** when it is unset. Hardware checks are documented, not
-automated: never write a test that cannot run in CI.
+`tests/speculos.rs` covers signing against the pinned firmware in Speculos.
+Live cases **skip cleanly** when the endpoints are unset. When configuring a
+live run, provide both `SPECULOS_APDU_ADDR`
+(`transport::speculos::SPECULOS_ADDR_ENV`) and `SPECULOS_API_ADDR`, and use the
+firmware build and run commands in the test module. Physical hardware checks
+are documented, not automated.
 
 ## Lint & Format
 

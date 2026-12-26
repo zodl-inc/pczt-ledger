@@ -96,6 +96,7 @@ pub(crate) fn orchard_action_vector() -> ShieldedActionRecord {
         rseed: [0x0E; 32],
         rcv: [0x0F; 32],
         note_plaintext_version: None,
+        extension: None,
     }
 }
 
@@ -135,6 +136,12 @@ pub(crate) fn transparent_derivation() -> TransparentDerivation {
             0x0000_0000,
         ]),
     }
+}
+
+pub(crate) fn transparent_change_derivation() -> TransparentDerivation {
+    let mut derivation = transparent_derivation();
+    derivation.path.0[3] = crate::shape::TRANSPARENT_INTERNAL_SCOPE;
+    derivation
 }
 
 /// The five-component transparent path the identity probe uses, on testnet:

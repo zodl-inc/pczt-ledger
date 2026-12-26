@@ -32,19 +32,15 @@ The wallet owns transaction construction, proving, and broadcast.
   `transport-hid` (USB HID via `hidapi`) and `transport-speculos` (TCP to the
   [speculos] emulator). BLE
   embeddings use the frame codec in `framing` directly.
-- **Pinned firmware.** Written against `LedgerHQ/app-zcash` v3.9.4
-  (`1a0f649`), with v3.9.3 (`22dc385`) and v3.9.2 (`0e048bb`) supported
-  through runtime version gating of the device bounds. An app older than
-  v3.6.0 has no PCZT instructions and is refused before a transaction byte is
-  sent. v3.9.4 and v3.9.3 share their bounds, and v3.6.0 through v3.9.2 are
-  held to v3.9.2's, whose record counts they share. Before v3.9.4 the app
-  hashes a memo it cannot show as text with an uninitialized context, so on
-  those versions a transaction whose review would show a hashed memo is
-  refused, when viewing keys let the host see the memos. An app newer than
-  v3.9.4 is one the crate
-  has not been checked against: it is refused before a transaction byte is
-  sent unless the caller names the bounds to hold it to
-  (`SessionParams::with_unknown_version_bounds`).
+- **Pinned firmware.** Written against `LedgerHQ/app-zcash` v3.12.0
+  (`3cabb654`). NU7 is available from v3.10.0 and NU8 from v3.12.0.
+  The library supports compatible transactions on the releases listed in the
+  crate documentation; SDKs can set their own minimum app version. An app
+  older than v3.6.0 has no PCZT instructions. Versions from v3.6.0 up to
+  v3.9.2 (exclusive) share the legacy profile. Later version gaps and
+  releases beyond the pin require explicit fallback bounds
+  (`SessionParams::with_unknown_version_bounds`), limited by the firmware
+  version's historical capability introductions.
 - **Fail closed, as far as the host can see.** Everything the host can check
   is checked before the first APDU: a transaction the device would refuse, or
   could display misleadingly, is rejected host-side. What the host cannot see
@@ -52,16 +48,33 @@ The wallet owns transaction construction, proving, and broadcast.
   supplied, the app's own per-run key-derivation budget, a change output the
   wallet did not declare — and the crate documentation names each such case
   where it arises.
+- **V5 and V6 transactions.** The Ledger wire formats carry V5 and V6 only.
+  V7 transactions, including ones with post-quantum transparent components,
+  are rejected before any command is sent. For supported transactions,
+  preflight checks that every supplied `user_address` identifies the receiver
+  actually paid on the transaction's network.
+- **Recipient addresses on the device.** With app v3.11.0 or later, a
+  transparent payment or a shielded payment confirmed by the account's
+  viewing keys can display its original Unified Address. The app must be
+  able to reconstruct the complete Revision 0 address. If it cannot, or
+  the effective firmware profile does not support the extension, the app
+  uses its standard receiver display. From v3.11.3 a declared payment to
+  another account of the device's seed can also show the original Unified
+  Address if the destination is externally scoped. Earlier profiles and
+  internal destinations use the account declaration alone.
 - **Shielded outputs the device can open.** The app reviews a shielded output
   only by decrypting it: change under the account's internal IVK, anything
   else under the account's external OVK. A Ledger account's transactions must
   therefore build every other shielded output with `OvkPolicy::Sender`. One
   built with `OvkPolicy::Discard`, or under any other outgoing viewing key, is
   refused: before the first APDU when the session has the account's viewing
-  keys (`PlanError::UndecryptableOutput`), and by the device mid-stream when
-  it does not. Only internal-scope outputs are change: an output to one of
-  the account's own external addresses is reviewed as a payment, with no
-  mark that it is the user's own.
+  keys (`PlanError::UndecryptableOutput`), and by the device when it does not.
+  Only internal-scope outputs are change; an output to the account's own
+  external address is reviewed as a payment. From v3.11.1 the app requires
+  full authentication for shielded change and omits zero-valued shielded
+  outputs from review. On any version, preflight refuses a zero-valued
+  shielded output with a `user_address` unless it can verify that the
+  device will display the payment.
 
 [speculos]: https://github.com/LedgerHQ/speculos
 
@@ -96,7 +109,7 @@ engineering rules.
 
 ## Minimum Supported Rust Version
 
-Rust **1.88** or newer.
+Rust **1.91** or newer.
 
 ## License
 

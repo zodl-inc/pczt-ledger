@@ -11,33 +11,29 @@
 //!
 //! # Normative sources
 //!
-//! **All protocol knowledge here is pinned to `LedgerHQ/app-zcash` commit
-//! `1a0f649`** (v3.9.4, `main`). Anything that moves the firmware moves this
-//! pin, deliberately. v3.9.4 differs from v3.9.3 (`22dc385`) at runtime only
-//! in `memo_display` (`src/parser/pczt.rs`), which now initializes the context
-//! it hashes an undisplayable memo with; every other file this crate cites is
-//! the same at both commits, which is why most citations below still name
-//! `22dc385`. The Known discrepancies below were re-checked at `1a0f649`.
+//! **The standard PCZT stream is pinned to `LedgerHQ/app-zcash` commit
+//! `3cabb654`** (v3.12.0). The library also supports compatible transactions
+//! on these releases:
 //!
-//! **v3.9.3 (`22dc385`) and v3.9.2 (`0e048bb`) remain supported**, except
-//! that a plan whose review would hash a memo is refused on them when the
-//! host can see the memos ([`limits::DeviceBounds::hashed_memo_review`]).
-//! v3.9.3 is a security release and
-//! it moved the device contract: three of the four record bounds rose, a
-//! shielded displayed-output budget and a memo retention budget appeared,
-//! transparent input scripts were narrowed to P2PKH, change gained an account
-//! binding, and the SDK's `0x6901` became something a host has to tolerate. Where the two versions disagree
-//! about what a device will *accept*, the difference is gated on the version
-//! `GET_FIRMWARE_VERSION` reports — see [`limits::DeviceBounds`] — rather than
-//! compiled in; a version this crate has not been checked against gets no set
-//! at all ([`limits::DeviceBounds::for_caps`] answers `None`), and the caller
-//! says which bounds such a device is held to, the strictest combination of
-//! the known sets ([`limits::DeviceBounds::MOST_RESTRICTIVE`]) or the most
-//! permissive one. Where the
-//! newer rule only converts a late device refusal, or a signature that could
-//! never be spent, into a pre-flight error, it is applied on every version;
-//! so are the two review budgets, since the app that lacks them exits when
-//! the review it was sent does not fit ([`limits::DeviceBounds`]).
+//! | App release | Firmware commit | Standard-stream milestone |
+//! | --- | --- | --- |
+//! | v3.6.0 | `d3628c1` | V5 PCZT, through NU6.2 |
+//! | v3.9.2 | `0e048bb` | V6, Ironwood and NU6.3 |
+//! | v3.9.3 | `22dc385` | Larger record bounds and explicit review budgets |
+//! | v3.9.4 | `1a0f649` | Correct memo hashes in review |
+//! | v3.10.0 | `2db9d5a` | NU7 branch |
+//! | v3.11.0 | `e2f212f` | Rejectable PCZT review warning |
+//! | v3.11.1 | `631cbec` | Authenticated change and updated output review |
+//! | v3.11.2 | `c2d4ac3` | Same standard-stream profile as v3.11.1 |
+//! | v3.11.3 | `613551e` | Destination account and Unified Address on one shielded output |
+//! | v3.12.0 | `3cabb654` | NU8 branch |
+//!
+//! Versions from v3.6.0 up to v3.9.2 (exclusive) share the legacy profile.
+//! Starting at v3.9.2, [`limits::DeviceBounds::for_caps`] returns a profile
+//! for the exact releases listed above. Gaps and versions beyond the pin
+//! require explicit fallback bounds. The fallback cannot enable a capability
+//! introduced after the reported version. SDKs can enforce an independent
+//! minimum app version.
 //!
 //! - `docs/APDU.md` — the instruction table, P1/P2 semantics and response
 //!   shapes.

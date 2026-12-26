@@ -140,7 +140,7 @@ fn the_identity_path_is_the_networks_first_external_address() {
         transparent_external_address_path(
             Network::Test,
             zip32::AccountId::ZERO,
-            zcash_transparent::keys::NonHardenedChildIndex::ZERO
+            zcash_keys::keys::transparent::NonHardenedChildIndex::ZERO
         )
         .expect("account 0"),
         test
@@ -149,7 +149,7 @@ fn the_identity_path_is_the_networks_first_external_address() {
         transparent_external_address_path(
             Network::Test,
             zip32::AccountId::try_from(7).expect("unhardened"),
-            zcash_transparent::keys::NonHardenedChildIndex::ZERO
+            zcash_keys::keys::transparent::NonHardenedChildIndex::ZERO
         )
         .expect("account 7")
         .0,

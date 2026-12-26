@@ -52,8 +52,7 @@ use std::collections::HashMap;
 use orchard::{
     bundle::BundleVersion,
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
-    note::{Note, NoteVersion, RandomSeed, Rho},
-    tree::{MerkleHashOrchard, MerklePath},
+    note::NoteVersion,
     value::NoteValue,
 };
 use pczt::{
@@ -63,21 +62,30 @@ use pczt::{
     },
     Pczt,
 };
-use zcash_address::unified::Encoding;
+use zcash_address::unified::{self, Encoding, Uitem};
+use zcash_keys::{
+    address::Receiver,
+    keys::transparent::{
+        AccountPrivKey, AccountPubKey, IncomingViewingKey, NonHardenedChildIndex,
+        TransparentKeyScope,
+    },
+};
 use zcash_primitives::transaction::{
-    builder::{BuildConfig, Builder, BundlePadding, PcztResult},
+    builder::{BuildConfig, Builder, BundlePadding, PcztParts, PcztResult},
     fees::zip317,
+    TxVersion,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, NetworkType},
+    consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade},
+    constants::{V4_TX_VERSION, V4_VERSION_GROUP_ID, V7_TX_VERSION, V7_VERSION_GROUP_ID},
     local_consensus::LocalNetwork,
     memo::MemoBytes,
     value::Zatoshis,
 };
 use zcash_transparent::{
     address::TransparentAddress,
-    bundle::{OutPoint, TxOut},
-    keys::{AccountPrivKey, IncomingViewingKey, NonHardenedChildIndex},
+    builder::TransparentBuilder,
+    bundle::{pq, OutPoint, TxOut},
 };
 #[cfg(feature = "std")]
 use zeroize::Zeroizing;
@@ -89,17 +97,23 @@ use pczt_ledger::{
             MAX_VK_RESPONSE_LEN,
         },
         encode::{
-            BundleTrailerRecord, StreamPlan, TransparentInputRecord, TransparentOutputRecord,
-            TxFormat, SIGHASH_ALL,
+            BundleTrailerRecord, OutputExtension, StreamPlan, TransparentInputRecord,
+            TransparentOutputRecord, TxFormat, OUTPUT_EXTENSION_DESTINATION_ACCOUNT,
+            OUTPUT_EXTENSION_USER_ADDRESS, SIGHASH_ALL,
         },
         Ins, StatusWord,
     },
     apply::{apply_device_signatures, normalize_ledger_der, ApplyError, DeviceSignatures},
-    limits::{DeviceBounds, DeviceCaps, LimitViolation, Section},
+    limits::{
+        validate_against_caps, validate_records, BranchSupport, DeviceBounds, DeviceCaps,
+        LimitViolation, Section, FIRMWARE_PIN, MIN_VERSION_IRONWOOD, MIN_VERSION_MEMO_HASH_FIX,
+        MIN_VERSION_NU7, MIN_VERSION_NU8, MIN_VERSION_PCZT, MIN_VERSION_RAISED_BOUNDS,
+        MIN_VERSION_SPLIT_CHANGE, MIN_VERSION_USER_ADDRESS,
+    },
     pairing::{self, VkStep},
-    plan::{build_plan, build_plan_with_keys, validate_plan, PlanError},
+    plan::{build_plan, build_plan_with_keys, validate_plan, PlanError, UserAddressRefusal},
     session::{
-        validate_for_ledger, validate_for_ledger_with_keys, Deadline, LedgerSignSession,
+        preflight, validate_for_ledger, validate_for_ledger_with_keys, Deadline, LedgerSignSession,
         LedgerViolation, Network, PumpStep, SessionError, SessionParams, SessionStatus, Stage,
         UserAction,
     },
@@ -115,34 +129,39 @@ use pczt_ledger::{
     transport::{Transport, TransportError},
 };
 
+#[path = "end_to_end/accounts.rs"]
+mod accounts;
+mod common;
+
+use self::common::{redact_signer_view_full, synthetic_note};
+
 // ---------------------------------------------------------------------------
 // Networks
 // ---------------------------------------------------------------------------
 
 /// A regtest network stopping at NU6.2, so the builder emits V5 transactions.
+const V5_ACTIVATIONS: [(NetworkUpgrade, BlockHeight); 9] = [
+    (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
+    (NetworkUpgrade::Sapling, BlockHeight::from_u32(2)),
+    (NetworkUpgrade::Blossom, BlockHeight::from_u32(3)),
+    (NetworkUpgrade::Heartwood, BlockHeight::from_u32(4)),
+    (NetworkUpgrade::Canopy, BlockHeight::from_u32(5)),
+    (NetworkUpgrade::Nu5, BlockHeight::from_u32(6)),
+    (NetworkUpgrade::Nu6, BlockHeight::from_u32(7)),
+    (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(8)),
+    (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(9)),
+];
+
 fn v5_network() -> LocalNetwork {
-    LocalNetwork {
-        overwinter: Some(BlockHeight::from_u32(1)),
-        sapling: Some(BlockHeight::from_u32(2)),
-        blossom: Some(BlockHeight::from_u32(3)),
-        heartwood: Some(BlockHeight::from_u32(4)),
-        canopy: Some(BlockHeight::from_u32(5)),
-        nu5: Some(BlockHeight::from_u32(6)),
-        nu6: Some(BlockHeight::from_u32(7)),
-        nu6_1: Some(BlockHeight::from_u32(8)),
-        nu6_2: Some(BlockHeight::from_u32(9)),
-        nu6_3: None,
-        nu7: None,
-    }
+    LocalNetwork::new(&V5_ACTIVATIONS).expect("ordered activations")
 }
 
 /// A regtest network with NU6.3 active, so the builder emits V6 transactions
 /// and the Ironwood pool exists.
 fn v6_network() -> LocalNetwork {
-    LocalNetwork {
-        nu6_3: Some(BlockHeight::from_u32(10)),
-        ..v5_network()
-    }
+    let mut activations = V5_ACTIVATIONS.to_vec();
+    activations.push((NetworkUpgrade::Nu6_3, BlockHeight::from_u32(10)));
+    LocalNetwork::new(&activations).expect("ordered activations")
 }
 
 /// The coin type both regtest networks report, and therefore the one the
@@ -187,6 +206,9 @@ fn account() -> zip32::AccountId {
 }
 const SEED: [u8; 32] = [1; 32];
 const SEED_FINGERPRINT: [u8; 32] = [0x7c; 32];
+
+/// The value of the synthetic note that funds the shielded spend fixtures.
+const FIXTURE_SPENT_NOTE_VALUE: u64 = 1_000_000;
 
 /// The DER `SEQUENCE` tag as the device emits it when the signature's y
 /// coordinate is odd: it ORs the parity bit into `0x30`
@@ -261,6 +283,7 @@ fn fixture_change_index() -> u32 {
 fn orchard_fingerprints(pczt: Pczt) -> Vec<Option<[u8; 32]>> {
     let mut out = Vec::new();
     Updater::new(pczt)
+        .expect("valid PCZT")
         .update_orchard_with(|updater| {
             out = updater
                 .bundle()
@@ -285,6 +308,7 @@ fn orchard_fingerprints(pczt: Pczt) -> Vec<Option<[u8; 32]>> {
 fn transparent_output_fingerprint(pczt: Pczt, index: usize) -> Option<[u8; 32]> {
     let mut out = None;
     Updater::new(pczt)
+        .expect("valid PCZT")
         .update_transparent_with(|updater| {
             out = updater.bundle().outputs()[index]
                 .bip32_derivation()
@@ -300,10 +324,7 @@ fn transparent_output_fingerprint(pczt: Pczt, index: usize) -> Option<[u8; 32]> 
 fn change_info_at(index: u32, output_index: usize) -> ChangeInfo {
     let index = NonHardenedChildIndex::from_index(index).expect("a non-hardened index");
     let pubkey = account_pubkey()
-        .derive_address_pubkey(
-            zcash_transparent::keys::TransparentKeyScope::INTERNAL,
-            index,
-        )
+        .derive_address_pubkey(TransparentKeyScope::INTERNAL, index)
         .expect("the address pubkey derives")
         .serialize();
     let mut script = vec![0x76, 0xa9, 0x14];
@@ -328,7 +349,7 @@ fn orchard_keys() -> (SpendingKey, FullViewingKey) {
 /// The fixture account's BIP 44 account-level public key, from which every
 /// transparent pubkey the fixtures stamp derives. Both fixture networks share
 /// the testnet coin type, so one key serves them all.
-fn account_pubkey() -> zcash_transparent::keys::AccountPubKey {
+fn account_pubkey() -> AccountPubKey {
     AccountPrivKey::from_seed(&v5_network(), &SEED, zip32::AccountId::ZERO)
         .expect("account key derives")
         .to_account_pubkey()
@@ -382,55 +403,14 @@ fn transparent_keys(params: &LocalNetwork) -> TransparentKeys {
     }
 }
 
-/// The redaction `redact_pczt_for_signer(SignerView::Full)` performs on the
-/// shielded pools: clear each action's spend witness and dummy spending key.
-///
-/// The other half of that view — dropping wallet proprietary metadata — is
-/// irrelevant here, because nothing in this crate reads it.
-fn redact_signer_view_full(pczt: Pczt) -> Pczt {
-    fn redact(mut redactor: pczt::roles::redactor::orchard::OrchardRedactor<'_>) {
-        redactor.redact_actions(|mut action| {
-            action.clear_spend_witness();
-            action.clear_spend_dummy_sk();
-        });
-    }
-
-    Redactor::new(pczt)
-        .redact_orchard_with(redact)
-        .redact_ironwood_with(redact)
-        .finish()
-}
-
-/// Stamps the BIP 44 derivation `zcash_client_backend` puts on every transparent
-/// input (`m/44'/coin'/account'/0/index`, keyed by the controlling pubkey).
-///
-/// The builder leaves `bip32_derivation` empty; the device reads the signing-key
-/// locator from it alone, so a PCZT without it is unsignable.
+/// Stamps the BIP 44 path and fingerprint used by the scripted wallet.
 fn stamp_transparent_input_derivations(pczt: Pczt, pubkey: [u8; 33]) -> Pczt {
-    let path = vec![
-        44 | HARDENED,
-        FIXTURE_COIN_TYPE | HARDENED,
-        ACCOUNT | HARDENED,
-        0,
-        0,
-    ];
-
-    Updater::new(pczt)
-        .update_transparent_with(|mut updater| {
-            let count = updater.bundle().inputs().len();
-            for index in 0..count {
-                let derivation =
-                    zcash_transparent::pczt::Bip32Derivation::parse(SEED_FINGERPRINT, path.clone())
-                        .expect("valid derivation");
-                updater.update_input_with(index, |mut input| {
-                    input.set_bip32_derivation(pubkey, derivation);
-                    Ok(())
-                })?;
-            }
-            Ok(())
-        })
-        .expect("transparent updater")
-        .finish()
+    common::stamp_transparent_input_derivations(
+        pczt,
+        pubkey,
+        SEED_FINGERPRINT,
+        &fixture_input_path(ACCOUNT),
+    )
 }
 
 /// Wraps builder parts into a redacted, input-stamped PCZT.
@@ -533,8 +513,18 @@ fn fixture_v5_transparent_only() -> Fixture {
 /// unstamped when `stamp_pubkey` is `None` — the shape a PCZT has before the
 /// wallet's own Updater pass, and the one whose transparent maps are empty.
 fn fixture_v5_transparent_only_with(stamp_pubkey: Option<[u8; 33]>) -> Fixture {
-    let params = v5_network();
+    fixture_v5_transparent_only_for(v5_network(), stamp_pubkey)
+}
+
+fn fixture_v5_transparent_only_for(
+    params: LocalNetwork,
+    stamp_pubkey: Option<[u8; 33]>,
+) -> Fixture {
+    const INPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(1_000_000);
     let t = transparent_keys(&params);
+    let fee_rule = zip317::FeeRule::standard();
+    let fee = (fee_rule.marginal_fee(&params, TARGET_HEIGHT.into()) * fee_rule.grace_actions())
+        .expect("one input and one output are within the grace actions");
 
     let mut builder = Builder::new(
         params,
@@ -554,22 +544,24 @@ fn fixture_v5_transparent_only_with(stamp_pubkey: Option<[u8; 33]>) -> Fixture {
         },
     );
     builder
+        .propose_version::<zip317::FeeError>(TxVersion::V5)
+        .expect("a transparent-only V5 transaction is valid in this branch");
+    builder
         .add_transparent_p2pkh_input(
             t.pubkey,
             OutPoint::new([1u8; 32], 1),
-            TxOut::new(
-                Zatoshis::const_from_u64(1_000_000),
-                t.address.script().into(),
-            ),
+            TxOut::new(INPUT_VALUE, t.address.script().into()),
         )
         .expect("transparent input");
-    // 1_000_000 less the ZIP 317 fee for one input and one output.
     builder
-        .add_transparent_output(&t.change_address, Zatoshis::const_from_u64(990_000))
+        .add_transparent_output(
+            &t.change_address,
+            (INPUT_VALUE - fee).expect("output value"),
+        )
         .expect("transparent output");
 
     let parts = builder
-        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .build_for_pczt(rand::rng(), &fee_rule)
         .expect("build_for_pczt");
 
     Fixture {
@@ -657,7 +649,11 @@ fn orchard_spend_parts() -> PcztResult<LocalNetwork> {
     let t = transparent_keys(&params);
     let (_, fvk) = orchard_keys();
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V2,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -698,7 +694,11 @@ fn fixture_v5_orchard_spend_to_transparent() -> Fixture {
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V2,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -757,7 +757,11 @@ fn fixture_v5_orchard_spend_two_transparent_change() -> Fixture {
         .public_key();
     let second_address = TransparentAddress::from_pubkey(&second_pubkey);
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V2,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -806,6 +810,7 @@ fn fixture_v5_orchard_spend_two_transparent_change() -> Fixture {
     let derivation = zcash_transparent::pczt::Bip32Derivation::parse(SEED_FINGERPRINT, path)
         .expect("valid derivation");
     let stamped = Updater::new(Pczt::parse(&bytes).expect("parses"))
+        .expect("valid PCZT")
         .update_transparent_with(|mut updater| {
             updater.update_output_with(1, |mut output| {
                 output.set_bip32_derivation(second_pubkey.serialize(), derivation);
@@ -835,7 +840,11 @@ fn fixture_v5_orchard_spend_change_paid_twice() -> Fixture {
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V2,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -887,9 +896,17 @@ fn fixture_v5_orchard_spend_change_paid_twice() -> Fixture {
 /// the Ironwood bundle carries the padding actions plus the trailer that
 /// receives the `P2_PCZT_FINISHED` marker.
 fn fixture_v6_ironwood() -> Fixture {
-    let params = v6_network();
+    fixture_v6_ironwood_for(v6_network())
+}
+
+fn fixture_v6_ironwood_for(params: LocalNetwork) -> Fixture {
+    const INPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(1_000_000);
+    const LOGICAL_ACTIONS: usize = 3; // One transparent input and two padded Ironwood actions.
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
+    let fee_rule = zip317::FeeRule::standard();
+    let fee = (fee_rule.marginal_fee(&params, TARGET_HEIGHT.into()) * LOGICAL_ACTIONS)
+        .expect("transaction fee");
 
     let mut builder = Builder::new(
         params,
@@ -906,23 +923,20 @@ fn fixture_v6_ironwood() -> Fixture {
         .add_transparent_p2pkh_input(
             t.pubkey,
             OutPoint::new([1u8; 32], 1),
-            TxOut::new(
-                Zatoshis::const_from_u64(1_000_000),
-                t.address.script().into(),
-            ),
+            TxOut::new(INPUT_VALUE, t.address.script().into()),
         )
         .expect("transparent input");
     builder
         .add_ironwood_output::<zip317::FeeRule>(
             Some(fvk.to_ovk(Scope::External)),
             fvk.address_at(0u32, Scope::External),
-            Zatoshis::const_from_u64(985_000),
+            (INPUT_VALUE - fee).expect("output value"),
             MemoBytes::empty(),
         )
         .expect("ironwood output");
 
     let parts = builder
-        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .build_for_pczt(rand::rng(), &fee_rule)
         .expect("build_for_pczt");
 
     Fixture {
@@ -1019,7 +1033,11 @@ fn v6_ironwood_spend_fixture(orchard_pad_to: Option<u8>) -> Fixture {
     let t = transparent_keys(&params);
     let (sk, fvk) = orchard_keys();
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V3);
+    let (note, merkle_path, anchor) = synthetic_note(
+        &fvk,
+        NoteValue::from_raw(FIXTURE_SPENT_NOTE_VALUE),
+        NoteVersion::V3,
+    );
 
     let mut builder = Builder::new(
         params,
@@ -1142,24 +1160,32 @@ fn fixture_v5_five_orchard_recipients() -> Fixture {
 /// No transparent output: the transparent-change refusal would otherwise fire
 /// first and mask what this fixture is for.
 fn fixture_v5_seed_orchard_split_change(change_notes: u32) -> Fixture {
-    seed_orchard_change_fixture(change_notes, None)
+    seed_orchard_change_fixture(1, change_notes, None)
 }
 
 /// [`fixture_v5_seed_orchard_split_change`] with one Orchard change note and
 /// a transparent change output of `transparent_change` zatoshis besides: the
 /// shape whose two change outputs the device counts together.
 fn fixture_v5_seed_orchard_and_transparent_change(transparent_change: u64) -> Fixture {
-    seed_orchard_change_fixture(1, Some(transparent_change))
+    seed_orchard_change_fixture(1, 1, Some(transparent_change))
 }
 
-fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64>) -> Fixture {
+fn seed_orchard_change_fixture(
+    recipients: u32,
+    change_notes: u32,
+    transparent_change: Option<u64>,
+) -> Fixture {
+    const INPUT_VALUE: u64 = 1_000_000;
+    const PAYMENT_VALUE: u64 = 100_000;
     let params = v5_network();
+    let marginal_fee = zip317::marginal_fee(&params, TARGET_HEIGHT.into());
     let t = transparent_keys(&params);
     let sk = SpendingKey::from_zip32_seed(&SEED, FIXTURE_COIN_TYPE, zip32::AccountId::ZERO)
         .expect("the fixture seed derives an Orchard spending key");
     let fvk = FullViewingKey::from(&sk);
 
-    let (note, merkle_path, anchor) = synthetic_note(&fvk, 1_000_000, NoteVersion::V2);
+    let (note, merkle_path, anchor) =
+        synthetic_note(&fvk, NoteValue::from_raw(INPUT_VALUE), NoteVersion::V2);
 
     let mut builder = Builder::new(
         params,
@@ -1175,30 +1201,28 @@ fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64
     builder
         .add_orchard_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path)
         .expect("orchard spend");
-    builder
-        .add_orchard_output::<zip317::FeeRule>(
-            Some(fvk.to_ovk(Scope::External)),
-            fvk.address_at(0u32, Scope::External),
-            Zatoshis::const_from_u64(100_000),
-            MemoBytes::empty(),
-        )
-        .expect("orchard output");
+    for index in 0..recipients {
+        builder
+            .add_orchard_output::<zip317::FeeRule>(
+                Some(fvk.to_ovk(Scope::External)),
+                fvk.address_at(index, Scope::External),
+                Zatoshis::const_from_u64(PAYMENT_VALUE),
+                MemoBytes::empty(),
+            )
+            .expect("orchard output");
+    }
 
-    // 1_000_000 in, 100_000 to the recipient, less the ZIP 317 fee for a bundle
-    // of `1 + change_notes` logical actions (plus one for a transparent
-    // output), split evenly across the change notes. Each change note goes to
-    // a *different* internal diversifier index, which is what a wallet does
-    // and what keeps the test from passing by accident on a single hard-coded
-    // address.
-    let logical_actions = u64::from(1 + change_notes) + u64::from(transparent_change.is_some());
-    let fee = 5_000 * logical_actions.max(2);
+    // After fees and payments, split change across distinct internal diversifier indices.
+    let logical_actions = (recipients + change_notes).max(zip317::GRACE_ACTIONS as u32);
+    let fee = u64::from(marginal_fee)
+        * (u64::from(logical_actions) + u64::from(transparent_change.is_some()));
     let transparent = transparent_change.unwrap_or(0);
     if let Some(amount) = transparent_change {
         builder
             .add_transparent_output(&t.change_address, Zatoshis::const_from_u64(amount))
             .expect("transparent change output");
     }
-    let change_total = 1_000_000 - 100_000 - transparent - fee;
+    let change_total = INPUT_VALUE - PAYMENT_VALUE * u64::from(recipients) - transparent - fee;
     for j in 0..change_notes {
         let mut amount = change_total / u64::from(change_notes);
         if j == 0 {
@@ -1224,6 +1248,101 @@ fn seed_orchard_change_fixture(change_notes: u32, transparent_change: Option<u64
         transparent_sk: None,
         change_pubkey: t.change_pubkey.serialize(),
         change_output_index: transparent_change.map(|_| 0),
+    }
+}
+
+/// V6 spend with one Orchard change output and several Ironwood outputs.
+/// The Ironwood bundle pads to six actions even when fewer outputs are
+/// retained for review.
+fn split_change_across_shielded_pools(ironwood_recipients: u32, ironwood_change: u32) -> Fixture {
+    const INPUT_VALUE: u64 = 1_000_000;
+    const ORCHARD_CHANGE_VALUE: u64 = 100_000;
+    const IRONWOOD_PADDING: u8 = 6;
+
+    let params = v6_network();
+    let marginal_fee = zip317::marginal_fee(&params, TARGET_HEIGHT.into());
+    let t = transparent_keys(&params);
+    let (sk, fvk) = orchard_keys();
+    let (note, path, anchor) =
+        synthetic_note(&fvk, NoteValue::from_raw(INPUT_VALUE), NoteVersion::V2);
+    let mut builder = Builder::new(
+        params,
+        TARGET_HEIGHT.into(),
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: Some(anchor),
+            ironwood_anchor: Some(orchard::Anchor::empty_tree()),
+            orchard_padding: BundlePadding::UNPADDED,
+            ironwood_padding: BundlePadding {
+                bundle_required: false,
+                pad_to_minimum: Some(IRONWOOD_PADDING),
+            },
+        },
+    );
+    builder
+        .add_orchard_spend::<zip317::FeeRule>(fvk.clone(), note, path)
+        .expect("Orchard spend");
+    builder
+        .add_orchard_change_output::<zip317::FeeRule>(
+            fvk.clone(),
+            Some(fvk.to_ovk(Scope::Internal)),
+            fvk.address_at(0u32, Scope::Internal),
+            Zatoshis::const_from_u64(ORCHARD_CHANGE_VALUE),
+            MemoBytes::empty(),
+        )
+        .expect("Orchard change");
+
+    let ironwood_outputs = ironwood_recipients + ironwood_change;
+    // Restricted Orchard pairs the real spend with a zero-valued output,
+    // and the change output with a separate wallet-controlled zero spend.
+    let orchard_actions = 2;
+    let actions = orchard_actions + ironwood_outputs.max(u32::from(IRONWOOD_PADDING));
+    let fee = u64::from(marginal_fee) * u64::from(actions);
+    let ironwood_value = INPUT_VALUE - ORCHARD_CHANGE_VALUE - fee;
+    for index in 0..ironwood_outputs {
+        let scope = if index < ironwood_recipients {
+            Scope::External
+        } else {
+            Scope::Internal
+        };
+        let mut amount = ironwood_value / u64::from(ironwood_outputs);
+        if index == 0 {
+            amount += ironwood_value % u64::from(ironwood_outputs);
+        }
+        builder
+            .add_ironwood_output::<zip317::FeeRule>(
+                Some(fvk.to_ovk(scope)),
+                fvk.address_at(index, scope),
+                Zatoshis::from_u64(amount).expect("Ironwood output value"),
+                MemoBytes::empty(),
+            )
+            .expect("Ironwood output");
+    }
+    let parts = builder
+        .build_for_pczt(rand::rng(), &zip317::FeeRule::standard())
+        .expect("build_for_pczt");
+
+    let pczt = Pczt::parse(&finish_fixture(parts, None)).expect("PCZT");
+    let change_index = pczt
+        .orchard()
+        .actions()
+        .iter()
+        .position(|action| *action.output().value() == Some(ORCHARD_CHANGE_VALUE))
+        .expect("Orchard change action");
+    // The device signs only nonzero spends. The wallet can authorize the
+    // restricted Orchard change action's zero-valued spend beforehand.
+    let orchard_ask = SpendAuthorizingKey::from(&sk);
+    let mut signer = Signer::new(pczt, NetworkType::Test).expect("signer");
+    signer
+        .sign_orchard(rand::rng(), change_index, &orchard_ask)
+        .expect("sign zero-valued Orchard spend");
+
+    Fixture {
+        bytes: signer.finish().serialize().expect("PCZT serializes"),
+        orchard_ask,
+        transparent_sk: None,
+        change_pubkey: t.change_pubkey.serialize(),
+        change_output_index: None,
     }
 }
 
@@ -1521,47 +1640,6 @@ fn fixture_v5_two_dummy_outputs() -> Fixture {
     }
 }
 
-/// A note the wallet "already received", with a synthetic witness whose root is
-/// used as the bundle anchor. Nothing here is proven, so the path only has to
-/// be well-formed.
-fn synthetic_note(
-    fvk: &FullViewingKey,
-    value: u64,
-    version: NoteVersion,
-) -> (Note, MerklePath, orchard::Anchor) {
-    let recipient = fvk.address_at(0u32, Scope::External);
-
-    let mut rho_bytes = [0u8; 32];
-    rho_bytes[0] = 1;
-    let rho = Option::<Rho>::from(Rho::from_bytes(&rho_bytes)).expect("valid rho");
-
-    let mut note = None;
-    for seed in 0u8..=255 {
-        let Some(rseed) = Option::<RandomSeed>::from(RandomSeed::from_bytes([seed; 32], &rho))
-        else {
-            continue;
-        };
-        if let Some(n) = Option::<Note>::from(Note::from_parts(
-            recipient,
-            NoteValue::from_raw(value),
-            rho,
-            rseed,
-            version,
-        )) {
-            note = Some(n);
-            break;
-        }
-    }
-    let note = note.expect("a valid note exists for some rseed");
-
-    let empty = Option::<MerkleHashOrchard>::from(MerkleHashOrchard::from_bytes(&[0u8; 32]))
-        .expect("zero is a valid Pallas base");
-    let merkle_path = MerklePath::from_parts(0, [empty; 32]);
-    let anchor = merkle_path.root(note.commitment().into());
-
-    (note, merkle_path, anchor)
-}
-
 // ---------------------------------------------------------------------------
 // A scripted device
 // ---------------------------------------------------------------------------
@@ -1831,6 +1909,8 @@ struct WireAction {
     rcv: Vec<u8>,
     /// The Ironwood lead byte, absent on an Orchard action.
     note_plaintext_version: Option<u8>,
+    destination_account: Option<u32>,
+    has_user_address: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2399,6 +2479,27 @@ impl Grammar {
                         assert_eq!(version, 0x03, "NOTE_VERSION_IRONWOOD");
                         self.action.note_plaintext_version = Some(version);
                     }
+                    while r.rem() > 0 {
+                        let tag = r.u8();
+                        let length = usize::from(r.u8());
+                        match tag {
+                            OUTPUT_EXTENSION_DESTINATION_ACCOUNT => {
+                                assert!(self.action.destination_account.is_none());
+                                assert!(
+                                    !self.action.has_user_address,
+                                    "the account tag comes first"
+                                );
+                                assert_eq!(length, size_of::<u32>(), "account payload length");
+                                self.action.destination_account = Some(r.u32le());
+                            }
+                            OUTPUT_EXTENSION_USER_ADDRESS => {
+                                assert!(!self.action.has_user_address);
+                                self.action.has_user_address = true;
+                                r.take(length);
+                            }
+                            _ => panic!("unknown output extension tag {tag:#04x}"),
+                        }
+                    }
                     r.end("the end of the output metadata group");
                     let action = std::mem::take(&mut self.action);
                     if iron {
@@ -2553,7 +2654,7 @@ fn canned_signatures(
     let plan = build_plan(shaped).expect("shaped PCZT plans");
 
     for &index in plan.orchard_real_spends() {
-        let mut signer = Signer::new(shaped.clone()).expect("signer");
+        let mut signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         signer
             .sign_orchard(rand::rng(), index, &fixture.orchard_ask)
             .expect("host-side orchard signature");
@@ -2563,7 +2664,7 @@ fn canned_signatures(
             .insert(index as u8, orchard_sig(&signed, index, false));
     }
     for &index in plan.ironwood_real_spends() {
-        let mut signer = Signer::new(shaped.clone()).expect("signer");
+        let mut signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         signer
             .sign_ironwood(rand::rng(), index, &fixture.orchard_ask)
             .expect("host-side ironwood signature");
@@ -2574,7 +2675,7 @@ fn canned_signatures(
     }
 
     if let Some(sk) = &fixture.transparent_sk {
-        let signer = Signer::new(shaped.clone()).expect("signer");
+        let signer = Signer::new(shaped.clone(), NetworkType::Test).expect("signer");
         for index in 0..plan.stream().transparent_inputs().len() {
             let sighash = signer.transparent_sighash(index).expect("sighash");
             let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest(sighash), sk);
@@ -2670,6 +2771,17 @@ fn shaping_stamps_zip32_on_every_action_including_dummies() {
         before.stream().orchard_actions().len()
     );
     assert!(before.orchard_real_spends().is_empty());
+    validate_plan(&before, &DeviceBounds::V3_9_4).expect("planned placeholders can be shaped");
+    let violations = pczt_ledger::limits::validate_records(before.stream(), &DeviceBounds::V3_9_4)
+        .expect_err("an unshaped stream cannot be sent");
+    assert_eq!(violations.len(), before.missing_zip32().len());
+    assert!(violations.iter().all(|violation| matches!(
+        violation,
+        LimitViolation::NonCompliantPath {
+            section: Section::Orchard,
+            ..
+        }
+    )));
 
     let shaped = shape_for_device(
         pczt,
@@ -2846,6 +2958,7 @@ fn shaping_rejects_non_uniform_derivation_paths() {
     // Stamp action 0 with a *different* account than the session will use.
     let foreign = vec![32 | HARDENED, FIXTURE_COIN_TYPE | HARDENED, 7 | HARDENED];
     let pczt = Updater::new(fixture.pczt())
+        .expect("valid PCZT")
         .update_orchard_with(|mut updater| {
             let derivation = orchard::pczt::Zip32Derivation::parse(SEED_FINGERPRINT, foreign)
                 .expect("valid derivation");
@@ -2887,6 +3000,7 @@ fn shaping_rejects_non_uniform_seed_fingerprints() {
     // An Orchard spend with no transparent input, so the only fingerprints in
     // the PCZT are the two stamped here.
     let pczt = Updater::new(fixture_v5_orchard_spend().pczt())
+        .expect("valid PCZT")
         .update_orchard_with(|mut u| {
             for (index, fingerprint) in [(0, [0x11u8; 32]), (1, [0x22u8; 32])] {
                 let derivation = orchard::pczt::Zip32Derivation::parse(fingerprint, path.clone())
@@ -3009,6 +3123,7 @@ fn shaping_rejects_a_non_uniform_ironwood_derivation_path() {
     let fixture = fixture_v6_ironwood();
     let foreign = vec![32 | HARDENED, FIXTURE_COIN_TYPE | HARDENED, 7 | HARDENED];
     let pczt = Updater::new(fixture.pczt())
+        .expect("valid PCZT")
         .update_ironwood_with(|mut updater| {
             let derivation = orchard::pczt::Zip32Derivation::parse(SEED_FINGERPRINT, foreign)
                 .expect("valid derivation");
@@ -3141,6 +3256,7 @@ fn a_pczt_without_spend_fvk_is_refused_before_the_first_apdu() {
     assert!(!real_spends.is_empty(), "the fixture has a real spend");
 
     let stripped = Redactor::new(fixture.pczt())
+        .expect("valid PCZT")
         .redact_orchard_with(|mut r| r.redact_actions(|mut a| a.clear_spend_fvk()))
         .finish();
 
@@ -3210,8 +3326,8 @@ fn patch_branch_id(mut bytes: Vec<u8>, branch_id: u32) -> Vec<u8> {
 /// the return path, so a PCZT the extractor would refuse after the ceremony is
 /// refused before the first APDU.
 ///
-/// The load-bearing case is a v6 transaction tagged with an NU5–NU6.2 branch:
-/// the device accepts and signs it, and `Signer::new` refuses it afterwards.
+/// V6 under NU5–NU6.2 fails both the firmware's header check and the
+/// extractor's transaction-version check.
 #[test]
 fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
     let nu6_2 = u32::from(BranchId::Nu6_2);
@@ -3257,43 +3373,6 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
         PlanError::UnknownBranchId { got: unknown },
     );
 
-    // NU7: a branch this crate's `zcash_protocol` knows and the extractor
-    // accepts for a v6 transaction, but no known app's header parser does
-    // (`zcash_protocol` 0.10.4 without `zcash_unstable = "nu7"`). The plan
-    // builds; validation against the device's bounds refuses it, before any
-    // APDU is queued.
-    let nu7 = u32::from(BranchId::Nu7);
-    assert_eq!(nu7, 0x7719_0AD9);
-    let v6 = fixture_v6_ironwood();
-    let retagged = patch_branch_id(v6.bytes.clone(), nu7);
-    let pczt = Pczt::parse(&retagged).expect("parses");
-    let plan = build_plan(&pczt).expect("the extractor's branch check accepts NU7 for v6");
-    for bounds in [
-        DeviceBounds::V3_9_2,
-        DeviceBounds::V3_9_3,
-        DeviceBounds::V3_9_4,
-        DeviceBounds::MOST_PERMISSIVE,
-    ] {
-        let violations = validate_plan(&plan, &bounds).expect_err("no app knows NU7");
-        assert!(
-            violations.contains(&LimitViolation::BranchIdUnsupportedByDevice { got: nu7 }),
-            "{violations:?}"
-        );
-    }
-    let err = LedgerSignSession::new(&retagged, caps(), v6.params(None))
-        .expect_err("the session refuses it before any APDU is queued");
-    assert!(
-        matches!(
-            &err,
-            SessionError::Validation(v) if v.iter().any(|x| matches!(
-                x,
-                LedgerViolation::Limit(LimitViolation::BranchIdUnsupportedByDevice { got })
-                    if *got == nu7
-            ))
-        ),
-        "unexpected error: {err}"
-    );
-
     // A v5 transaction under NU6.3 is one the extractor accepts at the branch
     // check. What refuses this one is the Orchard pool's post-NU6.3 rule,
     // which the retag brings with it: the bundle becomes `orchard_v3`, and
@@ -3308,6 +3387,160 @@ fn a_branch_id_the_extractor_refuses_is_refused_before_the_first_apdu() {
             section: Section::Orchard
         },
     );
+}
+
+#[test]
+fn nu6_3_is_not_sent_to_the_legacy_profile_even_in_v5() {
+    let network = v6_network();
+    let fixture = fixture_v5_transparent_only_for(
+        network,
+        Some(transparent_keys(&network).pubkey.serialize()),
+    );
+    let params = fixture.params(fixture.change_info());
+    let compatible = fixture_v5_transparent_only();
+    for (major, minor, patch) in [MIN_VERSION_PCZT, (3, 9, 1)] {
+        let old = DeviceCaps::from_version(major, minor, patch);
+        LedgerSignSession::new(
+            &compatible.bytes,
+            old,
+            compatible.params(compatible.change_info()),
+        )
+        .expect("the legacy profile accepts compatible transactions without fallback");
+
+        let err = LedgerSignSession::new(
+            &fixture.bytes,
+            old,
+            params
+                .clone()
+                .with_unknown_version_bounds(Some(DeviceBounds::V3_12_0)),
+        )
+        .expect_err("fallback cannot override the legacy profile's branch limit");
+        assert_eq!(
+            err,
+            SessionError::Validation(vec![LedgerViolation::Limit(
+                LimitViolation::BranchIdUnsupportedByDevice {
+                    got: u32::from(BranchId::Nu6_3),
+                },
+            )]),
+        );
+    }
+    LedgerSignSession::new(&fixture.bytes, caps(), params).expect("v3.9.2 recognizes NU6.3");
+}
+
+/// The first release that recognizes each branch accepts a transaction built
+/// for that branch in either supported format; a known older app and an
+/// explicitly opted-in version gap both refuse it before queuing an APDU.
+#[test]
+fn nu7_and_nu8_are_gated_before_streaming_in_v5_and_v6() {
+    /// The test network starts NU7 one block after NU6.3.
+    const NU7_ACTIVATION: BlockHeight = BlockHeight::from_u32(11);
+    /// The test network starts NU8 one block after NU7.
+    const NU8_ACTIVATION: BlockHeight = BlockHeight::from_u32(12);
+
+    for (branch, first, older, gap, nu8) in [
+        (
+            BranchId::Nu7,
+            MIN_VERSION_NU7,
+            MIN_VERSION_MEMO_HASH_FIX,
+            (3, 9, 5),
+            None,
+        ),
+        (
+            BranchId::Nu8,
+            MIN_VERSION_NU8,
+            (3, 11, 3),
+            (3, 11, 4),
+            Some(NU8_ACTIVATION),
+        ),
+    ] {
+        let network = v6_network()
+            .activating_through(NetworkUpgrade::Nu7, NU7_ACTIVATION)
+            .expect("ordered activations");
+        let network = match nu8 {
+            Some(height) => network
+                .activating_through(NetworkUpgrade::Nu8, height)
+                .expect("ordered activations"),
+            None => network,
+        };
+        let pubkey = transparent_keys(&network).pubkey.serialize();
+        for (fixture, format) in [
+            (
+                fixture_v5_transparent_only_for(network, Some(pubkey)),
+                TxFormat::V5,
+            ),
+            (fixture_v6_ironwood_for(network), TxFormat::V6),
+        ] {
+            let params = fixture.params(fixture.change_info());
+            for version in [older, gap] {
+                let err = LedgerSignSession::new(
+                    &fixture.bytes,
+                    DeviceCaps::from_version(version.0, version.1, version.2),
+                    params
+                        .clone()
+                        .with_unknown_version_bounds(Some(DeviceBounds::V3_12_0)),
+                )
+                .expect_err("the app's header parser does not know the branch");
+                assert!(
+                    matches!(
+                        &err,
+                        SessionError::Validation(v) if v.contains(&LedgerViolation::Limit(
+                            LimitViolation::BranchIdUnsupportedByDevice { got: u32::from(branch) },
+                        ))
+                    ),
+                    "{branch:?} on {version:?}: {err}"
+                );
+            }
+
+            let caps = DeviceCaps::from_version(first.0, first.1, first.2);
+            let mut session = LedgerSignSession::new(&fixture.bytes, caps, params.clone())
+                .expect("the introduction release supports the branch");
+            assert_eq!(session.plan().format(), format);
+            assert_eq!(session.plan().global().consensus_branch_id(), branch);
+            let mut device = FakeDevice::new();
+            device.version = first;
+            canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
+            run_session(&mut session, &mut device).expect("the standard stream completes");
+            assert_eq!(
+                device.log[..3]
+                    .iter()
+                    .map(|(ins, _, _)| *ins)
+                    .collect::<Vec<_>>(),
+                [
+                    Ins::GetFirmwareVersion.code(),
+                    Ins::GetWalletPublicKey.code(),
+                    Ins::PcztHeader.code(),
+                ],
+                "both authoritative probes precede the first transaction packet"
+            );
+            session.finish().expect("the detached signatures apply");
+
+            let (major, minor, patch) = FIRMWARE_PIN;
+            let forward = DeviceCaps::from_version(major, minor, patch + 1);
+            LedgerSignSession::new(
+                &fixture.bytes,
+                forward,
+                params
+                    .clone()
+                    .with_unknown_version_bounds(Some(DeviceBounds::V3_12_0)),
+            )
+            .expect("the pinned profile remains an explicit choice for forward versions");
+            let err = LedgerSignSession::new(
+                &fixture.bytes,
+                forward,
+                params.with_unknown_version_bounds(Some(DeviceBounds::MOST_RESTRICTIVE)),
+            )
+            .expect_err("forward versions cannot widen the selected fallback");
+            assert!(
+                matches!(
+                    &err,
+                    SessionError::Validation(v) if v.contains(&LedgerViolation::Limit(
+                        LimitViolation::BranchIdUnsupportedByDevice { got: u32::from(branch) },
+                    ))
+                ),
+                "{branch:?} on {forward:?}: {err}"
+            );
+        }
+    }
 }
 
 /// The app has no PCZT Sapling command at all, so a Sapling bundle would be
@@ -3452,34 +3685,31 @@ fn the_orchard_action_bound_moves_with_the_app_version() {
         .expect("11 actions are within a v3.9.3 app's bound of 32");
 }
 
-/// A session for an app version above the newer firmware pin refuses to build
+/// A session for an unknown app version refuses to build
 /// unless the caller says which bounds that version is held to. Nothing is
 /// chosen silently, and nothing is more permissive by default: the default,
 /// no choice at all, is a refusal before the first APDU.
 #[test]
 fn an_unrecognised_app_version_needs_an_explicit_choice_of_bounds() {
     let fixture = fixture_v5_transparent_only();
-    // One patch above the newer pin: `DeviceCaps::bounds` answers `None`.
-    let newer = DeviceCaps::from_version(3, 9, 5);
-    assert_eq!(newer.bounds(), None);
-
     let params = fixture.params(fixture.change_info());
     assert_eq!(params.unknown_version_bounds(), None);
-    assert_eq!(
-        LedgerSignSession::new(&fixture.bytes, newer, params.clone())
-            .expect_err("no bounds were chosen for an unrecognised version"),
-        SessionError::UnknownDeviceVersion { version: (3, 9, 5) }
-    );
+    let (major, minor, patch) = FIRMWARE_PIN;
+    for version in [(3, 9, 5), (major, minor, patch + 1)] {
+        let unknown = DeviceCaps::from_version(version.0, version.1, version.2);
+        assert_eq!(unknown.bounds(), None);
+        assert_eq!(
+            LedgerSignSession::new(&fixture.bytes, unknown, params.clone())
+                .expect_err("no bounds were chosen for an unrecognised version"),
+            SessionError::UnknownDeviceVersion { version }
+        );
 
-    // Either choice builds a session; each is the caller's, and made by name.
-    for bounds in [
-        DeviceBounds::MOST_RESTRICTIVE,
-        DeviceBounds::MOST_PERMISSIVE,
-    ] {
-        let chosen = params.clone().with_unknown_version_bounds(Some(bounds));
-        assert_eq!(chosen.unknown_version_bounds(), Some(bounds));
-        LedgerSignSession::new(&fixture.bytes, newer, chosen)
-            .expect("the caller chose the bounds for this version");
+        for bounds in [DeviceBounds::MOST_RESTRICTIVE, DeviceBounds::V3_12_0] {
+            let chosen = params.clone().with_unknown_version_bounds(Some(bounds));
+            assert_eq!(chosen.unknown_version_bounds(), Some(bounds));
+            LedgerSignSession::new(&fixture.bytes, unknown, chosen)
+                .expect("the caller chose the bounds for this version");
+        }
     }
 
     // A version the crate does know needs no choice, and ignores one.
@@ -3487,49 +3717,60 @@ fn an_unrecognised_app_version_needs_an_explicit_choice_of_bounds() {
         .expect("a recognised version derives its own bounds");
 }
 
-/// The bounds are derived from the version the device reported, and a version
-/// above the newer pin gets no set at all rather than a silently chosen one.
+/// Versions in the pre-Ironwood range share legacy bounds; newer versions
+/// get bounds only for exact releases.
 #[test]
 fn device_bounds_are_derived_from_the_reported_version() {
-    assert_eq!(
-        DeviceCaps::from_version(3, 9, 2).bounds(),
-        Some(DeviceBounds::V3_9_2)
-    );
-    assert_eq!(
-        DeviceCaps::from_version(3, 9, 3).bounds(),
-        Some(DeviceBounds::V3_9_3)
-    );
-    assert_eq!(
-        DeviceCaps::from_version(3, 9, 4).bounds(),
-        Some(DeviceBounds::V3_9_4)
-    );
-    // A version above the pin is one this crate has not been checked against:
-    // it is not assumed to keep the raised bounds, and it is not assumed into
-    // the strictest set either. The caller makes that choice.
-    for v in [(3, 9, 5), (3, 10, 0), (4, 0, 0)] {
+    for (version, bounds) in [
+        (MIN_VERSION_PCZT, DeviceBounds::MOST_RESTRICTIVE),
+        ((3, 6, 1), DeviceBounds::MOST_RESTRICTIVE),
+        ((3, 8, 9), DeviceBounds::MOST_RESTRICTIVE),
+        ((3, 9, 0), DeviceBounds::MOST_RESTRICTIVE),
+        ((3, 9, 1), DeviceBounds::MOST_RESTRICTIVE),
+        (MIN_VERSION_IRONWOOD, DeviceBounds::V3_9_2),
+        (MIN_VERSION_RAISED_BOUNDS, DeviceBounds::V3_9_3),
+        (MIN_VERSION_MEMO_HASH_FIX, DeviceBounds::V3_9_4),
+        (MIN_VERSION_NU8, DeviceBounds::V3_12_0),
+    ] {
         assert_eq!(
-            DeviceCaps::from_version(v.0, v.1, v.2).bounds(),
+            DeviceCaps::from_version(version.0, version.1, version.2).bounds(),
+            Some(bounds),
+            "{version:?}"
+        );
+    }
+    for version in [
+        MIN_VERSION_NU7,
+        MIN_VERSION_USER_ADDRESS,
+        (3, 11, 1),
+        (3, 11, 2),
+        (3, 11, 3),
+    ] {
+        let bounds = DeviceCaps::from_version(version.0, version.1, version.2)
+            .bounds()
+            .expect("known release");
+        assert!(bounds.nu7_branch(), "{version:?}");
+        assert_eq!(
+            bounds.branch_support(BranchId::Nu8),
+            BranchSupport::RefusedAtHeader,
+            "{version:?}"
+        );
+    }
+    for version in [
+        (2, 0, 0),
+        (3, 9, 5),
+        (3, 10, 1),
+        (3, 11, 4),
+        (3, 12, 1),
+        (4, 0, 0),
+    ] {
+        assert_eq!(
+            DeviceCaps::from_version(version.0, version.1, version.2).bounds(),
             None,
-            "v{}.{}.{}",
-            v.0,
-            v.1,
-            v.2
+            "{version:?}"
         );
     }
-    // Everything older is the pre-3.9.3 set.
-    for v in [(3, 9, 0), (3, 8, 9), (3, 6, 0), (2, 0, 0)] {
-        assert_eq!(
-            DeviceCaps::from_version(v.0, v.1, v.2).bounds(),
-            Some(DeviceBounds::V3_9_2),
-            "v{}.{}.{}",
-            v.0,
-            v.1,
-            v.2
-        );
-    }
-    // `MOST_RESTRICTIVE`, the conservative choice for such a version, is the
-    // strictest combination of the known sets: no count and no budget above
-    // either set's.
+    // `MOST_RESTRICTIVE` uses the smallest known record and review budgets.
+    // Its branch ceiling is NU6.2, including when used as fallback bounds.
     for known in [
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
@@ -3977,7 +4218,153 @@ fn split_change_is_counted_the_way_the_device_counts_it() {
     );
 }
 
-/// The device tolerates one change output for the whole transaction, across
+#[test]
+fn change_retention_is_shared_between_orchard_and_ironwood() {
+    let keys = canned_viewing_keys();
+    let caps = DeviceCaps::from_version(3, 12, 0);
+    let bounds = caps.bounds().expect("known bounds");
+    let within_budget = split_change_across_shielded_pools(4, 1).pczt();
+    let plan = build_plan_with_keys(&within_budget, Some(&keys)).expect("plans");
+
+    // Four displayed recipients, one change per pool, and one zero-valued
+    // output in each pool.
+    let orchard = plan.stream().orchard_actions();
+    assert_eq!(
+        orchard.iter().filter(|action| action.value() == 0).count(),
+        1
+    );
+    let ironwood = plan.stream().ironwood_actions().expect("Ironwood bundle");
+    assert_eq!(ironwood.len(), 6);
+    assert_eq!(
+        ironwood.iter().filter(|action| action.value() == 0).count(),
+        1
+    );
+    assert_eq!(plan.displayed_shielded_outputs(), 4);
+    assert_eq!(plan.shielded_change_outputs(), Some(2));
+    validate_plan(&plan, &bounds).expect("the padding does not claim either review budget");
+
+    let over_budget = split_change_across_shielded_pools(4, 2).pczt();
+    let plan = build_plan_with_keys(&over_budget, Some(&keys)).expect("plans");
+    assert_eq!(
+        validate_plan(&plan, &bounds),
+        Err(vec![LimitViolation::TooManyRetainedShieldedOutputs {
+            got: 7,
+            max: 6,
+        }])
+    );
+}
+
+#[test]
+fn revealed_change_must_fit_the_shielded_display_budget() {
+    let keys = canned_viewing_keys();
+    let bounds = DeviceCaps::from_version(3, 12, 0)
+        .bounds()
+        .expect("known bounds");
+    // With no recipient, change in both pools is revealed. Padding does
+    // not turn it into an external payment or take a displayed slot.
+    for (ironwood_change, result) in [
+        (3, Ok(())),
+        (
+            4,
+            Err(vec![LimitViolation::TooManyRevealedChangeOutputs {
+                got: 5,
+                max: 4,
+            }]),
+        ),
+    ] {
+        let pczt = split_change_across_shielded_pools(0, ironwood_change).pczt();
+        let plan = build_plan_with_keys(&pczt, Some(&keys)).expect("plans");
+        assert_eq!(
+            plan.shielded_change_outputs(),
+            Some(ironwood_change as usize + 1)
+        );
+        assert_eq!(plan.displayed_shielded_outputs(), 0);
+        assert_eq!(validate_plan(&plan, &bounds), result);
+    }
+}
+
+#[test]
+fn a_transparent_recipient_leaves_all_six_shielded_slots_available_for_change() {
+    /// Value sent to the transparent output, which carries no change derivation.
+    const TRANSPARENT_PAYMENT: u64 = 200_000;
+    let bounds = DeviceCaps::from_version(3, 10, 0)
+        .bounds()
+        .expect("known bounds");
+    let keys = seed_viewing_keys();
+    for (notes, expected) in [
+        (5, Ok(())),
+        (6, Ok(())),
+        (
+            7,
+            Err(vec![LimitViolation::TooManyRetainedShieldedOutputs {
+                got: 7,
+                max: 6,
+            }]),
+        ),
+    ] {
+        let fixture = seed_orchard_change_fixture(0, notes, Some(TRANSPARENT_PAYMENT));
+        let plan = build_plan_with_keys(&fixture.pczt(), Some(&keys)).expect("plans");
+        assert_eq!(validate_plan(&plan, &bounds), expected, "{notes} notes");
+    }
+}
+
+#[test]
+fn orchard_split_change_respects_the_firmware_and_fallback_profile() {
+    /// An unknown patch version before split change was introduced.
+    const BEFORE_SPLIT: (u8, u8, u8) = (3, 9, 5);
+    /// An unknown version after split change was introduced.
+    const AFTER_SPLIT: (u8, u8, u8) = (3, 12, 1);
+    let fixture = fixture_v5_seed_orchard_split_change(4);
+    let cases = [
+        ((3, 9, 4), None, false),
+        ((3, 10, 0), None, true),
+        (BEFORE_SPLIT, Some(DeviceBounds::MOST_PERMISSIVE), false),
+        (AFTER_SPLIT, Some(DeviceBounds::MOST_RESTRICTIVE), false),
+        (AFTER_SPLIT, Some(DeviceBounds::MOST_PERMISSIVE), true),
+        (AFTER_SPLIT, Some(DeviceBounds::V3_12_0), true),
+    ];
+    for ((major, minor, patch), fallback, accepts) in cases {
+        let caps = DeviceCaps::from_version(major, minor, patch);
+        let params = fixture
+            .params_with_keys(None, seed_viewing_keys())
+            .with_unknown_version_bounds(fallback);
+        let result = LedgerSignSession::new(&fixture.bytes, caps, params);
+        if accepts {
+            result.expect("four change notes beside one payment fit");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(SessionError::Validation(violations)) if matches!(
+                        violations.as_slice(),
+                        [LedgerViolation::Limit(LimitViolation::TooManyChangeOutputs {
+                            got: 4,
+                            max: 1,
+                            shielded: Some(4),
+                        })]
+                    )
+                ),
+                "v{major}.{minor}.{patch} should enforce the older change rule"
+            );
+        }
+    }
+
+    let pczt = fixture.pczt();
+    let bounds = DeviceCaps::from_version(3, 10, 0)
+        .bounds()
+        .expect("known bounds");
+    let plan = build_plan(&pczt).expect("plans without keys");
+    assert_eq!(
+        validate_plan(&plan, &bounds),
+        Err(vec![LimitViolation::TooManyDisplayedShieldedOutputs {
+            got: 5,
+            max: 4,
+            exact: false,
+        }])
+    );
+}
+
+/// Older apps tolerate one change output for the whole transaction, across
 /// every pool (`is_change_found`, `src/parser/pczt/*.rs` @ `22dc385`), and
 /// refuses the second mid-stream with `"Multiple change outputs detected"`.
 ///
@@ -3996,8 +4383,7 @@ fn more_than_one_change_output_is_refused_before_the_first_apdu() {
     validate_for_ledger_with_keys(&one, &DeviceBounds::V3_9_3, Some(&keys))
         .expect("one change output is what the device expects");
 
-    // Two: refused, on the older bounds too, since this is not a budget any
-    // firmware raised.
+    // Two: refused under every single-change profile.
     let two = fixture_v5_seed_orchard_split_change(2).pczt();
     for bounds in [DeviceBounds::V3_9_2, DeviceBounds::V3_9_3] {
         let violations = validate_for_ledger_with_keys(&two, &bounds, Some(&keys))
@@ -4046,7 +4432,7 @@ fn shielded_and_transparent_change_together_are_refused() {
     let err = LedgerSignSession::new(
         &fixture.bytes,
         DeviceCaps::from_version(3, 9, 3),
-        fixture.params_with_keys(fixture.change_info(), keys),
+        fixture.params_with_keys(fixture.change_info(), keys.clone()),
     )
     .expect_err("shielded change plus transparent change is two");
     match err {
@@ -4060,6 +4446,22 @@ fn shielded_and_transparent_change_together_are_refused() {
                 })
             )),
             "unexpected violations: {violations:?}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err = LedgerSignSession::new(
+        &fixture.bytes,
+        DeviceCaps::from_version(3, 12, 0),
+        fixture.params_with_keys(fixture.change_info(), keys),
+    )
+    .expect_err("split change is restricted to the shielded pools");
+    match err {
+        SessionError::Validation(violations) => assert_eq!(
+            violations,
+            vec![LedgerViolation::Limit(
+                LimitViolation::MixedTransparentAndShieldedChange
+            )]
         ),
         other => panic!("unexpected error: {other:?}"),
     }
@@ -4083,7 +4485,7 @@ fn two_transparent_change_outputs_are_refused_without_a_viewing_key() {
         .expect("one pre-stamped change output is what the device expects");
 
     // Naming output 0 as change makes two.
-    let err = LedgerSignSession::new(&fixture.bytes, caps(), fixture.params(Some(change)))
+    let err = LedgerSignSession::new(&fixture.bytes, caps(), fixture.params(Some(change.clone())))
         .expect_err("two transparent change outputs are one too many");
     match err {
         SessionError::Validation(violations) => assert_eq!(
@@ -4094,6 +4496,22 @@ fn two_transparent_change_outputs_are_refused_without_a_viewing_key() {
                     max: 1,
                     shielded: None,
                 }
+            )],
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err = LedgerSignSession::new(
+        &fixture.bytes,
+        DeviceCaps::from_version(3, 12, 0),
+        fixture.params(Some(change)),
+    )
+    .expect_err("split shielded change still allows at most one transparent change output");
+    match err {
+        SessionError::Validation(violations) => assert_eq!(
+            violations,
+            vec![LedgerViolation::Limit(
+                LimitViolation::TooManyTransparentChangeOutputs { got: 2, max: 1 }
             )],
         ),
         other => panic!("unexpected error: {other:?}"),
@@ -4181,6 +4599,45 @@ fn a_zero_valued_output_under_the_accounts_ovk_claims_a_display_slot() {
     assert_eq!(exact.displayed_shielded_outputs(), 4);
     validate_for_ledger_with_keys(&unrecoverable, &DeviceBounds::V3_9_3, Some(&keys))
         .expect("an output no key opens takes no slot");
+}
+
+/// A firmware profile changes the interpretation of a zero-valued output
+/// even when the caller opts in with bounds from a different release.
+#[test]
+fn zero_valued_payment_checks_follow_the_review_firmware() {
+    let ovk = orchard_keys().1.to_ovk(Scope::External);
+    let fixture = fixture_v5_four_recipients_plus_zero_valued(Some(ovk));
+    let pczt = fixture.pczt();
+    for (version, fallback, authenticated) in [
+        (MIN_VERSION_USER_ADDRESS, None, false),
+        ((3, 10, 1), Some(DeviceBounds::V3_12_0), false),
+        ((3, 11, 1), None, true),
+        (FIRMWARE_PIN, None, true),
+        ((3, 12, 1), Some(DeviceBounds::MOST_RESTRICTIVE), true),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        let params = fixture
+            .params_with_keys(None, canned_viewing_keys())
+            .with_unknown_version_bounds(fallback);
+        let err = preflight(&pczt, caps, &params).expect_err("refused before streaming");
+        assert_eq!(
+            LedgerSignSession::new(&fixture.bytes, caps, params)
+                .expect_err("session uses the same preflight rules"),
+            err,
+        );
+        let SessionError::Validation(violations) = err else {
+            panic!("{version:?}: {err}");
+        };
+        match violations.as_slice() {
+            [LedgerViolation::Limit(LimitViolation::ZeroValuedOutputNotReviewed {
+                section: Section::Orchard,
+                ..
+            })] if authenticated => {}
+            [LedgerViolation::Limit(LimitViolation::TooManyDisplayedShieldedOutputs { .. })]
+                if !authenticated => {}
+            _ => panic!("{version:?}: {violations:?}"),
+        }
+    }
 }
 
 /// The host's change test is the device's first decryption trial, not an
@@ -4286,6 +4743,7 @@ fn output_recovery_uses_the_domain_of_the_bundle_version() {
     let mut opened = 0;
     let mut opened_in_the_other_pool = 0;
     Verifier::new(fixture_v5_orchard_spend().pczt())
+        .expect("valid PCZT")
         .with_orchard::<(), _>(|bundle| {
             let bundle_version = *bundle.bundle_version();
             for action in bundle.actions() {
@@ -4316,6 +4774,7 @@ fn output_recovery_uses_the_domain_of_the_bundle_version() {
     let mut opened = 0;
     let mut opened_in_the_other_pool = 0;
     Verifier::new(fixture_v6_ironwood_with_change().pczt())
+        .expect("valid PCZT")
         .with_ironwood::<(), _>(|bundle| {
             let bundle_version = *bundle.bundle_version();
             for action in bundle.actions() {
@@ -4537,7 +4996,13 @@ fn validate_rejects_a_non_standard_transparent_output() {
 #[test]
 fn a_transparent_input_must_be_p2pkh_on_every_version() {
     let fixture = fixture_v5_transparent_to_orchard();
-    let plan = build_plan(&fixture.pczt()).expect("plans");
+    let shaped = shape_for_device(
+        fixture.pczt(),
+        &ShapeParams::new(FIXTURE_COIN_TYPE, account())
+            .with_seed_fingerprint(Some(SEED_FINGERPRINT)),
+    )
+    .expect("shapes");
+    let plan = build_plan(shaped.pczt()).expect("plans");
 
     // `OP_HASH160 <20> … OP_EQUAL`: a well-formed P2SH scriptPubKey.
     let mut p2sh = vec![0xA9, 0x14];
@@ -4638,7 +5103,13 @@ fn validate_rejects_an_over_long_script() {
 #[test]
 fn an_ironwood_trailer_on_a_v5_plan_is_refused_and_pays_for_nothing() {
     let fixture = fixture_v5_orchard_spend_to_transparent();
-    let plan = build_plan(&fixture.pczt()).expect("plans");
+    let shaped = shape_for_device(
+        fixture.pczt(),
+        &ShapeParams::new(FIXTURE_COIN_TYPE, account())
+            .with_seed_fingerprint(Some(SEED_FINGERPRINT)),
+    )
+    .expect("shapes");
+    let plan = build_plan(shaped.pczt()).expect("plans");
     let stream = plan.stream();
     pczt_ledger::limits::validate_records(stream, &DeviceBounds::V3_9_3)
         .expect("the fixture itself is streamable");
@@ -4811,7 +5282,7 @@ fn a_signed_pczt_finalizes_and_extracts_to_a_transaction() {
 
     // `<push> <sig ‖ sighash_type> <push 33> <pubkey>`.
     let bundle = tx.transparent_bundle().expect("a transparent bundle");
-    let script_sig: &[u8] = &bundle.vin[0].script_sig().0 .0;
+    let script_sig: &[u8] = &bundle.vin()[0].script_sig().0 .0;
     let sig_len = usize::from(script_sig[0]);
     let der = &script_sig[1..sig_len];
     let sighash_type = script_sig[sig_len];
@@ -4896,40 +5367,44 @@ fn v6_session_moves_the_finished_marker_to_ironwood() {
     assert_eq!(signed.transparent().inputs().len(), 1);
 }
 
-/// A user rejection mid-ceremony surfaces as a typed error, kills the session,
-/// and is restartable — from `PCZT_HEADER`, never by resending.
+/// The final review refusal is cancellation-like on every release. From
+/// v3.11.1 it doesn't establish whether the user rejected the review or the
+/// device declined to present it.
 #[test]
-fn user_rejection_kills_the_session_and_is_restartable() {
+fn final_review_deny_uses_the_cancellation_error() {
     let fixture = fixture_v5_orchard_spend();
-    let mut session = LedgerSignSession::new(
-        &fixture.bytes,
-        caps(),
-        fixture.params(fixture.change_info()),
-    )
-    .expect("session");
+    let user_rejected = SessionError::UserRejected {
+        stage: Stage::Streaming,
+    };
 
-    let mut device = FakeDevice::new();
-    canned_signatures(&fixture, &session.shaped_pczt().clone(), &mut device, false);
+    for version in [
+        MIN_VERSION_IRONWOOD,
+        MIN_VERSION_USER_ADDRESS,
+        (3, 11, 1),
+        FIRMWARE_PIN,
+    ] {
+        let mut session = LedgerSignSession::new(
+            &fixture.bytes,
+            DeviceCaps::from_version(version.0, version.1, version.2),
+            fixture.params(fixture.change_info()),
+        )
+        .expect("session");
+        let mut device = FakeDevice::new();
+        device.version = version;
+        device.fail_at = Some((review_exchange_index(&session), StatusWord::Deny.to_u16()));
 
-    // The review happens on the last packet of the PCZT payload, which is the
-    // one carrying `P2_PCZT_FINISHED`. Deny that one.
-    device.fail_at = Some((review_exchange_index(&session), StatusWord::Deny.to_u16()));
-
-    let err = run_session(&mut session, &mut device).expect_err("the user declined");
-    assert!(
-        matches!(
-            err,
-            SessionError::UserRejected {
-                stage: Stage::Streaming
-            }
-        ),
-        "unexpected error: {err:?}"
-    );
-    assert_eq!(session.stage(), Stage::Failed);
-    assert!(session.is_restartable());
-    // A dead session hands out nothing more, and never re-offers the same APDU.
-    assert_eq!(session.next_step(), PumpStep::Done);
-    assert!(session.finish().is_err());
+        let err = run_session(&mut session, &mut device).expect_err("review was denied");
+        assert_eq!(err, user_rejected, "{version:?}");
+        assert!(
+            err.to_string()
+                .contains("the user declined or the device could not verify it"),
+            "{version:?}: {err}"
+        );
+        assert_eq!(session.stage(), Stage::Failed);
+        assert!(session.is_restartable());
+        assert_eq!(session.next_step(), PumpStep::Done);
+        assert!(session.finish().is_err());
+    }
 }
 
 /// A `BadState` reply is fatal: the device tore down its transaction context,
@@ -5475,6 +5950,7 @@ fn every_transparent_input_is_signed_at_its_own_index() {
     let signed = Pczt::parse(outcome.pczt_with_sigs()).expect("parses");
     let mut signatures = 0usize;
     Verifier::new(signed)
+        .expect("valid PCZT")
         .with_transparent::<(), _>(|bundle| {
             assert_eq!(bundle.inputs().len(), 2);
             for input in bundle.inputs() {
@@ -5624,9 +6100,8 @@ fn a_transparent_input_from_another_account_is_refused_before_streaming() {
     }
 }
 
-/// A path at a depth the app reads no account from is refused as
-/// non-compliant: `check_bip44_compliance(OnlyCoinType)` accepts only the
-/// five-component BIP 44 form and the three-component ZIP 32 one.
+/// A transparent input must use the five-component BIP 44 form accepted by
+/// `check_bip44_compliance(TransparentSigning)`.
 #[test]
 fn a_transparent_input_path_of_the_wrong_depth_is_refused() {
     let fixture = fixture_v5_transparent_to_orchard();
@@ -5663,7 +6138,7 @@ fn a_transparent_input_path_of_the_wrong_depth_is_refused() {
     );
 }
 
-/// The firmware's `check_bip44_compliance(OnlyCoinType)` is mirrored
+/// The firmware's `check_bip44_compliance(TransparentSigning)` is mirrored
 /// pre-flight: an unhardened purpose — `m/44/1'/0'/0/0` — is a path the OS
 /// refuses to derive, and the device refuses it with `IncorrectData`
 /// mid-stream, so session construction refuses it up front.
@@ -5732,6 +6207,7 @@ fn a_foreign_coin_type_in_an_input_path_is_refused_before_streaming() {
 /// `TransparentDerivationCount` long before the account is looked at.
 fn restamp_transparent_input_path(pczt: Pczt, path: Vec<u32>) -> Pczt {
     Updater::new(pczt)
+        .expect("valid PCZT")
         .update_transparent_with(|mut updater| {
             let keys: Vec<[u8; 33]> = updater
                 .bundle()
@@ -5771,9 +6247,8 @@ fn fixture_input_path(account: u32) -> Vec<u32> {
     ]
 }
 
-/// Stamps `path` as the `bip32_derivation` of transparent output `index`,
-/// keyed by `pubkey`: a derivation the PCZT arrived with, which shaping leaves
-/// untouched.
+/// Stamps `path` as an existing `bip32_derivation` of transparent output
+/// `index`, keyed by `pubkey`.
 fn stamp_transparent_output_path(
     pczt: Pczt,
     index: usize,
@@ -5781,6 +6256,7 @@ fn stamp_transparent_output_path(
     path: Vec<u32>,
 ) -> Pczt {
     Updater::new(pczt)
+        .expect("valid PCZT")
         .update_transparent_with(|mut updater| {
             let derivation =
                 zcash_transparent::pczt::Bip32Derivation::parse(SEED_FINGERPRINT, path)
@@ -5862,8 +6338,7 @@ fn an_output_path_that_derives_another_key_is_refused_before_streaming() {
 }
 
 /// A transparent output's derivation is checked under the firmware's
-/// `Full { is_change_path: true }` mode rather than the `OnlyCoinType` mode
-/// signing paths get: the five-component form, the internal scope, and the
+/// `Full { is_change_path: true }` mode: the five-component form, the internal scope, and the
 /// account and address-index bounds. Each shape the device refuses mid-stream
 /// is refused here first — the ones a PCZT can arrive with as
 /// `NonCompliantPath`, the ones the crate would stamp itself at the shaping
@@ -5946,6 +6421,83 @@ fn a_change_derivation_the_firmware_refuses_is_refused_before_streaming() {
     );
 }
 
+#[test]
+fn preflight_checks_a_stale_change_path_after_shaping_only_if_it_will_be_replaced() {
+    let fixture = fixture_v5_orchard_spend();
+    let change = fixture.change_info().expect("change hint");
+    let index = change.output_index();
+    let stale_path = fixture_input_path(ACCOUNT);
+    let stale =
+        stamp_transparent_output_path(fixture.pczt(), index, fixture.change_pubkey, stale_path);
+
+    let original = build_plan(&stale).expect("plans");
+    let violations =
+        pczt_ledger::limits::validate_records(original.stream(), &DeviceBounds::V3_9_4)
+            .expect_err("wire records must already carry a valid change path");
+    assert!(violations.iter().any(|violation| matches!(
+        violation,
+        LimitViolation::NonCompliantPath { section: Section::TransparentOutput, index: got, .. }
+            if *got == index
+    )));
+
+    let plan = preflight(&stale, caps(), &fixture.params(Some(change.clone())))
+        .expect("shaping replaces the entry at the same output and pubkey");
+    let mut expected = fixture_input_path(ACCOUNT);
+    expected[3] = TRANSPARENT_INTERNAL_SCOPE;
+    expected[4] = fixture_change_index();
+    let stamped = plan.stream().transparent_outputs()[index]
+        .derivation()
+        .expect("shaped change");
+    assert_eq!(stamped.path().components(), expected);
+
+    let other_change = change_info_at(fixture_change_index() + 1, index);
+    for hint in [
+        None,
+        Some(other_change.clone()),
+        Some(change_info_at(fixture_change_index(), index + 1)),
+    ] {
+        assert!(matches!(
+            preflight(&stale, caps(), &fixture.params(hint)),
+            Err(SessionError::NonCompliantPath {
+                section: Section::TransparentOutput, index: got, ..
+            }) if got == index
+        ));
+    }
+
+    let wrong_key = stamp_transparent_output_path(
+        fixture.pczt(),
+        index,
+        *other_change.pubkey(),
+        fixture_input_path(ACCOUNT),
+    );
+    assert_eq!(
+        preflight(&wrong_key, caps(), &fixture.params(Some(other_change)))
+            .expect_err("the replacement pubkey still has to pay the original script"),
+        SessionError::Validation(vec![LedgerViolation::Limit(
+            LimitViolation::DerivationPubkeyMismatch {
+                section: Section::TransparentOutput,
+                index,
+            }
+        )])
+    );
+
+    let too_long = stamp_transparent_output_path(
+        fixture.pczt(),
+        index,
+        fixture.change_pubkey,
+        vec![HARDENED; pczt_ledger::apdu::encode::MAX_PATH_COMPONENTS + 1],
+    );
+    assert!(matches!(
+        preflight(&too_long, caps(), &fixture.params(Some(change))),
+        Err(SessionError::Validation(violations)) if violations.iter().any(|violation| matches!(
+            violation,
+            LedgerViolation::Limit(LimitViolation::PathTooLong {
+                section: Section::TransparentOutput, index: got, ..
+            }) if *got == index
+        ))
+    ));
+}
+
 /// The transparent account key is required exactly when there is a transparent
 /// derivation to check against it.
 #[test]
@@ -5986,6 +6538,7 @@ fn a_pump_step_redacts_the_packet_in_debug() {
     // The record keeps `alpha` to itself; the PCZT's parsed view has it.
     let mut alpha = [0u8; 32];
     Verifier::new(session.shaped_pczt().clone())
+        .expect("valid PCZT")
         .with_orchard::<(), _>(|bundle| {
             alpha =
                 ff::PrimeField::to_repr(&bundle.actions()[index].spend().alpha().expect("alpha"));
@@ -6313,7 +6866,7 @@ fn a_v6_session_is_not_created_for_a_pre_ironwood_device() {
     let fixture = fixture_v6_ironwood();
     let err = LedgerSignSession::new(
         &fixture.bytes,
-        DeviceCaps::from_version(3, 8, 0),
+        DeviceCaps::from_version(MIN_VERSION_PCZT.0, MIN_VERSION_PCZT.1, MIN_VERSION_PCZT.2),
         fixture.params(None),
     )
     .expect_err("too old for Ironwood");
@@ -6725,6 +7278,7 @@ fn applying_signatures_stamps_the_hash160_preimages() {
     // `hash160_preimages` and `partial_signatures`.
     let mut checked = 0usize;
     Verifier::new(signed)
+        .expect("valid PCZT")
         .with_transparent::<(), _>(|bundle| {
             for input in bundle.inputs() {
                 let pubkey = *input
@@ -6765,7 +7319,7 @@ fn a_signature_for_the_wrong_action_is_rejected() {
     let plan = build_plan(shaped.pczt()).expect("plans");
     let real = plan.orchard_real_spends()[0];
 
-    let mut signer = Signer::new(shaped.pczt().clone()).expect("signer");
+    let mut signer = Signer::new(shaped.pczt().clone(), NetworkType::Test).expect("signer");
     signer
         .sign_orchard(rand::rng(), real, &fixture.orchard_ask)
         .expect("sign");
@@ -6983,6 +7537,7 @@ fn assert_wire_matches(name: &str, wire: &Wire, pczt: &Pczt, plan: &pczt_ledger:
     // The derivations, through the parsed view — the only place the
     // fingerprint and path are readable.
     let verifier = Verifier::new(pczt.clone())
+        .expect("valid PCZT")
         .with_transparent::<(), _>(|bundle| {
             for (i, input) in bundle.inputs().iter().enumerate() {
                 assert_eq!(
@@ -7182,6 +7737,373 @@ fn assert_actions_match(
 // Plan refusals
 // ---------------------------------------------------------------------------
 
+#[test]
+fn v7_with_or_without_pq_outputs_is_refused_before_any_apdu() {
+    let expiry = BlockHeight::from_u32(TARGET_HEIGHT);
+    let empty = Creator::new_v7(BranchId::Nu8, expiry, FIXTURE_COIN_TYPE)
+        .expect("V7 creator")
+        .build()
+        .expect("empty V7 PCZT");
+    let mut transparent = TransparentBuilder::empty();
+    transparent.add_pq_output(pq::Output::new(
+        Zatoshis::ZERO,
+        pq::Scheme::BONSAI,
+        pq::Commitment::from_bytes([0; pq::COMMITMENT_BYTES]),
+    ));
+    let with_pq = Creator::build_from_parts(PcztParts::from_parts(
+        v6_network(),
+        TxVersion::V7,
+        BranchId::Nu8,
+        0,
+        expiry,
+        transparent.build_for_pczt().expect("PQ bundle"),
+        None,
+        None,
+        None,
+    ))
+    .expect("V7 PCZT with PQ output");
+    assert_eq!(with_pq.transparent().pq_outputs().len(), 1);
+
+    let refusal = PlanError::UnsupportedTxVersion {
+        tx_version: V7_TX_VERSION,
+        version_group_id: V7_VERSION_GROUP_ID,
+    };
+    let params = SessionParams::new(Network::Test, fake_device_identity(), account());
+    for pczt in [empty, with_pq] {
+        assert_eq!(build_plan(&pczt), Err(refusal.clone()));
+        let expected = SessionError::Validation(vec![LedgerViolation::Plan(refusal.clone())]);
+        assert_eq!(preflight(&pczt, caps(), &params), Err(expected.clone()));
+        assert_eq!(
+            LedgerSignSession::new_from_pczt(pczt.clone(), caps(), params.clone()).unwrap_err(),
+            expected
+        );
+        let bytes = pczt.serialize().expect("PCZT v3 encoding");
+        assert_eq!(
+            LedgerSignSession::new(&bytes, caps(), params.clone()).unwrap_err(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn invalid_pczt_bytes_preserve_the_validation_error() {
+    // ZIP 374 reserves bit 3 in the transaction modification flags.
+    const RESERVED_FLAG: u8 = 1 << 3;
+    let fixture = fixture_v6_ironwood_spend();
+    let v2 = pczt::v2::Pczt::try_from(fixture.pczt()).expect("V6 encoding");
+    let mut fields = serde_json::to_value(v2).expect("fixture is representable in JSON");
+    fields["global"]["tx_modifiable"] = serde_json::json!(RESERVED_FLAG);
+    let patched: pczt::v2::Pczt = serde_json::from_value(fields).expect("v2 fields");
+    assert_eq!(
+        LedgerSignSession::new(&patched.serialize(), caps(), fixture.params(None)).unwrap_err(),
+        SessionError::Validation(vec![LedgerViolation::Plan(PlanError::InvalidPczt(
+            pczt::ValidationError::InvalidFlags,
+        ))])
+    );
+}
+
+#[test]
+fn transparent_user_addresses_are_checked_before_signing() {
+    let fixture = fixture_v5_transparent_only();
+    let pczt = fixture.pczt();
+    let with_address = |network, override_address: Option<String>| {
+        Updater::new(pczt.clone())
+            .expect("valid PCZT")
+            .update_transparent_with(|mut updater| {
+                let script = updater.bundle().outputs()[0].script_pubkey();
+                let receiver = TransparentAddress::from_script_pubkey(script).expect("P2PKH");
+                let address = override_address.unwrap_or_else(|| {
+                    Receiver::Transparent(receiver)
+                        .to_zcash_address(network)
+                        .encode()
+                });
+                updater.update_output_with(0, |mut output| {
+                    output.set_user_address(address);
+                    Ok(())
+                })
+            })
+            .expect("output update")
+            .finish()
+    };
+    let correct = with_address(NetworkType::Test, None);
+    assert_eq!(build_plan(&correct), build_plan(&pczt));
+    apply_device_signatures(correct, &DeviceSignatures::default()).expect("signer accepts address");
+
+    let wrong = with_address(NetworkType::Main, None);
+    assert_eq!(
+        preflight(&wrong, caps(), &fixture.params(None)),
+        Err(SessionError::Validation(vec![LedgerViolation::Plan(
+            PlanError::UserAddressRefused {
+                section: Section::TransparentOutput,
+                index: 0,
+                reason: UserAddressRefusal::WrongNetwork {
+                    expected: NetworkType::Test,
+                    actual: NetworkType::Main,
+                },
+            }
+        )]))
+    );
+
+    // The diagnostic must never contain the supplied address, even when it
+    // is arbitrary caller-controlled text.
+    const MARKER: &str = "untrusted user_address contents";
+    const LONG_INPUT_REPEATS: usize = 1024;
+    let malformed = with_address(NetworkType::Test, Some(MARKER.repeat(LONG_INPUT_REPEATS)));
+    let refusal = preflight(&malformed, caps(), &fixture.params(None)).unwrap_err();
+    assert_eq!(
+        refusal,
+        SessionError::Validation(vec![LedgerViolation::Plan(PlanError::UserAddressRefused {
+            section: Section::TransparentOutput,
+            index: 0,
+            reason: UserAddressRefusal::NotAnAddress,
+        })])
+    );
+    assert!(!format!("{refusal:?} {refusal}").contains(MARKER));
+}
+
+#[test]
+fn transparent_unified_address_display_follows_effective_bounds() {
+    /// A version above the supported pin and one between known releases.
+    const FUTURE_VERSION: (u8, u8, u8) = (3, 12, 1);
+    const HISTORICAL_GAP: (u8, u8, u8) = (3, 10, 1);
+    let fixture = fixture_v5_transparent_only();
+    let pczt = Updater::new(fixture.pczt())
+        .expect("valid PCZT")
+        .update_transparent_with(|mut updater| {
+            let paid = TransparentAddress::from_script_pubkey(
+                updater.bundle().outputs()[0].script_pubkey(),
+            )
+            .expect("a standard transparent output");
+            let paid = match paid {
+                TransparentAddress::PublicKeyHash(hash) => unified::Receiver::P2pkh(hash),
+                TransparentAddress::ScriptHash(hash) => unified::Receiver::P2sh(hash),
+            };
+            let orchard = orchard_keys().1.address_at(0u32, Scope::External);
+            let address = unified::Address::try_from_items(
+                unified::Revision::R0,
+                vec![
+                    Uitem::Data(paid),
+                    Uitem::Data(unified::Receiver::Orchard(orchard.to_raw_address_bytes())),
+                ],
+            )
+            .expect("representable address")
+            .encode(&NetworkType::Test);
+            updater.update_output_with(0, |mut output| {
+                output.set_user_address(address);
+                Ok(())
+            })
+        })
+        .expect("output update")
+        .finish();
+
+    let uses_unified_address = |plan: &pczt_ledger::plan::Plan| {
+        plan.stream().to_apdus().unwrap().iter().any(|apdu| {
+            apdu.ins() == Ins::PcztTransparentOutput as u8
+                && apdu.data().starts_with(&[0, OUTPUT_EXTENSION_USER_ADDRESS])
+        })
+    };
+    assert!(!uses_unified_address(&build_plan(&pczt).unwrap()));
+    assert!(!uses_unified_address(
+        &validate_for_ledger(&pczt, &DeviceBounds::V3_12_0).unwrap()
+    ));
+
+    let caps_at = |(major, minor, patch)| DeviceCaps::from_version(major, minor, patch);
+    let params = fixture.params(None);
+    let older = preflight(&pczt, caps_at(MIN_VERSION_SPLIT_CHANGE), &params).unwrap();
+    let first = preflight(&pczt, caps_at(MIN_VERSION_USER_ADDRESS), &params).unwrap();
+    assert!(!uses_unified_address(&older));
+    assert!(uses_unified_address(&first));
+    let older_bounds = caps_at(MIN_VERSION_SPLIT_CHANGE).bounds().unwrap();
+    let supported_bounds = caps_at(MIN_VERSION_USER_ADDRESS).bounds().unwrap();
+    assert_eq!(validate_records(first.stream(), &supported_bounds), Ok(()));
+    assert_eq!(validate_plan(&first, &supported_bounds), Ok(()));
+    let refusal = LimitViolation::OutputExtensionUnsupportedByBounds {
+        section: Section::TransparentOutput,
+        index: 0,
+        tag: OUTPUT_EXTENSION_USER_ADDRESS,
+    };
+    for bounds in [older_bounds, DeviceBounds::MOST_RESTRICTIVE] {
+        assert_eq!(
+            validate_records(first.stream(), &bounds),
+            Err(vec![refusal.clone()])
+        );
+        assert_eq!(validate_plan(&first, &bounds), Err(vec![refusal.clone()]));
+    }
+    let change = preflight(
+        &pczt,
+        caps_at(MIN_VERSION_USER_ADDRESS),
+        &fixture.params(fixture.change_info()),
+    )
+    .unwrap();
+    assert!(!uses_unified_address(&change));
+    assert!(
+        validate_against_caps(first.stream(), &caps_at(MIN_VERSION_SPLIT_CHANGE))
+            .unwrap_err()
+            .contains(&LimitViolation::OutputExtensionUnsupported {
+                section: Section::TransparentOutput,
+                index: 0,
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                version: MIN_VERSION_SPLIT_CHANGE,
+            })
+    );
+
+    let permissive = params
+        .clone()
+        .with_unknown_version_bounds(Some(DeviceBounds::V3_12_0));
+    let restrictive = params.with_unknown_version_bounds(Some(DeviceBounds::MOST_RESTRICTIVE));
+    let future = preflight(&pczt, caps_at(FUTURE_VERSION), &permissive).unwrap();
+    assert!(uses_unified_address(&future));
+    let future = preflight(&pczt, caps_at(FUTURE_VERSION), &restrictive).unwrap();
+    assert!(!uses_unified_address(&future));
+    let historical_gap = preflight(&pczt, caps_at(HISTORICAL_GAP), &permissive).unwrap();
+    assert!(!uses_unified_address(&historical_gap));
+}
+
+#[test]
+fn shielded_unified_address_display_requires_proven_non_change() {
+    let (major, minor, patch) = MIN_VERSION_USER_ADDRESS;
+    let supported = DeviceCaps::from_version(major, minor, patch);
+    let supported_bounds = supported.bounds().unwrap();
+    let (major, minor, patch) = MIN_VERSION_SPLIT_CHANGE;
+    let older = DeviceCaps::from_version(major, minor, patch);
+    let older_bounds = older.bounds().unwrap();
+    for (fixture, section) in [
+        (fixture_v5_orchard_spend(), Section::Orchard),
+        (fixture_v6_ironwood_with_change(), Section::Ironwood),
+    ] {
+        let update = |mut updater: orchard::pczt::Updater<'_>| {
+            for index in 0..updater.bundle().actions().len() {
+                let output = updater.bundle().actions()[index].output();
+                if output.value() == &Some(NoteValue::ZERO) {
+                    continue;
+                }
+                let paid = output.recipient().unwrap();
+                let address = Receiver::Orchard(paid)
+                    .to_zcash_address_revision(NetworkType::Test, unified::Revision::R0)
+                    .encode();
+                updater.update_action_with(index, |mut action| {
+                    action.set_output_user_address(address);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        };
+        let updater = Updater::new(fixture.pczt()).expect("valid PCZT");
+        let pczt = match section {
+            Section::Orchard => updater.update_orchard_with(update),
+            Section::Ironwood => updater.update_ironwood_with(update),
+            _ => unreachable!("shielded fixture"),
+        }
+        .unwrap()
+        .finish();
+        let plan = preflight(&pczt, supported, &fixture.params(fixture.change_info())).unwrap();
+        let records = |plan: &pczt_ledger::plan::Plan| {
+            match section {
+                Section::Orchard => plan.stream().orchard_actions(),
+                Section::Ironwood => plan.stream().ironwood_actions().unwrap(),
+                _ => unreachable!("shielded fixture"),
+            }
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                matches!(record.extension(), Some(OutputExtension::UserAddress(_))).then_some(index)
+            })
+            .collect::<Vec<_>>()
+        };
+        assert!(records(&plan).is_empty());
+        let account_keys = AccountViewingKeys::from_orchard_fvk(orchard_keys().1);
+        let params = fixture.params_with_keys(fixture.change_info(), account_keys);
+        let plan = preflight(&pczt, supported, &params).unwrap();
+        let indexes = records(&plan);
+        assert_eq!(indexes.len(), 1);
+        let index = indexes[0];
+        let refusal = LimitViolation::OutputExtensionUnsupportedByBounds {
+            section,
+            index,
+            tag: OUTPUT_EXTENSION_USER_ADDRESS,
+        };
+        assert_eq!(validate_records(plan.stream(), &supported_bounds), Ok(()));
+        assert_eq!(validate_plan(&plan, &supported_bounds), Ok(()));
+        assert_eq!(
+            validate_records(plan.stream(), &older_bounds),
+            Err(vec![refusal.clone()])
+        );
+        assert_eq!(validate_plan(&plan, &older_bounds), Err(vec![refusal]));
+        assert_eq!(
+            validate_against_caps(plan.stream(), &older),
+            Err(vec![LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+                version: MIN_VERSION_SPLIT_CHANGE,
+            }])
+        );
+    }
+}
+
+#[test]
+fn shielded_user_addresses_are_checked_without_selecting_an_extension() {
+    let fixture = fixture_v5_orchard_spend();
+    let pczt = fixture.pczt();
+    let index = pczt
+        .orchard()
+        .actions()
+        .iter()
+        .position(|action| *action.output().value() != Some(0))
+        .expect("a real output");
+    let with_address = |valid| {
+        Updater::new(pczt.clone())
+            .expect("valid PCZT")
+            .update_orchard_with(|mut updater| {
+                let paid = updater.bundle().actions()[index]
+                    .output()
+                    .recipient()
+                    .unwrap();
+                let receiver = if valid {
+                    paid
+                } else {
+                    orchard_keys().1.address_at(7u32, Scope::External)
+                };
+                let address = Receiver::Orchard(receiver)
+                    .to_zcash_address_revision(NetworkType::Test, OTHER_UNIFIED_REVISION)
+                    .encode();
+                updater.update_action_with(index, |mut action| {
+                    action.set_output_user_address(address);
+                    Ok(())
+                })
+            })
+            .expect("output update")
+            .finish()
+    };
+    let correct = with_address(true);
+    assert_eq!(build_plan(&correct), build_plan(&pczt));
+    let keys = AccountViewingKeys::from_orchard_fvk(orchard_keys().1);
+    let (major, minor, patch) = FIRMWARE_PIN;
+    let supported = preflight(
+        &correct,
+        DeviceCaps::from_version(major, minor, patch),
+        &fixture.params_with_keys(None, keys),
+    )
+    .unwrap();
+    assert!(supported.stream().orchard_actions()[index]
+        .extension()
+        .is_none());
+    let signed = apply_device_signatures(correct.clone(), &DeviceSignatures::default())
+        .expect("signer accepts R2");
+    assert_eq!(
+        signed.orchard().actions()[index].output().user_address(),
+        correct.orchard().actions()[index].output().user_address(),
+    );
+    assert_eq!(
+        build_plan(&with_address(false)),
+        Err(PlanError::UserAddressRefused {
+            section: Section::Orchard,
+            index,
+            reason: UserAddressRefusal::MissingPaidReceiver,
+        })
+    );
+}
+
 /// `read_global` reads a real `pczt::common::Global` — the three fields the
 /// `pczt` crate exposes only through serde included — so an upstream rename or
 /// retype of the struct is caught here, not only by the hand-written JSON the
@@ -7280,6 +8202,7 @@ fn a_transparent_record_with_other_than_one_derivation_is_refused() {
     ];
     let stamp_twice = |pczt: Pczt, on_output: bool| {
         Updater::new(pczt)
+            .expect("valid PCZT")
             .update_transparent_with(|mut updater| {
                 for pubkey in [[0x02u8; 33], [0x03u8; 33]] {
                     let derivation = zcash_transparent::pczt::Bip32Derivation::parse(
@@ -7401,22 +8324,24 @@ fn a_required_lock_time_on_an_input_is_refused() {
     }
 }
 
-/// A transaction version before V5 is refused by the plan itself, before the
-/// device would.
+/// A transaction version before V5 is refused by the PCZT parser.
 #[test]
 fn a_pre_v5_transaction_version_is_refused() {
-    const V4_VERSION_GROUP_ID: u32 = 0x892F_2085;
-    let pczt = patch_json(fixture_v5_transparent_only_with(None).pczt(), |v| {
-        v["global"]["tx_version"] = serde_json::json!(4);
-        v["global"]["version_group_id"] = serde_json::json!(V4_VERSION_GROUP_ID);
-    });
-    assert_eq!(
-        build_plan(&pczt).expect_err("refused"),
-        PlanError::UnsupportedTxVersion {
-            tx_version: 4,
-            version_group_id: V4_VERSION_GROUP_ID,
-        }
-    );
+    let fixture = fixture_v5_transparent_only_with(None);
+    let v2 = pczt::v2::Pczt::try_from(fixture.pczt()).expect("PCZT v2");
+    let mut fields = serde_json::to_value(v2).expect("fixture is representable in JSON");
+    fields["global"]["tx_version"] = serde_json::json!(V4_TX_VERSION);
+    fields["global"]["version_group_id"] = serde_json::json!(V4_VERSION_GROUP_ID);
+    let patched: pczt::v2::Pczt = serde_json::from_value(fields).expect("v2 fields");
+    let bytes = patched.serialize();
+    assert!(matches!(
+        Pczt::parse(&bytes),
+        Err(pczt::ParseError::UnsupportedTxVersion(V4_TX_VERSION))
+    ));
+    assert!(matches!(
+        LedgerSignSession::new(&bytes, caps(), fixture.params(None)),
+        Err(SessionError::Parse(_))
+    ));
 }
 
 /// A zero-valued spend with no `spend_auth_sig` — the shape the post-NU6.3
@@ -7433,6 +8358,7 @@ fn an_unsigned_zero_valued_spend_is_refused_as_a_classification_mismatch() {
         .expect("the bundle is padded");
 
     let unsigned = Redactor::new(pczt)
+        .expect("valid PCZT")
         .redact_orchard_with(|mut r| r.redact_action(dummy, |mut a| a.clear_spend_auth_sig()))
         .finish();
     assert_eq!(
@@ -7454,7 +8380,7 @@ fn a_pre_signed_real_spend_is_refused_as_a_classification_mismatch() {
     let pczt = fixture.pczt();
     let real = build_plan(&pczt).expect("plans").orchard_real_spends()[0];
 
-    let mut signer = Signer::new(pczt).expect("signer");
+    let mut signer = Signer::new(pczt, NetworkType::Test).expect("signer");
     signer
         .sign_orchard(rand::rng(), real, &fixture.orchard_ask)
         .expect("host-side signature");
@@ -7475,6 +8401,7 @@ fn a_pre_signed_real_spend_is_refused_as_a_classification_mismatch() {
 #[test]
 fn a_v5_bundle_without_an_anchor_is_refused_at_parse() {
     let stripped = Redactor::new(fixture_v5_orchard_spend().pczt())
+        .expect("valid PCZT")
         .redact_orchard_with(|mut r| r.clear_anchor())
         .finish();
     let err = build_plan(&stripped).expect_err("refused");
@@ -7491,6 +8418,7 @@ fn a_v5_bundle_without_an_anchor_is_refused_at_parse() {
 #[test]
 fn a_deferred_v6_anchor_is_refused_as_missing() {
     let stripped = Redactor::new(fixture_v6_ironwood_spend().pczt())
+        .expect("valid PCZT")
         .redact_ironwood_with(|mut r| r.clear_anchor())
         .finish();
     let err = build_plan(&stripped).expect_err("refused");
@@ -7661,6 +8589,7 @@ fn a_cross_address_transfer_in_a_restricted_bundle_is_refused() {
 #[test]
 fn an_action_missing_a_wire_field_is_refused_by_name() {
     let stripped = Redactor::new(fixture_v5_orchard_spend().pczt())
+        .expect("valid PCZT")
         .redact_orchard_with(|mut r| r.redact_action(1, |mut a| a.clear_output_value()))
         .finish();
     assert_eq!(
@@ -8172,7 +9101,7 @@ mod pairing_flow {
         pairing::transparent_address_path(
             Network::Test,
             account,
-            zcash_transparent::keys::TransparentKeyScope::EXTERNAL,
+            TransparentKeyScope::EXTERNAL,
             index(max),
         )
         .expect("the bound is inclusive");
@@ -8183,7 +9112,7 @@ mod pairing_flow {
             let err = pairing::transparent_address_path(
                 Network::Test,
                 account,
-                zcash_transparent::keys::TransparentKeyScope::EXTERNAL,
+                TransparentKeyScope::EXTERNAL,
                 index(over),
             )
             .expect_err("past the device's bound");

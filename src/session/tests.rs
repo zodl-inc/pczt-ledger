@@ -1,10 +1,10 @@
 use proptest::prelude::*;
 
-use crate::limits::{DeviceBounds, Section, MAX_BIP44_ACCOUNT, MAX_BIP44_ADDRESS_INDEX};
-use crate::pairing::DeviceIdentity;
-use crate::session::{
-    path_compliance_error, signing_index, Network, PathRule, SessionError, SessionParams,
+use crate::limits::{
+    path_compliance_error, DeviceBounds, Section, MAX_BIP44_ACCOUNT, MAX_BIP44_ADDRESS_INDEX,
 };
+use crate::pairing::DeviceIdentity;
+use crate::session::{signing_index, Network, SessionError, SessionParams};
 use crate::shape::{
     derivation_account, BIP44_PURPOSE, HARDENED, TRANSPARENT_INTERNAL_SCOPE, ZIP32_PURPOSE,
 };
@@ -65,18 +65,18 @@ fn the_two_compliant_shapes_pass() {
     // m/32'/133'/0'
     assert_eq!(
         path_compliance_error(
+            Section::Orchard,
             &[32 | HARDENED, COIN | HARDENED, HARDENED],
-            COIN,
-            PathRule::SigningPath
+            COIN
         ),
         None
     );
     // m/44'/133'/7'/1/3
     assert_eq!(
         path_compliance_error(
+            Section::TransparentInput,
             &[44 | HARDENED, COIN | HARDENED, 7 | HARDENED, 1, 3],
-            COIN,
-            PathRule::SigningPath
+            COIN
         ),
         None
     );
@@ -89,39 +89,36 @@ fn the_two_compliant_shapes_pass() {
 #[test]
 fn an_unhardened_purpose_is_refused() {
     assert!(path_compliance_error(
+        Section::TransparentInput,
         &[44, COIN | HARDENED, HARDENED, 0, 0],
-        COIN,
-        PathRule::SigningPath
+        COIN
     )
     .is_some());
-    assert!(path_compliance_error(
-        &[32, COIN | HARDENED, HARDENED],
-        COIN,
-        PathRule::SigningPath
-    )
-    .is_some());
+    assert!(
+        path_compliance_error(Section::Orchard, &[32, COIN | HARDENED, HARDENED], COIN).is_some()
+    );
 }
 
 #[test]
 fn a_wrong_or_unhardened_coin_type_is_refused() {
     // Testnet coin type on a mainnet session, and vice versa.
     assert!(path_compliance_error(
+        Section::TransparentInput,
         &[44 | HARDENED, 1 | HARDENED, HARDENED, 0, 0],
-        COIN,
-        PathRule::SigningPath
+        COIN
     )
     .is_some());
     assert!(path_compliance_error(
+        Section::Orchard,
         &[32 | HARDENED, COIN | HARDENED, HARDENED],
-        1,
-        PathRule::SigningPath
+        1
     )
     .is_some());
     // Unhardened coin type.
     assert!(path_compliance_error(
+        Section::TransparentInput,
         &[44 | HARDENED, COIN, HARDENED, 0, 0],
-        COIN,
-        PathRule::SigningPath
+        COIN
     )
     .is_some());
 }
@@ -129,17 +126,15 @@ fn a_wrong_or_unhardened_coin_type_is_refused() {
 #[test]
 fn an_unhardened_account_is_refused() {
     assert!(path_compliance_error(
+        Section::TransparentInput,
         &[44 | HARDENED, COIN | HARDENED, 2, 0, 0],
-        COIN,
-        PathRule::SigningPath
+        COIN
     )
     .is_some());
-    assert!(path_compliance_error(
-        &[32 | HARDENED, COIN | HARDENED, 2],
-        COIN,
-        PathRule::SigningPath
-    )
-    .is_some());
+    assert!(
+        path_compliance_error(Section::Orchard, &[32 | HARDENED, COIN | HARDENED, 2], COIN)
+            .is_some()
+    );
 }
 
 #[test]
@@ -153,7 +148,7 @@ fn a_depth_the_app_does_not_read_is_refused() {
         &[44 | HARDENED, COIN | HARDENED, HARDENED, 0, 0, 0][..],
     ] {
         assert!(
-            path_compliance_error(path, COIN, PathRule::SigningPath).is_some(),
+            path_compliance_error(Section::TransparentInput, path, COIN).is_some(),
             "{path:?}"
         );
     }
@@ -164,15 +159,15 @@ fn a_depth_the_app_does_not_read_is_refused() {
 #[test]
 fn a_purpose_on_the_wrong_depth_is_refused() {
     assert!(path_compliance_error(
+        Section::Orchard,
         &[44 | HARDENED, COIN | HARDENED, HARDENED],
-        COIN,
-        PathRule::SigningPath
+        COIN
     )
     .is_some());
     assert!(path_compliance_error(
+        Section::TransparentInput,
         &[32 | HARDENED, COIN | HARDENED, HARDENED, 0, 0],
-        COIN,
-        PathRule::SigningPath
+        COIN
     )
     .is_some());
 }
@@ -185,17 +180,16 @@ fn a_purpose_on_the_wrong_depth_is_refused() {
 fn the_change_output_rule_adds_the_full_mode_bounds() {
     let ok = [44 | HARDENED, COIN | HARDENED, 7 | HARDENED, 1, 50_000];
     assert_eq!(
-        path_compliance_error(&ok, COIN, PathRule::ChangeOutput),
+        path_compliance_error(Section::TransparentOutput, &ok, COIN),
         None
     );
     assert_eq!(
-        path_compliance_error(&ok, COIN, PathRule::SigningPath),
+        path_compliance_error(Section::TransparentInput, &ok, COIN),
         None
     );
 
     // Every rule the change mode adds passes the signing-path mode.
     let refused_only_as_change = [
-        &[32 | HARDENED, COIN | HARDENED, HARDENED][..],
         &[44 | HARDENED, COIN | HARDENED, 101 | HARDENED, 1, 0][..],
         &[44 | HARDENED, COIN | HARDENED, HARDENED, 0, 0][..],
         &[44 | HARDENED, COIN | HARDENED, HARDENED, 2, 0][..],
@@ -205,11 +199,11 @@ fn the_change_output_rule_adds_the_full_mode_bounds() {
     ];
     for path in refused_only_as_change {
         assert!(
-            path_compliance_error(path, COIN, PathRule::ChangeOutput).is_some(),
+            path_compliance_error(Section::TransparentOutput, path, COIN).is_some(),
             "{path:?}"
         );
         assert_eq!(
-            path_compliance_error(path, COIN, PathRule::SigningPath),
+            path_compliance_error(Section::TransparentInput, path, COIN),
             None,
             "{path:?}"
         );
@@ -265,20 +259,15 @@ fn arb_coin_and_path() -> impl Strategy<Value = (u32, Vec<u32>)> {
     prop_oneof![random, shaped]
 }
 
-/// `check_bip44_compliance` under `OnlyCoinType`, as the firmware states it.
-fn signing_path_ok(path: &[u32], coin: u32) -> bool {
-    let purpose = match path.len() {
-        3 => ZIP32_PURPOSE,
-        5 => BIP44_PURPOSE,
-        _ => return false,
-    };
-    path[0] == purpose | HARDENED && path[1] == coin | HARDENED && path[2] & HARDENED != 0
+/// The shared hardened prefix of `TransparentSigning`, `Full` and `Zip32Only`.
+fn signing_prefix_ok(path: &[u32], coin: u32, purpose: u32) -> bool {
+    path.starts_with(&[purpose | HARDENED, coin | HARDENED]) && path[2] & HARDENED != 0
 }
 
 /// `check_bip44_compliance` under `Full { is_change_path: true }`.
 fn change_output_ok(path: &[u32], coin: u32) -> bool {
     path.len() == 5
-        && signing_path_ok(path, coin)
+        && signing_prefix_ok(path, coin, BIP44_PURPOSE)
         && path[2] & !HARDENED <= MAX_BIP44_ACCOUNT
         && path[3] == TRANSPARENT_INTERNAL_SCOPE
         && path[4] <= MAX_BIP44_ADDRESS_INDEX
@@ -290,12 +279,17 @@ proptest! {
     #[test]
     fn path_compliance_matches_the_firmware_rules((coin, path) in arb_coin_and_path()) {
         prop_assert_eq!(
-            path_compliance_error(&path, coin, PathRule::SigningPath).is_none(),
-            signing_path_ok(&path, coin),
-            "signing path {:x?}", path
+            path_compliance_error(Section::TransparentInput, &path, coin).is_none(),
+            path.len() == 5 && signing_prefix_ok(&path, coin, BIP44_PURPOSE),
+            "transparent signing path {:x?}", path
         );
         prop_assert_eq!(
-            path_compliance_error(&path, coin, PathRule::ChangeOutput).is_none(),
+            path_compliance_error(Section::Orchard, &path, coin).is_none(),
+            path.len() == 3 && signing_prefix_ok(&path, coin, ZIP32_PURPOSE),
+            "shielded signing path {:x?}", path
+        );
+        prop_assert_eq!(
+            path_compliance_error(Section::TransparentOutput, &path, coin).is_none(),
             change_output_ok(&path, coin),
             "change output {:x?}", path
         );

@@ -23,25 +23,27 @@
 //! A version this crate has not been checked against has no set of its own:
 //! [`DeviceBounds::for_caps`] answers `None` rather than picking one, and the
 //! caller says which bounds such a device is held to.
-//! [`DeviceBounds::MOST_RESTRICTIVE`] is the conservative choice — the
-//! strictest combination of every known set, which refuses host-side any
-//! count a known app would refuse mid-stream — and
-//! [`DeviceBounds::MOST_PERMISSIVE`] is the other. Neither is the newer app's
-//! own set: an app that lowers a bound below every known set refuses,
-//! mid-stream, a plan either of them passes.
+//! Choose a profile that covers the intended consensus branch.
+//! [`DeviceBounds::MOST_RESTRICTIVE`] covers branches through NU6.2 only.
+//! [`DeviceBounds::MOST_PERMISSIVE`] allows all known branches, subject to
+//! their introductions on the reported version. A fallback does not establish
+//! the newer app's actual limits.
 //!
 //! This module validates a [`StreamPlan`] — counts, script shapes, field
 //! widths, version coherence. The *PCZT-level* checks (that the records agree
 //! with the PCZT they came from) belong to the session layer.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
+
+use zcash_primitives::transaction::TxVersion;
+use zcash_protocol::consensus::{BranchId, NetworkType};
 
 use crate::apdu::encode::{
-    BundleTrailerRecord, ShieldedActionRecord, StreamPlan, TransparentInputRecord,
-    TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS, NOTE_VERSION_IRONWOOD, PCZT_VERSION_V5,
-    PCZT_VERSION_V6, SIGHASH_ALL,
+    BundleTrailerRecord, OutputExtension, ShieldedActionRecord, ShieldedPool, StreamPlan,
+    TransparentInputRecord, TransparentOutputRecord, TxFormat, MAX_PATH_COMPONENTS,
+    NOTE_VERSION_IRONWOOD, OUTPUT_EXTENSION_USER_ADDRESS, PCZT_VERSION_V5, PCZT_VERSION_V6,
+    SIGHASH_ALL,
 };
-use zcash_protocol::consensus::NetworkType;
 
 /// `MAX_PCZT_TRANSPARENT_OUTPUTS_NUMBER` — unchanged across every supported
 /// app version; also carried in [`DeviceBounds`] for uniformity.
@@ -62,22 +64,25 @@ pub const MAX_DISPLAYED_SHIELDED_OUTPUTS: usize = 4;
 /// [`DeviceBounds::retained_memo_bytes`] for the rule.
 pub const MAX_RETAINED_MEMO_BYTES: usize = 1024;
 
-/// The change outputs every known app version accepts in one transaction,
-/// across every pool together; see [`DeviceBounds::change_outputs`].
+/// The change output limit across all pools before v3.10.0, and for
+/// transparent change on later versions.
 pub const MAX_CHANGE_OUTPUTS: usize = 1;
+
+/// `MAX_PCZT_SHIELDED_RETAINED_OUTPUTS_NUMBER` in `app-zcash`, since v3.10.0.
+const MAX_RETAINED_SHIELDED_OUTPUTS: usize = 6;
 
 /// `MEMO_HASH_DISPLAY_LEN` — what a memo rendered as its hash retains: 64
 /// hex characters (`src/parser/pczt.rs` @ `22dc385`).
 pub const MEMO_HASH_DISPLAY_LEN: usize = 64;
 
-/// The record bounds one app version enforces.
+/// The standard-stream resource limits and semantic rules for an app version.
 ///
-/// Each bound is the largest count `src/parser/pczt/*.rs` accepts at the
-/// section's count packet; a bundle declaring more is refused there, before
-/// any per-record field is read (`docs/PCZT_APDU.md` @ `22dc385`).
+/// Record limits mirror the counts accepted by a standard firmware build
+/// at each section's count packet. Review budgets and change rules also
+/// depend on the firmware profile.
 ///
-/// The only values are the named sets below and what [`DeviceBounds::for_caps`]
-/// picks among them: a set no firmware enforces cannot be built, so every
+/// Callers can use the named sets and the profiles [`DeviceBounds::for_caps`]
+/// derives; arbitrary limits cannot be built, so every
 /// record index a signing command carries is inside the one byte it has room
 /// for (see [`crate::session::SessionError::SigningIndexTooLarge`], the
 /// tripwire that says so).
@@ -128,56 +133,122 @@ pub struct DeviceBounds {
     /// which is what recovers the memos; see
     /// [`crate::plan::Plan::displayed_memos`].
     pub(crate) retained_memo_bytes: usize,
-    /// Whether the app shows a memo it cannot render as text as the correct
-    /// BLAKE2b-256 digest of the memo field.
-    ///
-    /// `memo_display` renders a memo as text only when every byte is printable
-    /// ASCII and it fits what is left of the retention budget; anything else —
-    /// a line break, a tab, an emoji, any non-ASCII byte, a lead byte above the
-    /// text tag, or text past the budget — is shown as a hash. Up to v3.9.3
-    /// that hash is taken with `Blake2b_256::default()`, a context the app
-    /// never initializes (`src/parser/pczt.rs` @ `22dc385`,
-    /// `src/parser/pczt/orchard.rs` @ `0e048bb`), so what the review shows, if
-    /// it gets that far, is not the memo's digest. v3.9.4 initializes it
-    /// (`c07c46e`, "fix(pczt): initialize the memo hasher before use").
-    ///
-    /// When this is `false`, a plan built with the account's viewing keys is
-    /// refused before the first APDU if any displayed memo would reach the hash
-    /// ([`LimitViolation::HashedMemoUnsupported`]). Without the keys the memos
-    /// cannot be recovered, so such a plan is streamed and the app's hashing
-    /// is the user's only view of the memo.
-    pub(crate) hashed_memo_review: bool,
-    /// The change outputs one transaction may carry, across every pool
-    /// together.
-    ///
-    /// One on every known version: `TxInfo::is_change_found` is cleared when
-    /// the transparent output count arrives and set by the change branch of
-    /// the transparent, Orchard and Ironwood parsers alike, and the second
-    /// change output the device meets is refused mid-stream with `"Multiple
-    /// change outputs detected"` (`finish_transparent_output`,
-    /// `push_deciphered_orchard_output` and `push_deciphered_ironwood_output`,
-    /// the same at `0e048bb`, `22dc385` and `1a0f649`). A firmware that
-    /// raises it gets a set saying so when the pin moves.
-    ///
-    /// A wallet that splits change across several notes reads this before it
-    /// builds the transaction, from the bounds of the version the device
-    /// reports, and splits into no more notes than it allows. See
-    /// [`LimitViolation::TooManyChangeOutputs`] for the check.
-    pub(crate) change_outputs: usize,
-    /// Whether the app accepts the NU7 consensus branch id (`0x77190AD9`).
-    ///
-    /// No known version does. Every supported app links `zcash_protocol`
-    /// 0.10.4 (`Cargo.lock` at `0e048bb`, `22dc385` and `1a0f649`), where
-    /// `BranchId::Nu7` exists only under `cfg(zcash_unstable = "nu7")`, which
-    /// the app's build does not set, so `parse_global`'s `BranchId::try_from`
-    /// refuses the id at the header. This crate's `zcash_protocol` 0.11
-    /// accepts it unconditionally, so without this the refusal would come from
-    /// the device instead of before the first APDU. See
-    /// [`LimitViolation::BranchIdUnsupportedByDevice`].
-    pub(crate) nu7_branch: bool,
+    pub(crate) rules: DeviceRules,
+}
+
+/// Semantic rules used by the app's header parser and transaction review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceRules {
+    hashed_memo_review: bool,
+    latest_branch: BranchCeiling,
+    shielded_output_policy: ShieldedOutputPolicy,
+    pub(crate) change: ChangeRule,
+    output_extension_support: OutputExtensionSupport,
+}
+
+/// The device's change and shielded-output retention limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChangeRule {
+    /// One budget shared across all pools.
+    Shared { max: usize },
+    /// Shielded change shares the retention budget with displayed outputs.
+    Split { transparent: usize, retained: usize },
+}
+
+impl ChangeRule {
+    const fn transparent_limit(self) -> usize {
+        match self {
+            Self::Shared { max } => max,
+            Self::Split { transparent, .. } => transparent,
+        }
+    }
+}
+
+/// The output extensions a firmware profile can carry, ordered by inclusion.
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+pub(crate) enum OutputExtensionSupport {
+    /// No extensions.
+    None,
+    /// A destination-account declaration on a shielded output.
+    DestinationAccount,
+    /// Either extension, but not both on the same output.
+    Separate,
+    /// Both extensions may accompany the same shielded output.
+    Combined,
+}
+
+impl OutputExtensionSupport {
+    pub(crate) const fn supports_destination_account(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) const fn supports_user_address(self) -> bool {
+        matches!(self, Self::Separate | Self::Combined)
+    }
+
+    pub(crate) const fn supports_combined(self) -> bool {
+        matches!(self, Self::Combined)
+    }
+
+    fn supports(self, extension: &OutputExtension) -> bool {
+        match extension {
+            OutputExtension::DestinationAccount(_) => self.supports_destination_account(),
+            OutputExtension::UserAddress(_) => self.supports_user_address(),
+        }
+    }
+}
+
+/// The newest consensus branch recognized by a standard-stream profile.
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+enum BranchCeiling {
+    Nu6_2,
+    Nu6_3,
+    Nu7,
+    Nu8,
+}
+
+/// Whether the firmware's header parser accepts a consensus branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchSupport {
+    /// The branch is recognized by `parse_global`.
+    Accepted,
+    /// `parse_global` would reject the branch.
+    RefusedAtHeader,
+}
+
+/// The device's recognition of undeclared shielded outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShieldedOutputPolicy {
+    /// A compact IVK match establishes change, and trials precede the dummy check.
+    Legacy,
+    /// Full IVK decryption establishes change, and zero-valued outputs are dummies.
+    AuthenticatedChange,
 }
 
 impl DeviceBounds {
+    /// Maximum distinct destination accounts declared across Orchard and Ironwood.
+    pub const fn declared_accounts(&self) -> usize {
+        if self
+            .output_extension_support()
+            .supports_destination_account()
+        {
+            // `MAX_PCZT_OWN_ACCOUNTS` shares the firmware's display bound.
+            self.displayed_shielded_outputs
+        } else {
+            0
+        }
+    }
+
+    /// How the app recognizes undeclared shielded outputs.
+    pub(crate) const fn shielded_output_policy(&self) -> ShieldedOutputPolicy {
+        self.rules.shielded_output_policy
+    }
+
+    /// Which output extensions this profile permits.
+    pub(crate) const fn output_extension_support(&self) -> OutputExtensionSupport {
+        self.rules.output_extension_support
+    }
+
     /// `MAX_PCZT_TRANSPARENT_INPUTS_NUMBER`.
     pub const fn transparent_inputs(&self) -> usize {
         self.transparent_inputs
@@ -213,23 +284,63 @@ impl DeviceBounds {
     /// Whether the app shows a hashed memo as its correct digest; see
     /// [`LimitViolation::HashedMemoUnsupported`] for what `false` refuses.
     pub const fn hashed_memo_review(&self) -> bool {
-        self.hashed_memo_review
+        self.rules.hashed_memo_review
     }
 
-    /// The change outputs one transaction may carry, across every pool
-    /// together: how many notes a wallet may split its change into. One on
-    /// every known version; see [`LimitViolation::TooManyChangeOutputs`].
+    /// An upper bound on the number of change outputs. On split-change
+    /// profiles this is the shared shielded retention budget: displayed
+    /// shielded payments leave fewer slots for change, and a self-transfer's
+    /// revealed change must fit the display budget. Transparent change is
+    /// limited to one output and cannot be mixed with shielded change.
     pub const fn change_outputs(&self) -> usize {
-        self.change_outputs
+        match self.retained_shielded_outputs() {
+            Some(max) => max,
+            None => self.rules.change.transparent_limit(),
+        }
     }
 
-    /// Whether the app accepts the NU7 consensus branch id; `false` on every
-    /// known version. See [`LimitViolation::BranchIdUnsupportedByDevice`].
+    /// The nominal retention budget shared by both shielded pools, including
+    /// displayed recipients and hidden change, or `None` for a single-change
+    /// profile. This is not a guarantee of available device heap space.
+    pub const fn retained_shielded_outputs(&self) -> Option<usize> {
+        match self.rules.change {
+            ChangeRule::Shared { .. } => None,
+            ChangeRule::Split { retained, .. } => Some(retained),
+        }
+    }
+
+    /// Whether the app's header parser accepts the NU7 consensus branch.
     pub const fn nu7_branch(&self) -> bool {
-        self.nu7_branch
+        matches!(self.branch_support(BranchId::Nu7), BranchSupport::Accepted)
     }
 
-    /// v3.6.0 through v3.9.2: ten of everything (`src/consts.rs` @
+    /// Returns whether the app's header parser recognizes `branch`.
+    ///
+    /// This does not check whether the branch supports the transaction's format.
+    pub const fn branch_support(&self, branch: BranchId) -> BranchSupport {
+        let required = match branch {
+            BranchId::Sprout
+            | BranchId::Overwinter
+            | BranchId::Sapling
+            | BranchId::Blossom
+            | BranchId::Heartwood
+            | BranchId::Canopy
+            | BranchId::Nu5
+            | BranchId::Nu6
+            | BranchId::Nu6_1
+            | BranchId::Nu6_2 => BranchCeiling::Nu6_2,
+            BranchId::Nu6_3 => BranchCeiling::Nu6_3,
+            BranchId::Nu7 => BranchCeiling::Nu7,
+            BranchId::Nu8 => BranchCeiling::Nu8,
+        };
+        if required as u8 <= self.rules.latest_branch as u8 {
+            BranchSupport::Accepted
+        } else {
+            BranchSupport::RefusedAtHeader
+        }
+    }
+
+    /// v3.9.2: ten of everything (`src/consts.rs` @
     /// `0e048bb`, all four "due to device memory constraints"), and the two
     /// review budgets the app itself does not have.
     ///
@@ -248,9 +359,25 @@ impl DeviceBounds {
         ironwood_actions: 10,
         displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
         retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
-        hashed_memo_review: false,
-        change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
+        rules: DeviceRules {
+            hashed_memo_review: false,
+            latest_branch: BranchCeiling::Nu6_3,
+            shielded_output_policy: ShieldedOutputPolicy::Legacy,
+            change: ChangeRule::Shared {
+                max: MAX_CHANGE_OUTPUTS,
+            },
+            output_extension_support: OutputExtensionSupport::None,
+        },
+    };
+
+    /// v3.6.0 (`d3628c1`) uses `zcash_protocol` 0.9.0, which recognizes
+    /// branches through NU6.2, and accepts only V5 transactions.
+    const V3_6_0: DeviceBounds = DeviceBounds {
+        rules: DeviceRules {
+            latest_branch: BranchCeiling::Nu6_2,
+            ..Self::V3_9_2.rules
+        },
+        ..Self::V3_9_2
     };
 
     /// v3.9.3.
@@ -266,17 +393,12 @@ impl DeviceBounds {
     /// see [`DeviceBounds::hashed_memo_review`].
     pub const V3_9_3: DeviceBounds = DeviceBounds {
         transparent_inputs: 32,
-        transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
         orchard_actions: 32,
         ironwood_actions: 32,
-        displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
-        retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
-        hashed_memo_review: false,
-        change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
+        ..Self::V3_9_2
     };
 
-    /// v3.9.4, the firmware pin.
+    /// v3.9.4.
     ///
     /// v3.9.3's record bounds and review budgets, unchanged: between
     /// `22dc385` and `1a0f649` neither `src/consts.rs` nor any parser but
@@ -284,120 +406,187 @@ impl DeviceBounds {
     /// taken with an initialized context, so a hashed memo is reviewable; see
     /// [`DeviceBounds::hashed_memo_review`].
     pub const V3_9_4: DeviceBounds = DeviceBounds {
-        transparent_inputs: 32,
-        transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
-        orchard_actions: 32,
-        ironwood_actions: 32,
-        displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
-        retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
-        hashed_memo_review: true,
-        change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
+        rules: DeviceRules {
+            hashed_memo_review: true,
+            ..Self::V3_9_3.rules
+        },
+        ..Self::V3_9_3
+    };
+
+    /// The v3.10.0 profile.
+    const NU7: DeviceBounds = DeviceBounds {
+        rules: DeviceRules {
+            latest_branch: BranchCeiling::Nu7,
+            change: ChangeRule::Split {
+                transparent: MAX_CHANGE_OUTPUTS,
+                retained: MAX_RETAINED_SHIELDED_OUTPUTS,
+            },
+            output_extension_support: OutputExtensionSupport::DestinationAccount,
+            ..Self::V3_9_4.rules
+        },
+        ..Self::V3_9_4
+    };
+
+    /// v3.11.0 introduces the user-address extension (`parse_user_address_receivers`).
+    const V3_11_0: DeviceBounds = DeviceBounds {
+        rules: DeviceRules {
+            output_extension_support: OutputExtensionSupport::Separate,
+            ..Self::NU7.rules
+        },
+        ..Self::NU7
+    };
+
+    /// Standard-stream profile for v3.11.1 and v3.11.2.
+    const AUTHENTICATED_NU7: DeviceBounds = DeviceBounds {
+        rules: DeviceRules {
+            shielded_output_policy: ShieldedOutputPolicy::AuthenticatedChange,
+            ..Self::V3_11_0.rules
+        },
+        ..Self::V3_11_0
+    };
+
+    /// v3.11.3 allows both output extensions on one shielded output.
+    const COMBINED_NU7: DeviceBounds = DeviceBounds {
+        rules: DeviceRules {
+            output_extension_support: OutputExtensionSupport::Combined,
+            ..Self::AUTHENTICATED_NU7.rules
+        },
+        ..Self::AUTHENTICATED_NU7
+    };
+
+    /// Standard-stream bounds for v3.12.0 (`3cabb654`).
+    pub const V3_12_0: DeviceBounds = DeviceBounds {
+        rules: DeviceRules {
+            latest_branch: BranchCeiling::Nu8,
+            ..Self::COMBINED_NU7.rules
+        },
+        ..Self::COMBINED_NU7
     };
 
     /// The strictest set any supported app is held to.
     ///
     /// The strictest combination of every known set, deliberately: the
     /// smallest count of each kind, the smallest of each budget, and no
-    /// hashed memo on the review. A plan
-    /// validated against it is streamable to *every* app this crate knows,
-    /// while the reverse is not true. It promises nothing about an app this
-    /// crate does not know: one that lowers a bound below every known set
-    /// refuses, mid-stream, a plan this set passes. At the current pins the
-    /// combination is [`DeviceBounds::V3_9_2`], number for number; the two are
-    /// kept apart because they are chosen for different reasons and need not
-    /// stay equal.
+    /// hashed memo on the review. It does not replace checks for the connected
+    /// app's instructions or review semantics. An app this crate does not
+    /// know may lower a bound below every known set and
+    /// refuse a plan this set passes. The numbers are those of
+    /// [`DeviceBounds::V3_9_2`], with the branch support of v3.6.0.
     ///
-    /// This is one of the two sets a caller chooses between for an app version
-    /// this crate has not been checked against, which
-    /// [`DeviceBounds::for_caps`] declines to choose for it; the other is
-    /// [`DeviceBounds::MOST_PERMISSIVE`].
-    pub const MOST_RESTRICTIVE: DeviceBounds = DeviceBounds {
-        transparent_inputs: 10,
-        transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
-        orchard_actions: 10,
-        ironwood_actions: 10,
-        displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
-        retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
-        hashed_memo_review: false,
-        change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
-    };
+    /// This profile accepts branches through NU6.2 only. It refuses all V6
+    /// transactions and V5 transactions on NU6.3 and later branches, even
+    /// when used as fallback bounds for a newer app.
+    pub const MOST_RESTRICTIVE: DeviceBounds = Self::V3_6_0;
 
-    /// The most permissive set any supported app is held to.
+    /// The largest resource, branch and change allowances of the known profiles.
     ///
-    /// For the caller that must not refuse before it knows what it is talking
-    /// to: a pre-flight check run before `GET_FIRMWARE_VERSION`, whose job is
-    /// to catch what *no* firmware would accept. The authoritative,
-    /// version-gated check runs afterwards, in
-    /// [`crate::session::LedgerSignSession::new`]. The two budgets are the
-    /// same on every set, so they are here as well: no app version is sent
-    /// more than they allow.
+    /// A pre-flight check run before `GET_FIRMWARE_VERSION` can use this set
+    /// to check the transaction against the largest limits. Without a
+    /// reported version, it uses the legacy shielded-output rules.
+    /// [`crate::session::LedgerSignSession::new`] applies the reported
+    /// version's review rules when checking the selected bounds.
     ///
-    /// It is also the other of the two sets a caller chooses between for an
-    /// app version this crate has not been checked against — see
-    /// [`DeviceBounds::MOST_RESTRICTIVE`], which is the conservative one of the
-    /// two.
+    /// As fallback bounds, it permits known capabilities only if they had
+    /// already been introduced on the reported app version.
     pub const MOST_PERMISSIVE: DeviceBounds = DeviceBounds {
-        transparent_inputs: 32,
-        transparent_outputs: MAX_TRANSPARENT_OUTPUTS,
-        orchard_actions: 32,
-        ironwood_actions: 32,
-        displayed_shielded_outputs: MAX_DISPLAYED_SHIELDED_OUTPUTS,
-        retained_memo_bytes: MAX_RETAINED_MEMO_BYTES,
-        hashed_memo_review: true,
-        change_outputs: MAX_CHANGE_OUTPUTS,
-        nu7_branch: false,
+        rules: DeviceRules {
+            shielded_output_policy: ShieldedOutputPolicy::Legacy,
+            ..Self::V3_12_0.rules
+        },
+        ..Self::V3_12_0
     };
 
     /// The bounds a reported app version enforces, or `None` for a version
     /// this crate has not been checked against.
     ///
-    /// Exactly [`MIN_VERSION_MEMO_HASH_FIX`] gets [`DeviceBounds::V3_9_4`] and
-    /// exactly [`MIN_VERSION_RAISED_BOUNDS`] gets [`DeviceBounds::V3_9_3`];
-    /// anything below that — v3.6.0 through v3.9.2, the versions that share
-    /// `0e048bb`'s constants — gets [`DeviceBounds::V3_9_2`]; anything above
-    /// v3.9.4 answers `None`. A newer app is *not* assumed to be at least as
-    /// permissive, and this crate has not read its constants either, so there
-    /// is no set to return: moving the firmware pin is the deliberate step
-    /// that gives such a version one.
+    /// Versions from v3.6.0 up to but excluding v3.9.2 share the legacy
+    /// profile. From v3.9.2 onward bounds are derived for exact releases
+    /// only; version gaps and versions after v3.12.0 have no set of their own.
     ///
-    /// Until then the choice belongs to the caller, explicitly:
-    /// [`DeviceBounds::MOST_RESTRICTIVE`] to hold the device to what every
-    /// known app takes, or [`DeviceBounds::MOST_PERMISSIVE`] to hold it to
-    /// what the most permissive known app takes. See
-    /// [`crate::session::SessionParams::unknown_version_bounds`] for where a
-    /// signing session takes that choice.
+    /// For a signing session, the caller can explicitly select fallback
+    /// bounds that cover the intended consensus branch. See
+    /// [`crate::session::SessionParams::with_unknown_version_bounds`].
     #[must_use]
     pub const fn for_caps(caps: &DeviceCaps) -> Option<DeviceBounds> {
-        if version_equals(caps.version, MIN_VERSION_MEMO_HASH_FIX) {
-            Some(DeviceBounds::V3_9_4)
-        } else if version_equals(caps.version, MIN_VERSION_RAISED_BOUNDS) {
-            Some(DeviceBounds::V3_9_3)
-        } else if version_at_least(caps.version, MIN_VERSION_RAISED_BOUNDS) {
-            None
-        } else {
-            Some(DeviceBounds::V3_9_2)
+        if caps.pczt() && !caps.ironwood() {
+            return Some(Self::V3_6_0);
+        }
+        match caps.version {
+            MIN_VERSION_IRONWOOD => Some(Self::V3_9_2),
+            MIN_VERSION_RAISED_BOUNDS => Some(Self::V3_9_3),
+            MIN_VERSION_MEMO_HASH_FIX => Some(Self::V3_9_4),
+            MIN_VERSION_NU7 => Some(Self::NU7),
+            MIN_VERSION_USER_ADDRESS => Some(Self::V3_11_0),
+            MIN_VERSION_AUTHENTICATED_REVIEW | V3_11_2 => Some(Self::AUTHENTICATED_NU7),
+            MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS => Some(Self::COMBINED_NU7),
+            MIN_VERSION_NU8 => Some(Self::V3_12_0),
+            _ => None,
         }
     }
-}
 
-/// `(major, minor, patch)` equality, in a `const fn` because tuple
-/// `PartialEq` is not one.
-const fn version_equals(got: (u8, u8, u8), want: (u8, u8, u8)) -> bool {
-    got.0 == want.0 && got.1 == want.1 && got.2 == want.2
-}
+    /// The latest known profile at or below the reported version.
+    fn historical_profile(version: (u8, u8, u8)) -> Self {
+        if version >= MIN_VERSION_NU8 {
+            Self::V3_12_0
+        } else if version >= MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS {
+            Self::COMBINED_NU7
+        } else if version >= MIN_VERSION_AUTHENTICATED_REVIEW {
+            Self::AUTHENTICATED_NU7
+        } else if version >= MIN_VERSION_USER_ADDRESS {
+            Self::V3_11_0
+        } else if version >= MIN_VERSION_NU7 {
+            Self::NU7
+        } else if version >= MIN_VERSION_MEMO_HASH_FIX {
+            Self::V3_9_4
+        } else if version >= MIN_VERSION_RAISED_BOUNDS {
+            Self::V3_9_3
+        } else if version >= MIN_VERSION_IRONWOOD {
+            Self::V3_9_2
+        } else {
+            Self::V3_6_0
+        }
+    }
 
-/// `(major, minor, patch)` comparison, in a `const fn` because tuple `PartialOrd`
-/// is not one.
-const fn version_at_least(got: (u8, u8, u8), want: (u8, u8, u8)) -> bool {
-    if got.0 != want.0 {
-        return got.0 > want.0;
+    /// Intersects caller-selected fallback bounds with historical introductions.
+    pub(crate) fn for_unknown_version(self, version: (u8, u8, u8)) -> Self {
+        let introduced = Self::historical_profile(version);
+        let transparent = self
+            .rules
+            .change
+            .transparent_limit()
+            .min(introduced.rules.change.transparent_limit());
+        let change = match (self.rules.change, introduced.rules.change) {
+            (
+                ChangeRule::Split { retained, .. },
+                ChangeRule::Split {
+                    retained: supported,
+                    ..
+                },
+            ) => ChangeRule::Split {
+                transparent,
+                retained: retained.min(supported),
+            },
+            _ => ChangeRule::Shared { max: transparent },
+        };
+        Self {
+            transparent_inputs: self.transparent_inputs.min(introduced.transparent_inputs),
+            orchard_actions: self.orchard_actions.min(introduced.orchard_actions),
+            ironwood_actions: self.ironwood_actions.min(introduced.ironwood_actions),
+            rules: DeviceRules {
+                hashed_memo_review: self.rules.hashed_memo_review
+                    && introduced.rules.hashed_memo_review,
+                latest_branch: self.rules.latest_branch.min(introduced.rules.latest_branch),
+                // Review accounting must match how the device interprets the
+                // records, independently of the caller's resource limits.
+                shielded_output_policy: introduced.rules.shielded_output_policy,
+                change,
+                output_extension_support: self
+                    .output_extension_support()
+                    .min(introduced.output_extension_support()),
+            },
+            ..self
+        }
     }
-    if got.1 != want.1 {
-        return got.1 > want.1;
-    }
-    got.2 >= want.2
 }
 
 /// `MAX_PCZT_SCRIPT_SIZE` — the raw `script_pubkey` bound, prefix excluded.
@@ -421,17 +610,26 @@ pub use zcash_protocol::constants::{
 /// `check_bip44_compliance` in `Bip44CheckMode::Full` (`src/utils.rs` @
 /// `22dc385`, the same at `0e048bb`), which every transparent *output*
 /// derivation is put through (`finish_transparent_output_bip32_derivation`,
-/// `src/parser/pczt/transparent.rs`). Signing paths are checked in
-/// `OnlyCoinType` mode and are not bound by it, so a shielded-only transaction
+/// `src/parser/pczt/transparent.rs`). Signing paths do not have this account
+/// bound, so a shielded-only transaction
 /// from a higher account is fine; one with transparent change is refused
 /// mid-stream unless it is refused here first.
-pub const MAX_BIP44_ACCOUNT: u32 = 100;
+pub const MAX_BIP44_ACCOUNT: u32 = crate::apdu::encode::MAX_DECLARED_ACCOUNT_INDEX;
 
 /// `MAX_BIP44_ADDRESS_INDEX_RECOMMENDED` — the largest address index a
 /// transparent change output's derivation path may name, under the same rule
 /// as [`MAX_BIP44_ACCOUNT`]. Read unmasked by the firmware, so a hardened
 /// index exceeds it on its own.
 pub const MAX_BIP44_ADDRESS_INDEX: u32 = 50_000;
+
+/// The BIP 32 hardened-index bit.
+pub(crate) const HARDENED: u32 = 0x8000_0000;
+/// ZIP 32 purpose for the shielded tree.
+pub(crate) const ZIP32_PURPOSE: u32 = 32;
+/// BIP 44 purpose for the transparent tree.
+pub(crate) const BIP44_PURPOSE: u32 = 44;
+/// BIP 44 internal (change) scope.
+pub(crate) const TRANSPARENT_INTERNAL_SCOPE: u32 = 1;
 
 /// Zcash mainnet BIP 44 coin type.
 pub const COIN_TYPE_MAINNET: u32 = 133;
@@ -449,10 +647,22 @@ pub enum Network {
     /// Mainnet, SLIP 44 coin type 133.
     Main,
     /// Testnet, SLIP 44 coin type 1.
+    ///
+    /// Planning and signature application interpret coin type 1 as Testnet
+    /// for address validation. A PCZT used against a regtest chain cannot
+    /// carry Regtest-encoded Unified Addresses in `user_address`.
     Test,
 }
 
 impl Network {
+    pub(crate) const fn from_coin_type(coin_type: u32) -> Option<Self> {
+        match coin_type {
+            COIN_TYPE_MAINNET => Some(Self::Main),
+            COIN_TYPE_TESTNET => Some(Self::Test),
+            _ => None,
+        }
+    }
+
     /// The SLIP 44 coin type.
     pub const fn coin_type(self) -> u32 {
         match self {
@@ -477,7 +687,8 @@ impl Network {
 /// regtest shares SLIP 44 coin type 1 with testnet — so a regtest transaction
 /// signed "as testnet" would be signed silently rather than knowingly. A caller
 /// that really wants to drive a testnet device against a regtest chain has to
-/// say [`Network::Test`] itself.
+/// say [`Network::Test`] itself, with the address-validation restriction
+/// documented on that variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnsupportedNetwork(NetworkType);
 
@@ -518,12 +729,8 @@ impl TryFrom<NetworkType> for Network {
 pub const MIN_VERSION_PCZT: (u8, u8, u8) = (3, 6, 0);
 /// First app version with the Ironwood pool (`INS_PCZT_IRONWOOD_ACTION`).
 ///
-/// 3.9.0 and 3.9.1 were never released — the app's tags jump from 3.6.0 to
-/// 3.9.2 — so this is the conservative floor for the 3.9.x line rather than a
-/// version that shipped. Nothing is mis-gated by it: a pre-Ironwood build
-/// answers the instruction with `InsNotSupported` and fails closed as
-/// `WrongApp` anyway.
-pub const MIN_VERSION_IRONWOOD: (u8, u8, u8) = (3, 9, 0);
+/// v3.9.2 (`0e048bb`) is the first release with the instruction.
+pub const MIN_VERSION_IRONWOOD: (u8, u8, u8) = (3, 9, 2);
 /// First app version with the raised record bounds and the shielded
 /// displayed-output budget (`src/consts.rs` @ `22dc385`).
 pub const MIN_VERSION_RAISED_BOUNDS: (u8, u8, u8) = (3, 9, 3);
@@ -531,6 +738,27 @@ pub const MIN_VERSION_RAISED_BOUNDS: (u8, u8, u8) = (3, 9, 3);
 /// (`c07c46e`, released as `1a0f649`); see
 /// [`DeviceBounds::hashed_memo_review`].
 pub const MIN_VERSION_MEMO_HASH_FIX: (u8, u8, u8) = (3, 9, 4);
+/// First app release whose `parse_global` recognizes the NU7 branch (`2db9d5a`).
+pub const MIN_VERSION_NU7: (u8, u8, u8) = (3, 10, 0);
+/// First app release whose `parse_global` recognizes the NU8 branch (`3cabb654`).
+pub const MIN_VERSION_NU8: (u8, u8, u8) = (3, 12, 0);
+
+/// The app release whose standard PCZT stream this crate implements.
+pub const FIRMWARE_PIN: (u8, u8, u8) = (3, 12, 0);
+
+/// First app release with split shielded change and the destination-account
+/// output extension (`2db9d5a`).
+pub const MIN_VERSION_SPLIT_CHANGE: (u8, u8, u8) = (3, 10, 0);
+/// First app release that reads the user address output extension (`e2f212f`).
+pub const MIN_VERSION_USER_ADDRESS: (u8, u8, u8) = (3, 11, 0);
+
+/// First release with authenticated change, zero-output review rules and `Deny`
+/// on a device-refused review (`631cbec`, `review_outputs`).
+const MIN_VERSION_AUTHENTICATED_REVIEW: (u8, u8, u8) = (3, 11, 1);
+/// v3.11.2 (`c2d4ac3`).
+const V3_11_2: (u8, u8, u8) = (3, 11, 2);
+/// First release that accepts both tags in `parse_output_extensions` (`613551e`).
+const MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS: (u8, u8, u8) = (3, 11, 3);
 
 /// What a connected device can do, derived from its reported app version.
 ///
@@ -552,6 +780,7 @@ pub struct DeviceCaps {
     /// Whether `PCZT_IRONWOOD_ACTION` / `PCZT_SIGN_IRONWOOD` are available,
     /// i.e. whether a V6 transaction can be signed at all.
     pub(crate) ironwood: bool,
+    output_extension_support: OutputExtensionSupport,
 }
 
 impl DeviceCaps {
@@ -562,6 +791,8 @@ impl DeviceCaps {
             version: v,
             pczt: v >= MIN_VERSION_PCZT,
             ironwood: v >= MIN_VERSION_IRONWOOD,
+            output_extension_support: DeviceBounds::historical_profile(v)
+                .output_extension_support(),
         }
     }
 
@@ -581,8 +812,25 @@ impl DeviceCaps {
         self.ironwood
     }
 
+    /// Whether this firmware version is at or beyond the introduction of
+    /// the destination-account output extension (tag `0x01`).
+    ///
+    /// Per-output use of the extension depends on the effective
+    /// [`DeviceBounds`] and the output's classification.
+    pub const fn account_extension(&self) -> bool {
+        self.output_extension_support.supports_destination_account()
+    }
+
+    /// Whether this firmware version is at or beyond the introduction of
+    /// the user address output extension (tag `0x02`).
+    ///
+    /// The stream selects the extension using the effective [`DeviceBounds`].
+    pub const fn user_address_extension(&self) -> bool {
+        self.output_extension_support.supports_user_address()
+    }
+
     /// The record bounds this app version enforces, or `None` for a version
-    /// above the newer firmware pin; see [`DeviceBounds::for_caps`] for the
+    /// with no known profile; see [`DeviceBounds::for_caps`] for the
     /// choice `None` leaves to the caller.
     #[must_use]
     pub const fn bounds(&self) -> Option<DeviceBounds> {
@@ -594,6 +842,22 @@ impl DeviceCaps {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LimitViolation {
+    /// More distinct destination accounts than the device can check in one
+    /// transaction, across Orchard and Ironwood.
+    TooManyDeclaredAccounts {
+        /// Distinct accounts declared.
+        got: usize,
+        /// Maximum distinct accounts.
+        max: usize,
+    },
+    /// No usable destination-account declaration was selected, and the
+    /// spending account's external OVK does not open the output.
+    DeclaredOutputUnreadable {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
     /// More records of one kind than the device can hold.
     TooManyRecords {
         /// Which section.
@@ -640,8 +904,8 @@ pub enum LimitViolation {
     },
     /// A transparent output carries no value.
     ///
-    /// `check_output_displayable` (`ledger_zcash_crypto/src/transparent_script.rs`,
-    /// both pins) answers `CheckDispOutput::None` for `amount == 0` before it
+    /// `check_output_displayable` (`ledger_zcash_crypto/src/transparent_script.rs`)
+    /// answers `CheckDispOutput::None` for `amount == 0` before it
     /// looks at the script, and `finish_transparent_output` turns that into
     /// `"Unsupported transparent output script cannot be safely reviewed"` —
     /// `IncorrectData`, mid-stream, after the inputs have gone out. The rule
@@ -691,6 +955,15 @@ pub enum LimitViolation {
         /// Number of components.
         got: usize,
     },
+    /// A derivation does not satisfy its section's path rule from firmware 3.10.0.
+    NonCompliantPath {
+        /// Which section.
+        section: Section,
+        /// Index of the record.
+        index: usize,
+        /// The rule the path failed.
+        reason: &'static str,
+    },
     /// The PCZT version does not match the transaction version: version 1 is
     /// required for V5, version 2 for V6.
     PcztVersionMismatch {
@@ -705,6 +978,37 @@ pub enum LimitViolation {
         tx_version: u32,
         /// The version group id.
         version_group_id: u32,
+    },
+    /// The header's consensus branch ID is unknown to the protocol crate.
+    UnknownBranchId {
+        /// The unrecognized value in the wire header.
+        got: u32,
+    },
+    /// The transaction version is not valid in the header's consensus branch.
+    BranchIdVersionMismatch {
+        /// The consensus branch in the wire header.
+        branch: BranchId,
+        /// The transaction version in the wire header.
+        tx_version: u32,
+    },
+    /// A shielded action's valid ZIP 32 path differs from the first valid
+    /// shielded path in the transaction.
+    ShieldedPathMismatch {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
+    /// A shielded trailer's value balance differs from its action totals.
+    ShieldedValueSumMismatch {
+        /// Which pool.
+        section: Section,
+    },
+    /// A negative Orchard value balance moves value into a pool closed to
+    /// deposits by ZIP 258. This applies to both V5 and V6; Ironwood is open.
+    OrchardPoolClosedToDeposits {
+        /// The transaction's consensus branch.
+        branch: BranchId,
     },
     /// An Ironwood bundle on a plan that declares V5, which
     /// `parse_ironwood_actions_start` rejects outright, or a V6 plan with no
@@ -726,9 +1030,9 @@ pub enum LimitViolation {
         /// Whether a trailer is present.
         has_trailer: bool,
     },
-    /// An Orchard action carries a `notePlaintextVersion` byte, which
-    /// `parse_orchard_output_metadata` has no 116-byte form for, or an
-    /// Ironwood action carries one that is not `0x03`.
+    /// An Orchard action carries a `notePlaintextVersion` byte, an Ironwood
+    /// action carries one that is not `0x03`, or tagged Ironwood metadata
+    /// omits the explicit version byte required before its extensions.
     BadNotePlaintextVersion {
         /// Which pool.
         section: Section,
@@ -750,6 +1054,26 @@ pub enum LimitViolation {
         version: (u8, u8, u8),
         /// The version that first supports them.
         required: (u8, u8, u8),
+    },
+    /// An output extension or combination is absent from the app's protocol.
+    OutputExtensionUnsupported {
+        /// Which output bundle.
+        section: Section,
+        /// Index of the output or action.
+        index: usize,
+        /// The wire tag of the extension.
+        tag: u8,
+        /// The version reported by the device.
+        version: (u8, u8, u8),
+    },
+    /// The selected device bounds do not permit an output extension.
+    OutputExtensionUnsupportedByBounds {
+        /// Which output bundle.
+        section: Section,
+        /// Index of the output or action.
+        index: usize,
+        /// The wire tag of the extension.
+        tag: u8,
     },
     /// More shielded outputs would reach the device's review screen than the
     /// `MAX_PCZT_SHIELDED_DISPLAYED_OUTPUTS_NUMBER` budget allows.
@@ -821,32 +1145,22 @@ pub enum LimitViolation {
         index: usize,
     },
     /// `consensus_branch_id` is a branch this crate knows and the connected
-    /// app does not: NU7 (`0x77190AD9`), on every known version. The app
+    /// app does not. The app
     /// refuses it at the header APDU (`BranchId::try_from` in `parse_global`,
     /// `src/parser/pczt/common.rs`), so nothing would be signed; this pulls
-    /// the refusal before the first APDU. See [`DeviceBounds::nu7_branch`].
+    /// the refusal before the first APDU. See [`DeviceBounds::branch_support`].
     BranchIdUnsupportedByDevice {
         /// The value in the PCZT.
         got: u32,
     },
-    /// The transaction carries more change outputs than the connected app
-    /// accepts, [`DeviceBounds::change_outputs`], which it refuses mid-stream
-    /// with `"Multiple change outputs detected"` at the first one past the
-    /// limit — before the review, so nothing is approved, but after every
-    /// record before it has been streamed, and as a bare `IncorrectData` the
-    /// host cannot tell from any other parse failure.
-    ///
-    /// The limit is for the whole transaction, across every pool; it is one
-    /// on every known version. A wallet whose note-management policy splits
-    /// change across several notes produces this, and has to build with no
-    /// more change notes than the limit; reading
-    /// [`DeviceBounds::change_outputs`] before building is how it avoids
-    /// the refusal altogether.
+    /// The transaction carries more change outputs than a single-change
+    /// profile allows, counted together across the transparent and both
+    /// shielded pools. See [`DeviceBounds::change_outputs`].
     ///
     /// The transparent half needs no key: an output is change to the device
     /// exactly when it carries a `bip32_derivation`, which is in the plan
     /// (`change_pk_hash` is cleared as every output's script starts, in
-    /// `parse_transparent_output_script_start` at both pins, so no output is
+    /// `parse_transparent_output_script_start`, so no output is
     /// classified from another's derivation). The
     /// shielded half is counted only for a plan built with the account's
     /// viewing keys — without them the host cannot tell a shielded change
@@ -864,17 +1178,53 @@ pub enum LimitViolation {
         /// without viewing keys and shielded change could not be counted.
         shielded: Option<usize>,
     },
+    /// The transaction marks more than one transparent output as change on
+    /// an app that supports split shielded change.
+    TooManyTransparentChangeOutputs {
+        /// Transparent outputs carrying a change derivation.
+        got: usize,
+        /// The connected app's limit.
+        max: usize,
+    },
+    /// The transaction has both a marked transparent change output and a
+    /// shielded output that the account's viewing keys recognise as change.
+    ///
+    /// Transparent change sets `is_change_found` before the shielded bundles
+    /// are parsed. Neither `push_deciphered_orchard_output` nor
+    /// `push_deciphered_ironwood_output` accepts shielded change when that
+    /// flag is set.
+    MixedTransparentAndShieldedChange,
+    /// The transaction exceeds the retained shielded output budget, shared
+    /// by displayed outputs and change in both shielded pools.
+    ///
+    /// This is the nominal slot limit in `claim_retained_shielded_output`;
+    /// the app can still run out of heap space below that limit.
+    TooManyRetainedShieldedOutputs {
+        /// Shielded outputs that would claim a retention slot.
+        got: usize,
+        /// The connected app's retained shielded output limit.
+        max: usize,
+    },
+    /// Every output is change, so `review_outputs` reveals it. The shielded
+    /// change alone does not fit the displayed shielded output budget.
+    TooManyRevealedChangeOutputs {
+        /// Shielded change outputs that would be revealed.
+        got: usize,
+        /// The connected app's displayed shielded output limit.
+        max: usize,
+    },
     /// A transparent output with no `bip32_derivation` pays the same P2PKH
     /// hash as one that carries one: the wallet's own change address, paid
     /// twice, with only one of the two marked.
     ///
     /// The device classifies an output as change from that output's own
     /// derivation alone (`change_pk_hash` is cleared as every output's script
-    /// starts, in `parse_transparent_output_script_start` at both pins), so
+    /// starts, in `parse_transparent_output_script_start`), so
     /// the unmarked one is displayed as a payment to a third
     /// party — at the wallet's own change address. Marking both is not an
     /// option either: the device refuses the second change output it meets
-    /// ([`LimitViolation::TooManyChangeOutputs`]). The host cannot tell such
+    /// ([`LimitViolation::TooManyChangeOutputs`] or
+    /// [`LimitViolation::TooManyTransparentChangeOutputs`]). The host cannot tell such
     /// an output from a payment the user deliberately addressed to their own
     /// change address, and refuses both; the transaction has to be rebuilt
     /// with a single change output.
@@ -895,27 +1245,34 @@ pub enum LimitViolation {
     /// burnt, but after the whole transaction has been streamed. Every term
     /// is in the plan, so it is refused here first.
     NegativeFee,
-    /// The device would have no output to put on the review: no transparent
-    /// output, and no shielded output that opens under the account's external
-    /// OVK or internal IVK — every shielded output a padding dummy, so the
-    /// whole transaction goes to the fee.
+    /// The device would have no output to put on the review, including change.
     ///
-    /// `review_outputs` (`src/parser/pczt/common.rs`, the same at `0e048bb`,
-    /// `22dc385` and `1a0f649`) refuses it
-    /// with `IncorrectData` at the packet carrying `P2_PCZT_FINISHED`, "No
-    /// PCZT outputs to display", after every action's `alpha`, `rcv` and
-    /// `rseed` has been streamed. The device's list holds every transparent
-    /// output it accepts and every shielded output it could open, change
-    /// included, so it is empty exactly when this plan counts no transparent
-    /// output, no displayed shielded output and no shielded change.
+    /// `review_outputs` refuses an empty review at `P2_PCZT_FINISHED`.
     ///
-    /// Raised only for a plan built with the account's viewing keys, whose
-    /// shielded counts are the device's own. Without them the host cannot
-    /// tell a zero-valued output the account's OVK opens — which the device
-    /// lists — from a padding dummy, so a plan with no nonzero output is
-    /// streamed and the device decides. Only a degenerate or tampered PCZT
-    /// has this shape; no wallet builds one to spend.
+    /// Firmware that skips undeclared zero-valued shielded notes has an empty
+    /// review if every shielded output is zero and there are no transparent
+    /// outputs, even without viewing keys. On legacy firmware, the host
+    /// needs the keys to distinguish a reviewable zero-valued note from padding.
     NoReviewableOutputs,
+    /// A zero-valued shielded payment would be skipped by the device,
+    /// including any memo. The host identified it by outgoing recovery, an
+    /// authenticated nonempty memo, a sibling external incoming key, or a
+    /// validated `user_address`.
+    ZeroValuedOutputNotReviewed {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
+    /// The compact incoming trial matched, but neither full incoming
+    /// decryption nor outgoing recovery succeeded on an app that requires
+    /// full authentication.
+    ShieldedOutputAuthenticationRequired {
+        /// Which pool.
+        section: Section,
+        /// Index of the action.
+        index: usize,
+    },
     /// The connected app is too old for the Ironwood pool.
     IronwoodUnsupported {
         /// The version reported by the device.
@@ -1014,6 +1371,16 @@ impl core::fmt::Display for LimitViolation {
                  maximum of {}",
                 crate::apdu::encode::MAX_PATH_COMPONENTS
             ),
+            LimitViolation::NonCompliantPath {
+                section,
+                index,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "{section} {index} carries a noncompliant derivation path: {reason}"
+                )
+            }
             LimitViolation::PcztVersionMismatch {
                 pczt_version,
                 tx_version,
@@ -1029,6 +1396,31 @@ impl core::fmt::Display for LimitViolation {
                 f,
                 "tx_version {tx_version} with version_group_id {version_group_id:#010x} is \
                  neither the V5 nor the V6 pair the device accepts"
+            ),
+            LimitViolation::UnknownBranchId { got } => {
+                write!(
+                    f,
+                    "the wire header names unknown consensus branch id {got:#010x}"
+                )
+            }
+            LimitViolation::BranchIdVersionMismatch { branch, tx_version } => write!(
+                f,
+                "V{tx_version} is not valid in consensus branch {:#010x}",
+                u32::from(*branch)
+            ),
+            LimitViolation::ShieldedPathMismatch { section, index } => write!(
+                f,
+                "{section} {index}'s ZIP 32 path differs from the transaction's shielded path"
+            ),
+            LimitViolation::ShieldedValueSumMismatch { section } => write!(
+                f,
+                "the {section} trailer's value balance does not match its spends less its outputs"
+            ),
+            LimitViolation::OrchardPoolClosedToDeposits { branch } => write!(
+                f,
+                "the Orchard value balance is negative, but consensus branch {:#010x} closes \
+                 the Orchard pool to deposits",
+                u32::from(*branch)
             ),
             LimitViolation::IronwoodBundleMismatch {
                 tx_version,
@@ -1084,6 +1476,33 @@ impl core::fmt::Display for LimitViolation {
                 "the connected app is v{}.{}.{}, and the PCZT instructions first appear in \
                  v{}.{}.{}",
                 version.0, version.1, version.2, required.0, required.1, required.2,
+            ),
+            LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag,
+                version: (major, minor, patch),
+            } => write!(
+                f,
+                "{section} {index} uses output extension {tag:#04x}, unsupported in this \
+                 metadata block on app v{major}.{minor}.{patch}"
+            ),
+            LimitViolation::OutputExtensionUnsupportedByBounds {
+                section,
+                index,
+                tag,
+            } => write!(
+                f,
+                "{section} {index} uses output extension {tag:#04x}, which the selected \
+                 device bounds do not permit in this metadata block"
+            ),
+            LimitViolation::TooManyDeclaredAccounts { got, max } => write!(
+                f,
+                "{got} distinct destination accounts are declared, but the app checks at most {max}"
+            ),
+            LimitViolation::DeclaredOutputUnreadable { section, index } => write!(
+                f,
+                "{section} {index} needs a usable destination-account declaration or sender recovery"
             ),
             LimitViolation::TooManyDisplayedShieldedOutputs {
                 got,
@@ -1148,16 +1567,43 @@ impl core::fmt::Display for LimitViolation {
                 }
                 write!(
                     f,
-                    "), and the connected app accepts at most {max} across all pools; it refuses \
-                     the next one mid-stream with \"Multiple change outputs detected\". Build the \
+                     "), and the Ledger standard stream allows at most {max} across all pools. Build the \
                      transaction with at most {max} change output(s)."
                 )
             }
+            LimitViolation::TooManyTransparentChangeOutputs { got, max } => write!(
+                f,
+                "the transaction has {got} transparent change outputs; the connected app \
+                 accepts at most {max}"
+            ),
+            LimitViolation::MixedTransparentAndShieldedChange => write!(
+                f,
+                "the connected app cannot sign a transaction with both transparent and \
+                 shielded change"
+            ),
+            LimitViolation::TooManyRetainedShieldedOutputs { got, max } => write!(
+                f,
+                "the transaction would retain {got} shielded outputs, including change, \
+                 but the connected app accepts at most {max} across both shielded pools"
+            ),
+            LimitViolation::TooManyRevealedChangeOutputs { got, max } => write!(
+                f,
+                "this all-change transaction would reveal {got} shielded change outputs, \
+                 but the connected app displays at most {max} across both shielded pools"
+            ),
             LimitViolation::NegativeFee => write!(
                 f,
                 "the transaction's transparent inputs plus its shielded value balances are less \
                  than its transparent outputs, so its fee is negative, which the device refuses \
                  at the review"
+            ),
+            LimitViolation::ZeroValuedOutputNotReviewed { section, index } => write!(
+                f,
+                "{section} {index} is a zero-valued payment that the app would skip"
+            ),
+            LimitViolation::ShieldedOutputAuthenticationRequired { section, index } => write!(
+                f,
+                "{section} {index} does not open under the app's authenticated output review"
             ),
             LimitViolation::NoReviewableOutputs => write!(
                 f,
@@ -1260,9 +1706,79 @@ pub fn is_standard_output_script(script: &[u8]) -> bool {
     is_p2pkh_script(script) || p2sh
 }
 
+/// Mirrors the section-specific rules from firmware 3.10.0 in
+/// `check_bip44_compliance` as called by
+/// `finish_transparent_input_bip32_derivation` (`TransparentSigning`),
+/// `finish_transparent_output_bip32_derivation` (`Full` change), and
+/// `finish_orchard_zip32_derivation` / `finish_ironwood_zip32_derivation`
+/// (`Zip32Only`).
+pub(crate) fn path_compliance_error(
+    section: Section,
+    path: &[u32],
+    coin_type: u32,
+) -> Option<&'static str> {
+    let purpose = match (section, path) {
+        (Section::TransparentInput | Section::TransparentOutput, [_, _, _, _, _]) => BIP44_PURPOSE,
+        (Section::Orchard | Section::Ironwood, [_, _, _]) => ZIP32_PURPOSE,
+        (Section::TransparentInput | Section::TransparentOutput, _) => {
+            return Some("a transparent path must have five BIP 44 components");
+        }
+        (Section::Orchard | Section::Ironwood, _) => {
+            return Some("a shielded path must have three ZIP 32 components");
+        }
+    };
+    if path[0] != purpose | HARDENED {
+        return Some("the purpose must be hardened and match the path's section");
+    }
+    if path[1] != coin_type | HARDENED {
+        return Some("the coin type must be hardened and match the transaction network");
+    }
+    if path[2] & HARDENED == 0 {
+        return Some("the account component must be hardened");
+    }
+
+    // The firmware even leaves scope and index unconstrained by its
+    // TransparentSigning check. The session separately binds the key they name.
+    if section == Section::TransparentOutput {
+        if path[2] & !HARDENED > MAX_BIP44_ACCOUNT {
+            return Some("the change account index exceeds the device bound");
+        }
+        if path[3] != TRANSPARENT_INTERNAL_SCOPE {
+            return Some("a change path must use the internal scope");
+        }
+        if path[4] > MAX_BIP44_ADDRESS_INDEX {
+            return Some("the change address index exceeds the device bound");
+        }
+    }
+    None
+}
+
+fn check_path(
+    section: Section,
+    index: usize,
+    path: &[u32],
+    coin_type: u32,
+    out: &mut Vec<LimitViolation>,
+) {
+    if path.len() > MAX_PATH_COMPONENTS {
+        out.push(LimitViolation::PathTooLong {
+            section,
+            index,
+            got: path.len(),
+        });
+    } else if let Some(reason) = path_compliance_error(section, path, coin_type) {
+        out.push(LimitViolation::NonCompliantPath {
+            section,
+            index,
+            reason,
+        });
+    }
+}
+
 fn check_transparent_input(
     index: usize,
     input: &TransparentInputRecord,
+    coin_type: u32,
     out: &mut Vec<LimitViolation>,
 ) {
     if input.script_pubkey.len() > MAX_SCRIPT_SIZE {
@@ -1288,18 +1804,19 @@ fn check_transparent_input(
             got: input.sighash_type,
         });
     }
-    if input.derivation.path.0.len() > MAX_PATH_COMPONENTS {
-        out.push(LimitViolation::PathTooLong {
-            section: Section::TransparentInput,
-            index,
-            got: input.derivation.path.0.len(),
-        });
-    }
+    check_path(
+        Section::TransparentInput,
+        index,
+        input.derivation.path.components(),
+        coin_type,
+        out,
+    );
 }
 
 fn check_transparent_output(
     index: usize,
     output: &TransparentOutputRecord,
+    coin_type: u32,
     out: &mut Vec<LimitViolation>,
 ) {
     if output.script_pubkey.len() > MAX_SCRIPT_SIZE {
@@ -1316,13 +1833,13 @@ fn check_transparent_output(
         out.push(LimitViolation::ZeroValuedTransparentOutput { index });
     }
     if let Some(d) = &output.derivation {
-        if d.path.0.len() > MAX_PATH_COMPONENTS {
-            out.push(LimitViolation::PathTooLong {
-                section: Section::TransparentOutput,
-                index,
-                got: d.path.0.len(),
-            });
-        }
+        check_path(
+            Section::TransparentOutput,
+            index,
+            d.path.components(),
+            coin_type,
+            out,
+        );
         // A derivation is a claim that this output is the wallet's own
         // change; the claim is only true of a P2PKH output paying that key.
         if !derivation_pays_script(&d.pubkey, &output.script_pubkey) {
@@ -1335,12 +1852,18 @@ fn check_transparent_output(
 }
 
 fn check_shielded_bundle(
-    section: Section,
+    pool: ShieldedPool,
     actions: &[ShieldedActionRecord],
     trailer: Option<&BundleTrailerRecord>,
-    max: usize,
+    bounds: &DeviceBounds,
+    coin_type: u32,
+    missing_zip32: &[(Section, usize)],
     out: &mut Vec<LimitViolation>,
-) {
+) -> i128 {
+    let (section, max) = match pool {
+        ShieldedPool::Orchard => (Section::Orchard, bounds.orchard_actions),
+        ShieldedPool::Ironwood => (Section::Ironwood, bounds.ironwood_actions),
+    };
     if actions.len() > max {
         out.push(LimitViolation::TooManyRecords {
             section,
@@ -1357,24 +1880,26 @@ fn check_shielded_bundle(
         });
     }
 
+    let mut value_sum = 0i128;
     for (index, a) in actions.iter().enumerate() {
-        if a.zip32_derivation.path.0.len() > MAX_PATH_COMPONENTS {
-            out.push(LimitViolation::PathTooLong {
+        value_sum += i128::from(a.spend_value) - i128::from(a.value);
+        if !missing_zip32.contains(&(section, index)) {
+            check_path(
                 section,
                 index,
-                got: a.zip32_derivation.path.0.len(),
-            });
+                a.zip32_derivation.path.components(),
+                coin_type,
+                out,
+            );
         }
 
-        let note_version_ok = match (section, a.note_plaintext_version) {
-            // `parse_orchard_output_metadata` accepts only the 115-byte
-            // packet, so an Orchard action must not carry the byte.
-            (Section::Orchard, v) => v.is_none(),
-            // Ironwood accepts 115 (implying 0x03) or 116 with 0x03.
-            (Section::Ironwood, None) => true,
-            (Section::Ironwood, Some(v)) => v == NOTE_VERSION_IRONWOOD,
-            // Not a shielded action; the field is never set.
-            (Section::TransparentInput | Section::TransparentOutput, _) => true,
+        let note_version_ok = match (pool, a.note_plaintext_version) {
+            // `parse_orchard_output_metadata` reads extensions immediately
+            // after the fixed fields, with no version byte.
+            (ShieldedPool::Orchard, v) => v.is_none(),
+            // `parse_ironwood_output_metadata` requires 0x03 before extensions.
+            (ShieldedPool::Ironwood, None) => a.extension().is_none(),
+            (ShieldedPool::Ironwood, Some(v)) => v == NOTE_VERSION_IRONWOOD,
         };
         if !note_version_ok {
             out.push(LimitViolation::BadNotePlaintextVersion {
@@ -1383,16 +1908,65 @@ fn check_shielded_bundle(
                 got: a.note_plaintext_version,
             });
         }
+        if a.value == 0
+            && a.extension().is_some_and(|extension| {
+                !matches!(
+                    (bounds.shielded_output_policy(), extension),
+                    (
+                        ShieldedOutputPolicy::Legacy,
+                        OutputExtension::UserAddress(_)
+                    )
+                )
+            })
+        {
+            out.push(LimitViolation::ZeroValuedOutputNotReviewed { section, index });
+        }
+    }
+    match trailer.filter(|_| !actions.is_empty()) {
+        Some(trailer) => {
+            if i128::from(trailer.value_sum) != value_sum {
+                out.push(LimitViolation::ShieldedValueSumMismatch { section });
+            }
+            value_sum
+        }
+        None => 0,
     }
 }
 
-/// Checks a plan against everything the device will check, before the first
-/// APDU goes out.
+/// Apply the branch/version check added to `parse_global` in firmware 3.10.0.
+pub(crate) fn valid_in_branch(format: TxFormat, branch: BranchId) -> bool {
+    let version = match format {
+        TxFormat::V5 => TxVersion::V5,
+        TxFormat::V6 => TxVersion::V6,
+    };
+    version.valid_in_branch(branch)
+}
+
+/// ZIP 258 branch table from `orchard_pool_closed_to_deposits` in `orchard.rs`,
+/// enforced by firmware 3.10.0 and later.
+fn orchard_pool_closed_to_deposits(branch: BranchId) -> bool {
+    match branch {
+        BranchId::Sprout
+        | BranchId::Overwinter
+        | BranchId::Sapling
+        | BranchId::Blossom
+        | BranchId::Heartwood
+        | BranchId::Canopy
+        | BranchId::Nu5
+        | BranchId::Nu6
+        | BranchId::Nu6_1
+        | BranchId::Nu6_2 => false,
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 => true,
+    }
+}
+
+/// Checks wire-record counts, header fields, derivations and balances before
+/// the first APDU. Every shielded action must carry the same valid ZIP 32
+/// path. Invalid paths report their own violation and do not take part in
+/// the matching check.
 ///
 /// `bounds` is the record-count set the connected app enforces; see
-/// [`DeviceBounds`] for why it is a parameter and not a constant, and
-/// [`DeviceBounds::MOST_RESTRICTIVE`] for the conservative choice when the
-/// version is one this crate has not been checked against.
+/// [`DeviceBounds`] for the limits and consensus branches each profile covers.
 ///
 /// Returns every violation found rather than the first, so a caller can report
 /// them all at once. An empty result means the plan is streamable as far as
@@ -1403,16 +1977,51 @@ fn check_shielded_bundle(
 /// # Errors
 ///
 /// `Err` with every [`LimitViolation`] found, never only the first: the count
-/// bounds, the script, sighash and derivation checks on each transparent
-/// record, the ciphertext and note-version checks on each shielded action, the
-/// trailer rule, the header's version, encoding and coin type, and the sign of
-/// the fee.
+/// bounds, record shapes and derivations, header version and branch
+/// compatibility, trailer presence and balance consistency, a negative fee,
+/// and Orchard deposits under branches that close that pool.
+/// An extension the bounds do not permit
+/// yields [`LimitViolation::OutputExtensionUnsupportedByBounds`].
 pub fn validate_records(
     plan: &StreamPlan,
     bounds: &DeviceBounds,
 ) -> Result<(), Vec<LimitViolation>> {
+    validate_record_shapes(plan, bounds, None)
+}
+
+/// Like `validate_records`, except for known placeholders that shaping will fill.
+pub(crate) fn validate_pczt_records(
+    plan: &StreamPlan,
+    bounds: &DeviceBounds,
+    missing_zip32: &[(Section, usize)],
+) -> Result<(), Vec<LimitViolation>> {
+    validate_record_shapes(plan, bounds, Some(missing_zip32))
+}
+
+fn validate_record_shapes(
+    plan: &StreamPlan,
+    bounds: &DeviceBounds,
+    missing_zip32: Option<&[(Section, usize)]>,
+) -> Result<(), Vec<LimitViolation>> {
     let mut out = Vec::new();
     let h = &plan.header;
+
+    let branch = match BranchId::try_from(h.consensus_branch_id) {
+        Ok(branch) => {
+            if bounds.branch_support(branch) == BranchSupport::RefusedAtHeader {
+                out.push(LimitViolation::BranchIdUnsupportedByDevice {
+                    got: h.consensus_branch_id,
+                });
+            }
+            Some(branch)
+        }
+        Err(_) => {
+            out.push(LimitViolation::UnknownBranchId {
+                got: h.consensus_branch_id,
+            });
+            None
+        }
+    };
 
     // Version coherence, mirroring `parse_global`.
     let is_v5 = h.tx_version == V5_TX_VERSION && h.version_group_id == V5_VERSION_GROUP_ID;
@@ -1423,6 +2032,15 @@ pub fn validate_records(
             version_group_id: h.version_group_id,
         });
     } else {
+        let format = if is_v5 { TxFormat::V5 } else { TxFormat::V6 };
+        if let Some(branch) = branch {
+            if !valid_in_branch(format, branch) {
+                out.push(LimitViolation::BranchIdVersionMismatch {
+                    branch,
+                    tx_version: h.tx_version,
+                });
+            }
+        }
         let want = if is_v5 {
             PCZT_VERSION_V5
         } else {
@@ -1457,7 +2075,7 @@ pub fn validate_records(
         });
     }
     for (i, input) in plan.transparent_inputs.iter().enumerate() {
-        check_transparent_input(i, input, &mut out);
+        check_transparent_input(i, input, h.coin_type, &mut out);
     }
 
     if plan.transparent_outputs.len() > bounds.transparent_outputs {
@@ -1468,43 +2086,81 @@ pub fn validate_records(
         });
     }
     for (i, output) in plan.transparent_outputs.iter().enumerate() {
-        check_transparent_output(i, output, &mut out);
+        check_transparent_output(i, output, h.coin_type, &mut out);
     }
 
-    check_shielded_bundle(
-        Section::Orchard,
+    let orchard_balance = check_shielded_bundle(
+        ShieldedPool::Orchard,
         &plan.orchard_actions,
         plan.orchard_trailer.as_ref(),
-        bounds.orchard_actions,
+        bounds,
+        h.coin_type,
+        missing_zip32.unwrap_or_default(),
         &mut out,
     );
 
-    if let Some(ironwood) = &plan.ironwood_actions {
+    let ironwood_balance = if let Some(ironwood) = &plan.ironwood_actions {
         check_shielded_bundle(
-            Section::Ironwood,
+            ShieldedPool::Ironwood,
             ironwood,
             plan.ironwood_trailer.as_ref(),
-            bounds.ironwood_actions,
+            bounds,
+            h.coin_type,
+            missing_zip32.unwrap_or_default(),
             &mut out,
-        );
-    } else if plan.ironwood_trailer.is_some() {
-        // A trailer for a pool the plan does not stream at all: the same
-        // violation `check_shielded_bundle` reports for a trailer on an empty
-        // bundle, which does not run for a bundle the plan leaves `None`.
-        out.push(LimitViolation::TrailerMismatch {
-            section: Section::Ironwood,
-            actions: 0,
-            has_trailer: true,
+        )
+    } else {
+        if plan.ironwood_trailer.is_some() {
+            out.push(LimitViolation::TrailerMismatch {
+                section: Section::Ironwood,
+                actions: 0,
+                has_trailer: true,
+            });
+        }
+        0
+    };
+
+    // Sessions bind every stamped path to the requested account themselves.
+    // Raw wire plans have no separate spending-account binding.
+    if missing_zip32.is_none() {
+        let mut first_path = None;
+        for (section, actions) in [
+            (Section::Orchard, plan.orchard_actions()),
+            (
+                Section::Ironwood,
+                plan.ironwood_actions().unwrap_or_default(),
+            ),
+        ] {
+            for (index, action) in actions.iter().enumerate() {
+                let path = action.zip32_derivation.path.components();
+                if path_compliance_error(section, path, h.coin_type).is_none()
+                    && *first_path.get_or_insert(path) != path
+                {
+                    out.push(LimitViolation::ShieldedPathMismatch { section, index });
+                }
+            }
+        }
+    }
+
+    let declared_accounts = plan
+        .orchard_actions()
+        .iter()
+        .chain(plan.ironwood_actions().unwrap_or_default())
+        .filter_map(|action| action.extension()?.destination_account())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let max = bounds.declared_accounts();
+    if max != 0 && declared_accounts > max {
+        out.push(LimitViolation::TooManyDeclaredAccounts {
+            got: declared_accounts,
+            max,
         });
     }
 
     // `review_outputs` on the device computes the fee from the four totals it
     // read and refuses a negative one at the review, after the whole
     // transaction has been streamed; every term is in the plan, so the same
-    // sum runs here first. A trailer's `value_sum` is checked against its own
-    // actions only for a plan `crate::plan::build_plan` produced
-    // (`PlanError::ValueSumMismatch`), so this takes each trailer at its word,
-    // exactly as the device does.
+    // sum runs here first, using action totals checked against the trailers.
     let transparent_in: i128 = plan
         .transparent_inputs
         .iter()
@@ -1515,28 +2171,24 @@ pub fn validate_records(
         .iter()
         .map(|output| i128::from(output.value))
         .sum();
-    // Only the trailers the stream carries: `shielded_action_groups` sends a
-    // bundle's trailer with its actions and omits it from an empty bundle, and
-    // a V5 plan does not send the Ironwood command at all. A trailer the
-    // device never reads pays for nothing on either side, and the shapes that
-    // carry one are refused above rather than silently valued here.
-    let orchard_trailer = plan
-        .orchard_trailer
-        .as_ref()
-        .filter(|_| !plan.orchard_actions.is_empty());
-    let ironwood_trailer = plan.ironwood_trailer.as_ref().filter(|_| {
-        plan.ironwood_actions
-            .as_deref()
-            .is_some_and(|actions| !actions.is_empty())
-    });
-    let shielded: i128 = [orchard_trailer, ironwood_trailer]
-        .into_iter()
-        .flatten()
-        .map(|trailer| i128::from(trailer.value_sum))
-        .sum();
-    if transparent_in + shielded - transparent_out < 0 {
+    if let Some(branch) = branch {
+        if orchard_balance < 0 && orchard_pool_closed_to_deposits(branch) {
+            out.push(LimitViolation::OrchardPoolClosedToDeposits { branch });
+        }
+    }
+    if transparent_in + orchard_balance + ironwood_balance - transparent_out < 0 {
         out.push(LimitViolation::NegativeFee);
     }
+
+    out.extend(
+        unsupported_output_extensions(plan, bounds.output_extension_support()).map(
+            |(section, index, tag)| LimitViolation::OutputExtensionUnsupportedByBounds {
+                section,
+                index,
+                tag,
+            },
+        ),
+    );
 
     if out.is_empty() {
         Ok(())
@@ -1551,7 +2203,8 @@ pub fn validate_records(
 ///
 /// `Err` with [`LimitViolation::PcztUnsupported`] when the app predates the
 /// PCZT protocol, and [`LimitViolation::IronwoodUnsupported`] for a V6 plan on
-/// an app without the Ironwood pool.
+/// an app without the Ironwood pool. An extension the app does not support
+/// yields [`LimitViolation::OutputExtensionUnsupported`].
 pub fn validate_against_caps(
     plan: &StreamPlan,
     caps: &DeviceCaps,
@@ -1569,11 +2222,66 @@ pub fn validate_against_caps(
             required: MIN_VERSION_IRONWOOD,
         });
     }
+    let support = DeviceBounds::historical_profile(caps.version).output_extension_support();
+    out.extend(
+        unsupported_output_extensions(plan, support).map(|(section, index, tag)| {
+            LimitViolation::OutputExtensionUnsupported {
+                section,
+                index,
+                tag,
+                version: caps.version,
+            }
+        }),
+    );
     if out.is_empty() {
         Ok(())
     } else {
         Err(out)
     }
+}
+
+fn unsupported_output_extensions(
+    plan: &StreamPlan,
+    support: OutputExtensionSupport,
+) -> impl Iterator<Item = (Section, usize, u8)> + '_ {
+    let transparent =
+        plan.transparent_outputs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| {
+                output
+                    .extension()
+                    .map(|extension| (Section::TransparentOutput, index, extension, false))
+            });
+    let shielded = [
+        (Section::Orchard, plan.orchard_actions()),
+        (
+            Section::Ironwood,
+            plan.ironwood_actions().unwrap_or_default(),
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(section, actions)| {
+        actions
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, action)| {
+                action
+                    .extension()
+                    .map(|extension| (section, index, extension, action.has_combined_extensions()))
+            })
+    });
+    transparent
+        .chain(shielded)
+        .filter_map(move |(section, index, extension, combined)| {
+            if !support.supports(extension) {
+                Some((section, index, extension.tag()))
+            } else if combined && !support.supports_combined() {
+                Some((section, index, OUTPUT_EXTENSION_USER_ADDRESS))
+            } else {
+                None
+            }
+        })
 }
 
 #[cfg(test)]

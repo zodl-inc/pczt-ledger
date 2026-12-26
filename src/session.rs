@@ -51,10 +51,10 @@
 //! from progress; [`MAX_CMD_NOT_ACCEPTED_RETRIES`] consecutive refusals on one
 //! command end the session rather than spinning forever.
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeSet, format, string::String, vec, vec::Vec};
 
 use pczt::Pczt;
-use zcash_transparent::keys::NonHardenedChildIndex;
+use zcash_keys::keys::transparent::NonHardenedChildIndex;
 use zeroize::Zeroizing;
 use zip32::AccountId;
 
@@ -69,9 +69,14 @@ use crate::apdu::encode::{
 };
 use crate::apdu::{Apdu, StatusClass, StatusWord};
 use crate::apply::{apply_device_signatures_to_bytes, ApplyError, DeviceSignatures};
-use crate::limits::{validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation, Section};
+use crate::limits::{
+    path_compliance_error, validate_against_caps, DeviceBounds, DeviceCaps, LimitViolation,
+    Section, MIN_VERSION_PCZT,
+};
 use crate::pairing::{device_identity_path, DeviceIdentity};
-use crate::plan::{build_plan_with_keys, validate_plan, Plan, PlanError};
+use crate::plan::{
+    build_plan_for_bounds, rebuild_plan_after_shape, validate_plan, Plan, PlanError,
+};
 use crate::shape::{derivation_account, ChangeInfo, ShapeError, ShapeParams, HARDENED};
 use crate::viewing::{AccountViewingKeys, TransparentAccountKey};
 
@@ -150,38 +155,31 @@ pub struct SessionParams {
     pub(crate) transparent_account_key: Option<TransparentAccountKey>,
     /// The account's shielded viewing keys, if the caller has them.
     ///
-    /// They change nothing about what is streamed. They let the display-budget
-    /// and change-output checks reach the device's own answer instead of an
-    /// approximation of it — see
-    /// [`crate::plan::Plan::displayed_shielded_outputs`] — and they are what
-    /// makes three more of the device's checks possible at all: the
-    /// undecryptable-output refusal, the memo retention budget
-    /// ([`crate::plan::Plan::displayed_memos`]) and the binding of the key
-    /// itself to every real spend. `None` refuses some transactions the device
-    /// would have taken (split change), and lets shapes through that the
-    /// device refuses mid-stream (a zero-valued output encrypted under the
-    /// account's own OVK, which the host cannot tell from a padding dummy
-    /// without the key; a nonzero output no key opens; memos past the
-    /// retention budget); nothing is ever signed in any of these cases.
+    /// The keys make change and display-budget accounting exact and let the
+    /// host verify recoverability, count retained memos, and bind real spends
+    /// to the account. Without them, preflight can refuse a transaction the
+    /// device accepts or miss a condition the device refuses.
+    ///
+    /// Preserve a zero-valued payment's `user_address` so preflight can
+    /// require evidence that the device will show it. On older apps, the
+    /// account's viewing keys can establish this through sender recovery.
+    /// From v3.11.1, the app skips undeclared zero-valued shielded outputs
+    /// even when the sender could recover them.
     pub(crate) viewing_keys: Option<AccountViewingKeys>,
     /// Which bounds an app version this crate has not been checked against is
     /// held to, if such a device is to be accepted at all.
     ///
-    /// [`DeviceCaps::bounds`] answers `None` for a version above the newer
-    /// firmware pin: a newer app is not assumed to be at least as permissive,
-    /// and this crate has not read its constants either, so there is no set
-    /// to derive. `None` here refuses such a device before any transaction
-    /// byte goes out ([`SessionError::UnknownDeviceVersion`]); `Some` takes
-    /// the choice explicitly, and the two sets that make it are
-    /// [`DeviceBounds::MOST_RESTRICTIVE`] — the strictest combination of every
-    /// known set, so a plan that passes is one every known app would take —
-    /// and [`DeviceBounds::MOST_PERMISSIVE`].
+    /// [`DeviceCaps::bounds`] answers `None` for unrecognized releases.
+    /// `None` here refuses such a device before any transaction byte goes
+    /// out ([`SessionError::UnknownDeviceVersion`]); `Some` sets the fallback
+    /// explicitly, for example to [`DeviceBounds::V3_12_0`].
     ///
-    /// It selects record bounds and nothing else. The session's first command
-    /// still reads the connected device's version and refuses to continue
-    /// unless it derives the session's [`DeviceCaps`]
-    /// ([`SessionError::CapsMismatch`]), and every other rule — the instruction
-    /// gating, the field shapes, the review budgets — is unchanged.
+    /// Historical introductions cap the selected record limits, memo-hash
+    /// support and branch support. The reported firmware determines how
+    /// shielded outputs are classified for review. The session's first
+    /// command still reads the connected device's version and refuses to
+    /// continue unless it derives the session's [`DeviceCaps`]
+    /// ([`SessionError::CapsMismatch`]).
     pub(crate) unknown_version_bounds: Option<DeviceBounds>,
 }
 
@@ -253,10 +251,9 @@ impl SessionParams {
     /// Sets the bounds an app version this crate has not been checked against
     /// is held to; see [`SessionParams::unknown_version_bounds`].
     ///
-    /// `Some(DeviceBounds::MOST_RESTRICTIVE)` is the conservative choice,
-    /// though not a promise about the newer app's own bounds (see
-    /// [`DeviceBounds::MOST_RESTRICTIVE`]). `None`, the default, refuses such a
-    /// device instead.
+    /// Select a profile that covers the intended consensus branch.
+    /// [`DeviceBounds::MOST_RESTRICTIVE`] accepts branches through NU6.2 only.
+    /// `None`, the default, refuses a device whose version has no known profile.
     pub fn with_unknown_version_bounds(mut self, bounds: Option<DeviceBounds>) -> Self {
         self.unknown_version_bounds = bounds;
         self
@@ -349,15 +346,15 @@ impl core::error::Error for LedgerViolation {
 /// [`Plan`] (which is where all the PCZT-level structural rules live, the
 /// no-Sapling rule included) and runs [`validate_plan`] over it.
 ///
-/// It is not everything the device will check. Shaping, path compliance,
-/// account and key binding and the caps check all need the
+/// It is not everything the device will check. Shaping, path checks against
+/// the session network, account and key binding and the caps check need the
 /// [`SessionParams`], and run only in [`preflight`] and
 /// [`LedgerSignSession::new`]; a wallet that wants the full pre-flight — a
 /// green result here can still be refused by `new` with an
 /// [`SessionError::AccountMismatch`], say — uses [`preflight`].
 ///
 /// It is deliberately callable *before* [`crate::shape`] has stamped the
-/// derivation paths: [`build_plan_with_keys`] substitutes a placeholder for a missing
+/// derivation paths: [`crate::plan::build_plan_with_keys`] substitutes a placeholder for a missing
 /// `zip32_derivation` and records it in [`Plan::missing_zip32`], so a
 /// not-yet-shaped PCZT still validates. Returns every violation found, not just
 /// the first.
@@ -365,14 +362,11 @@ impl core::error::Error for LedgerViolation {
 /// # Choosing `bounds`
 ///
 /// A caller that has run `GET_FIRMWARE_VERSION` passes what
-/// [`DeviceCaps::bounds`] returned. A caller that has not — a pre-flight run
-/// before any device is opened — passes [`DeviceBounds::MOST_PERMISSIVE`], so
-/// that a transaction only a newer app can take is not refused before its
-/// version has been read; the version-gated check then runs inside
-/// [`LedgerSignSession::new`]. [`DeviceBounds::MOST_RESTRICTIVE`] is the
-/// conservative choice, for a caller that will never learn the version or that
-/// reads a version above the newer firmware pin, for which
-/// [`DeviceCaps::bounds`] returns `None` rather than choosing.
+/// [`DeviceCaps::bounds`] returned. Before probing, callers can use
+/// [`DeviceBounds::MOST_PERMISSIVE`] to check the largest known limits. This
+/// still uses legacy shielded-output rules, which can count a zero-valued
+/// output a newer app skips. Use [`preflight`] with the reported version and
+/// session parameters for the version-specific result.
 ///
 /// # Errors
 ///
@@ -391,30 +385,74 @@ pub fn validate_for_ledger(
 /// the device's own count can exceed as well as fall short of, so a pass
 /// there is no promise; and the device's change-output limit is checked for
 /// transparent change alone. See [`crate::plan::build_plan_with_keys`].
+/// This check has no spending account, so sibling payments use ordinary
+/// sender recovery. A sibling payment without that recovery requires
+/// account-aware signing preflight.
 ///
 /// # Errors
 ///
 /// `Err` with every [`LedgerViolation`] found:
 /// [`LedgerViolation::SaplingPresent`] for a Sapling bundle,
 /// [`LedgerViolation::Plan`] when the plan cannot be built (see
-/// [`build_plan_with_keys`]), and one [`LedgerViolation::Limit`] per violation
+/// [`crate::plan::build_plan_with_keys`]), and one [`LedgerViolation::Limit`] per violation
 /// [`validate_plan`] reports.
 pub fn validate_for_ledger_with_keys(
     pczt: &Pczt,
     bounds: &DeviceBounds,
     keys: Option<&AccountViewingKeys>,
 ) -> Result<Plan, Vec<LedgerViolation>> {
-    let plan = build_plan_with_keys(pczt, keys).map_err(|e| match e {
-        PlanError::SaplingPresent => vec![LedgerViolation::SaplingPresent],
-        other => vec![LedgerViolation::Plan(other)],
-    })?;
+    validate_pczt(pczt, bounds, keys, None, None)
+}
 
-    validate_plan(&plan, bounds).map_err(|violations| {
-        violations
-            .into_iter()
-            .map(LedgerViolation::Limit)
-            .collect::<Vec<_>>()
-    })?;
+fn validate_pczt(
+    pczt: &Pczt,
+    bounds: &DeviceBounds,
+    keys: Option<&AccountViewingKeys>,
+    replacement_change: Option<&ChangeInfo>,
+    device: Option<(&DeviceCaps, AccountId)>,
+) -> Result<Plan, Vec<LedgerViolation>> {
+    let plan = build_plan_for_bounds(pczt, keys, bounds, device.map(|(_, account)| account))
+        .map_err(|e| match e {
+            PlanError::SaplingPresent => vec![LedgerViolation::SaplingPresent],
+            other => vec![LedgerViolation::Plan(other)],
+        })?;
+
+    if let Some((caps, _)) = device {
+        validate_against_caps(plan.stream(), caps).map_err(|violations| {
+            violations
+                .into_iter()
+                .map(LedgerViolation::Limit)
+                .collect::<Vec<_>>()
+        })?;
+    }
+
+    if let Err(mut violations) = validate_plan(&plan, bounds) {
+        // The plan carries the original output's sole derivation entry. The
+        // Updater replaces it only at the same index and pubkey. Defer only
+        // the path's shape check; the path-length and pubkey checks still run.
+        if let Some(change) = replacement_change {
+            let existing = plan
+                .stream()
+                .transparent_outputs()
+                .get(change.output_index())
+                .and_then(|output| output.derivation());
+            if existing.is_some_and(|derivation| derivation.pubkey() == change.pubkey()) {
+                violations.retain(|violation| {
+                    !matches!(
+                        violation,
+                        LimitViolation::NonCompliantPath {
+                            section: Section::TransparentOutput,
+                            index,
+                            ..
+                        } if *index == change.output_index()
+                    )
+                });
+            }
+        }
+        if !violations.is_empty() {
+            return Err(violations.into_iter().map(LedgerViolation::Limit).collect());
+        }
+    }
 
     Ok(plan)
 }
@@ -459,10 +497,16 @@ impl core::fmt::Display for Stage {
 /// A point at which the device waits for the user before replying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAction {
+    /// The device asks whether to check an output against another account of
+    /// the seed, before deriving that account's viewing keys.
+    CheckAccount {
+        /// The ZIP 32 account the output declares.
+        account: AccountId,
+    },
     /// The next APDU carries `P2_PCZT_FINISHED`, which triggers the on-device
-    /// review. Its reply arrives only once the user approves or rejects, so a
-    /// transport should lift its timeout and tell the user to look at the
-    /// device.
+    /// review. Its reply can wait for the user to approve the transaction,
+    /// reject it or dismiss a refusal, so a transport should lift its timeout
+    /// and tell the user to look at the device.
     ReviewTransaction,
 }
 
@@ -532,7 +576,12 @@ pub enum SessionError {
         /// The index that does not fit.
         index: usize,
     },
-    /// The user declined on the device (`0x6985`, `AppSW::Deny`).
+    /// The device returned the cancellation status (`0x6985`, `AppSW::Deny`).
+    ///
+    /// At final review the user may have declined the transaction or, from
+    /// v3.11.0, its review warning. From v3.11.1 the app also returns this
+    /// status when it refuses the transaction itself. The status cannot
+    /// distinguish that refusal from a user rejection.
     UserRejected {
         /// Which command was outstanding.
         stage: Stage,
@@ -540,12 +589,10 @@ pub enum SessionError {
     /// The device reports an app version this crate has not been checked
     /// against, and no bounds were chosen for such a version.
     ///
-    /// [`DeviceCaps::bounds`] answers `None` above the newer firmware pin
-    /// rather than assuming a newer app is at least as permissive. Set
-    /// [`SessionParams::unknown_version_bounds`] — to
-    /// [`DeviceBounds::MOST_RESTRICTIVE`], the strictest combination of every
-    /// known set, or to [`DeviceBounds::MOST_PERMISSIVE`] — to accept such a
-    /// device.
+    /// [`DeviceCaps::bounds`] answers `None` for gaps and versions beyond
+    /// the firmware pin. Set
+    /// [`SessionParams::with_unknown_version_bounds`] to a profile that
+    /// covers the intended consensus branch to accept such a device.
     UnknownDeviceVersion {
         /// The app version the session was built for, `(major, minor, patch)`.
         version: (u8, u8, u8),
@@ -629,22 +676,13 @@ pub enum SessionError {
         /// Index of the record.
         index: usize,
     },
-    /// A derivation path the firmware's `check_bip44_compliance` would refuse.
+    /// A derivation path that fails the section-specific checks in
+    /// `check_bip44_compliance` on firmware 3.10.0 and later.
     ///
-    /// Signing paths — transparent inputs and shielded actions — go through
-    /// its `OnlyCoinType` mode (`src/parser/pczt/transparent.rs`,
-    /// `orchard.rs`, `ironwood.rs` and `src/handlers/sign_tx.rs` @ `22dc385`):
-    /// an unhardened or wrong purpose, a coin type other than the session
-    /// network's, an unhardened account, or a depth that is neither the
-    /// five-component BIP 44 form nor the three-component ZIP 32 one. A
-    /// transparent output's derivation goes through
-    /// `Full { is_change_path: true }`, which additionally refuses the ZIP 32
-    /// form, an account index above
-    /// [`MAX_BIP44_ACCOUNT`](crate::limits::MAX_BIP44_ACCOUNT), any scope but
-    /// the internal (change) one, and an address index above
-    /// [`MAX_BIP44_ADDRESS_INDEX`](crate::limits::MAX_BIP44_ADDRESS_INDEX).
-    /// The device answers such a path with `IncorrectData` mid-stream, so it
-    /// is refused before the first APDU instead.
+    /// Transparent inputs require a five-component BIP 44 path; shielded
+    /// actions require a three-component ZIP 32 account path. Transparent
+    /// change additionally requires the internal scope and the device's
+    /// account and address-index bounds. See [`LimitViolation::NonCompliantPath`].
     NonCompliantPath {
         /// Which section.
         section: Section,
@@ -721,11 +759,15 @@ impl core::fmt::Display for SessionError {
             ),
             SessionError::UnknownDeviceVersion { version } => write!(
                 f,
-                "app v{}.{}.{} is newer than any version this crate has been checked against, \
-                 and no bounds were chosen for such a version; pass \
-                 SessionParams::with_unknown_version_bounds to hold it to the most restrictive \
-                 or the most permissive known set",
+                "app v{}.{}.{} has no known profile and no fallback bounds were chosen; use \
+                 SessionParams::with_unknown_version_bounds with a profile that covers the \
+                 intended consensus branch",
                 version.0, version.1, version.2
+            ),
+            SessionError::UserRejected {
+                stage: Stage::Streaming,
+            } => f.write_str(
+                "the device denied the transaction: the user declined or the device could not verify it",
             ),
             SessionError::UserRejected { stage } => {
                 write!(f, "the user declined on the device during {stage}")
@@ -821,9 +863,8 @@ enum StepKind {
     /// A packet of the PCZT payload. The reply is empty, and a reply that is
     /// not ends the session.
     Stream {
-        /// Whether this packet carries `P2_PCZT_FINISHED`, i.e. whether its
-        /// reply is the one that waits on the user's review.
-        finished_marker: bool,
+        /// The prompt, if any, triggered by this packet.
+        action: Option<UserAction>,
     },
     /// `PCZT_SIGN_ORCHARD` for this action index.
     SignOrchard(usize),
@@ -1028,32 +1069,69 @@ impl core::fmt::Debug for LedgerSignSession {
 /// The pass after shaping is not redundant either: shaping stamps derivations
 /// and marks the change output, so a PCZT that satisfies every rule as it
 /// arrives can break one once shaped — naming a second change output is the
-/// case that matters — and it is the shaped bytes that reach the device.
+/// case that matters — and it is the shaped bytes that reach the device. The
+/// path of an existing change derivation being replaced is checked after
+/// shaping; its original pubkey and script are still checked beforehand.
 ///
-/// Both passes are wanted, so both run. The cost is one extra plan build per
-/// call, which for a transaction carrying viewing keys is also one extra
-/// trial decryption per action.
+/// The second pass reuses the first pass's output classifications and
+/// checked user addresses. Shaping only edits derivation metadata; it cannot
+/// change the trial inputs, addresses, or output order.
 fn prepare(
     pczt: Pczt,
     caps: &DeviceCaps,
     params: &SessionParams,
 ) -> Result<(crate::shape::Shaped, Plan), SessionError> {
-    // Against the *connected* app's bounds, which is what makes a
-    // transaction of eleven actions refused here for a v3.9.2 device and
-    // accepted for a v3.9.3 one. A version above the newer firmware pin has
-    // no set of its own, and this crate does not choose one on the caller's
-    // behalf: either the caller said which bounds such a device is held to,
-    // or the session refuses it before the first APDU.
+    if !caps.pczt() {
+        return Err(SessionError::Validation(vec![LedgerViolation::Limit(
+            LimitViolation::PcztUnsupported {
+                version: caps.version(),
+                required: MIN_VERSION_PCZT,
+            },
+        )]));
+    }
+
+    // The reported release determines the known bounds. For an unknown
+    // release, fallback is explicit and cannot bypass an introduction.
     let bounds = match caps.bounds() {
         Some(bounds) => bounds,
         None => params
             .unknown_version_bounds
+            .map(|bounds| bounds.for_unknown_version(caps.version()))
             .ok_or(SessionError::UnknownDeviceVersion {
                 version: caps.version(),
             })?,
     };
-    validate_for_ledger_with_keys(&pczt, &bounds, params.viewing_keys.as_ref())
-        .map_err(SessionError::Validation)?;
+    let before = validate_pczt(
+        &pczt,
+        &bounds,
+        params.viewing_keys.as_ref(),
+        params.change.as_ref(),
+        Some((caps, params.zip32_account)),
+    )
+    .map_err(|violations| {
+        // Preserve the session's path error when only path violations remain.
+        match violations.as_slice() {
+            [LedgerViolation::Limit(LimitViolation::NonCompliantPath {
+                section,
+                index,
+                reason,
+            }), rest @ ..]
+                if rest.iter().all(|violation| {
+                    matches!(
+                        violation,
+                        LedgerViolation::Limit(LimitViolation::NonCompliantPath { .. })
+                    )
+                }) =>
+            {
+                SessionError::NonCompliantPath {
+                    section: *section,
+                    index: *index,
+                    reason,
+                }
+            }
+            _ => SessionError::Validation(violations),
+        }
+    })?;
 
     let shaped = crate::shape::shape_for_device(
         pczt,
@@ -1066,7 +1144,7 @@ fn prepare(
     )
     .map_err(SessionError::Shape)?;
 
-    let plan = build_plan_with_keys(shaped.pczt(), params.viewing_keys.as_ref())
+    let plan = rebuild_plan_after_shape(shaped.pczt(), params.viewing_keys.as_ref(), before)
         .map_err(|e| SessionError::Validation(vec![LedgerViolation::Plan(e)]))?;
 
     // Shaping is supposed to have removed every gap; if one survived, the
@@ -1085,10 +1163,6 @@ fn prepare(
     validate_plan(&plan, &bounds).map_err(|v| {
         SessionError::Validation(v.into_iter().map(LedgerViolation::Limit).collect())
     })?;
-    validate_against_caps(plan.stream(), caps).map_err(|v| {
-        SessionError::Validation(v.into_iter().map(LedgerViolation::Limit).collect())
-    })?;
-
     Ok((shaped, plan))
 }
 
@@ -1124,14 +1198,21 @@ impl LedgerSignSession {
     ///
     /// # Errors
     ///
-    /// [`SessionError::Parse`] when `bytes` are not a PCZT, then as
+    /// [`SessionError::Parse`] when `bytes` cannot be decoded, or
+    /// [`SessionError::Validation`] with [`PlanError::InvalidPczt`] if they
+    /// violate a transaction-wide PCZT invariant. Otherwise, as
     /// [`LedgerSignSession::new_from_pczt`].
     pub fn new(
         redacted_pczt: &[u8],
         caps: DeviceCaps,
         params: SessionParams,
     ) -> Result<Self, SessionError> {
-        let pczt = Pczt::parse(redacted_pczt).map_err(|e| SessionError::Parse(format!("{e:?}")))?;
+        let pczt = Pczt::parse(redacted_pczt).map_err(|e| match e {
+            pczt::ParseError::InvalidPczt(error) => {
+                SessionError::Validation(vec![LedgerViolation::Plan(PlanError::InvalidPczt(error))])
+            }
+            other => SessionError::Parse(format!("{other:?}")),
+        })?;
         Self::new_from_pczt(pczt, caps, params)
     }
 
@@ -1243,7 +1324,8 @@ impl LedgerSignSession {
     /// worth building:
     ///
     /// - **`true`** after a user rejection — the user may approve on a second
-    ///   pass — and after a device refusal whose status word
+    ///   pass. At final review, the same status can also mean a device
+    ///   refusal. Also `true` after a device refusal whose status word
     ///   [`StatusWord::is_transient`]: a device condition (`MemoryProblem`, a
     ///   `BadState` from a desynchronized transport, a locked device, a spent
     ///   `0x6901` budget) that clears with the context.
@@ -1289,7 +1371,7 @@ impl LedgerSignSession {
         if matches!(
             step.kind,
             StepKind::Stream {
-                finished_marker: true
+                action: Some(UserAction::ReviewTransaction)
             }
         ) {
             self.review_handed_out = true;
@@ -1301,18 +1383,26 @@ impl LedgerSignSession {
     /// [`LedgerSignSession::next_step`] hands out next, or the one already
     /// handed out and awaiting its reply.
     ///
-    /// The cursor moves only when a reply is processed, so this stays
-    /// `Some(ReviewTransaction)` from the moment the review packet is the
-    /// next command until its reply has been absorbed. A UI that polls it
-    /// while that exchange is in flight keeps showing "check your device",
-    /// which is what it should show.
+    /// The action stays pending while its command is ready, in flight, or
+    /// waiting to be retried after `0x6901`. A terminal session has no pending
+    /// action.
     pub fn pending_user_action(&self) -> Option<UserAction> {
+        if matches!(self.stage, Stage::Complete | Stage::Failed) {
+            return None;
+        }
         match self.steps.get(self.cursor)?.kind {
-            StepKind::Stream {
-                finished_marker: true,
-            } => Some(UserAction::ReviewTransaction),
+            StepKind::Stream { action } => action,
             _ => None,
         }
+    }
+
+    /// The action to announce before handing out a command for the first time.
+    #[cfg(feature = "std")]
+    pub(crate) fn unannounced_user_action(&self) -> Option<UserAction> {
+        if self.outstanding.is_some() || self.cmd_not_accepted_retries != 0 {
+            return None;
+        }
+        self.pending_user_action()
     }
 
     /// Whether the packet carrying `P2_PCZT_FINISHED` has been handed out.
@@ -1328,8 +1418,9 @@ impl LedgerSignSession {
     /// The deadline under which to wait for the current (or next) command's
     /// reply.
     ///
-    /// [`Deadline::UserReview`] from the moment the review packet is about to
-    /// go out, through the end of the session; [`Deadline::Normal`] before it.
+    /// [`Deadline::UserReview`] for a pending account check, or from the
+    /// transaction review packet through signing; [`Deadline::Normal`] for
+    /// other commands before transaction review.
     pub fn next_deadline(&self) -> Deadline {
         if self.review_handed_out || self.pending_user_action().is_some() {
             Deadline::UserReview
@@ -1408,7 +1499,7 @@ impl LedgerSignSession {
             StatusClass::UserCancel => {
                 return Err(self.fail(SessionError::UserRejected {
                     stage: kind.stage(),
-                }))
+                }));
             }
             StatusClass::WrongApp => return Err(self.fail(SessionError::WrongApp { status })),
             StatusClass::Fatal => {
@@ -1565,111 +1656,14 @@ impl LedgerSignSession {
     }
 }
 
-/// The mode a derivation path is checked under.
-///
-/// `check_bip44_compliance` (`src/utils.rs` @ `22dc385`) takes a
-/// `Bip44CheckMode` saying how strict the check is, and which mode a path gets
-/// depends on where in the PCZT it was found. `Bip44CheckMode` is a firmware
-/// type with no counterpart in this crate, so its variants are named here in
-/// prose rather than linked; this enum is the host-side mirror of the choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PathRule {
-    /// A variant indicating that the path should be validated using
-    /// `Bip44CheckMode::OnlyCoinType`, the mode every signing path — a
-    /// transparent input's or a shielded action's — is parsed under.
-    SigningPath,
-    /// A variant indicating that the path should be validated using
-    /// `Bip44CheckMode::Full { is_change_path: true }`, the mode a transparent
-    /// *output*'s derivation is parsed under
-    /// (`finish_transparent_output_bip32_derivation`,
-    /// `src/parser/pczt/transparent.rs`).
-    ///
-    /// On top of the signing-path rules it requires the five-component BIP 44
-    /// form (a ZIP 32 shape is refused outright), an account index at most
-    /// [`MAX_BIP44_ACCOUNT`](crate::limits::MAX_BIP44_ACCOUNT), the internal
-    /// (change) scope, and an address index at most
-    /// [`MAX_BIP44_ADDRESS_INDEX`](crate::limits::MAX_BIP44_ADDRESS_INDEX).
-    ChangeOutput,
-}
-
-/// Why one derivation path fails the firmware's `check_bip44_compliance` under
-/// `rule`, or `None` if it passes.
-///
-/// Mirrors `src/utils.rs` @ `22dc385`. Under [`PathRule::SigningPath`]:
-/// hardened purpose (`44'` for the five-component transparent form, `32'` for
-/// the three-component shielded one), hardened coin type equal to the app
-/// build's, hardened account. Purpose and coin type are compared with the
-/// hardening bit *included*, for the firmware's own reason: an unhardened
-/// prefix is a path the OS refuses to derive by taking the app down rather
-/// than by a status word. [`PathRule::ChangeOutput`] adds the four rules its
-/// docs list, in the firmware's order.
-pub(crate) fn path_compliance_error(
-    path: &[u32],
-    coin_type: u32,
-    rule: PathRule,
-) -> Option<&'static str> {
-    match path.len() {
-        3 => {
-            if rule == PathRule::ChangeOutput {
-                Some(
-                    "a change output's path must be the five-component BIP 44 form; the \
-                     firmware refuses the three-component ZIP 32 form there",
-                )
-            } else if path[0] != crate::shape::ZIP32_PURPOSE | HARDENED {
-                Some("a three-component shielded path must begin with hardened purpose 32'")
-            } else if path[1] != coin_type | HARDENED {
-                Some("the coin type must be hardened and equal the session network's")
-            } else if path[2] & HARDENED == 0 {
-                Some("the account component must be hardened")
-            } else {
-                None
-            }
-        }
-        5 => {
-            if path[0] != crate::shape::BIP44_PURPOSE | HARDENED {
-                Some("a five-component transparent path must begin with hardened purpose 44'")
-            } else if path[1] != coin_type | HARDENED {
-                Some("the coin type must be hardened and equal the session network's")
-            } else if path[2] & HARDENED == 0 {
-                Some("the account component must be hardened")
-            } else if rule == PathRule::SigningPath {
-                None
-            } else if path[2] & !HARDENED > crate::limits::MAX_BIP44_ACCOUNT {
-                Some(
-                    "a change output's account index must be at most 100 \
-                     (MAX_BIP44_ACCOUNT_RECOMMENDED)",
-                )
-            } else if path[3] != crate::shape::TRANSPARENT_INTERNAL_SCOPE {
-                Some(
-                    "a change output's path must be on the internal (change) chain, scope 1; \
-                     the firmware cannot present an external- or ephemeral-chain output as \
-                     change",
-                )
-            } else if path[4] > crate::limits::MAX_BIP44_ADDRESS_INDEX {
-                Some(
-                    "a change output's address index must be at most 50000 \
-                     (MAX_BIP44_ADDRESS_INDEX_RECOMMENDED)",
-                )
-            } else {
-                None
-            }
-        }
-        _ => Some(
-            "the app reads only the five-component BIP 44 form and the three-component ZIP 32 \
-             account form",
-        ),
-    }
-}
-
 /// Refuses a plan any of whose derivation paths the firmware would refuse, or
 /// which names a different account from the one being signed for.
 ///
 /// Two firmware checks are mirrored here, both of which fire only *after* the
 /// host has streamed (and possibly the user has reviewed) the transaction:
 ///
-/// - `check_bip44_compliance(OnlyCoinType)` — see [`path_compliance_error`] —
-///   which every signing path is put through as it is parsed, answering
-///   `IncorrectData` mid-stream;
+/// - `check_bip44_compliance` — see [`path_compliance_error`] — applying
+///   the section-specific rules used by firmware 3.10.0 and later;
 /// - `check_change_returns_to_signing_account` (`src/tx.rs` @ `22dc385`),
 ///   which compares the account component of every signing path with the
 ///   account the transaction's hidden change returns to, at signing time —
@@ -1703,11 +1697,7 @@ fn check_path_compliance(
     let expected = u32::from(zip32_account) | HARDENED;
 
     let check = |section: Section, index: usize, path: &[u32]| {
-        let rule = match section {
-            Section::TransparentOutput => PathRule::ChangeOutput,
-            _ => PathRule::SigningPath,
-        };
-        if let Some(reason) = path_compliance_error(path, coin_type, rule) {
+        if let Some(reason) = path_compliance_error(section, path, coin_type) {
             return Err(SessionError::NonCompliantPath {
                 section,
                 index,
@@ -1772,7 +1762,16 @@ fn build_steps(
     identity_probe: Apdu,
     plan: &Plan,
 ) -> Result<Vec<Step>, SessionError> {
-    let stream = plan.stream().to_apdus().map_err(SessionError::Encode)?;
+    let mut checked_accounts = BTreeSet::new();
+    let mut requests = Vec::new();
+    let stream = plan
+        .stream()
+        .to_apdus_with_declarations(|packet, account| {
+            if checked_accounts.insert(account) {
+                requests.push((packet, account));
+            }
+        })
+        .map_err(SessionError::Encode)?;
     let last = stream
         .len()
         .checked_sub(1)
@@ -1788,11 +1787,16 @@ fn build_steps(
             kind: StepKind::IdentifyDevice,
         },
     ];
-    steps.extend(stream.into_iter().enumerate().map(|(i, apdu)| Step {
-        apdu,
-        kind: StepKind::Stream {
-            finished_marker: i == last,
-        },
+    let mut requests = requests.into_iter().peekable();
+    steps.extend(stream.into_iter().enumerate().map(|(i, apdu)| {
+        let action = requests
+            .next_if(|&(packet, _)| packet == i)
+            .map(|(_, account)| UserAction::CheckAccount { account })
+            .or_else(|| (i == last).then_some(UserAction::ReviewTransaction));
+        Step {
+            apdu,
+            kind: StepKind::Stream { action },
+        }
     }));
 
     for &index in &plan.orchard_real_spends {

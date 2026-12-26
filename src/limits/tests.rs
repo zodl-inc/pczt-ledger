@@ -3,9 +3,11 @@ use crate::apdu::*;
 use crate::limits::*;
 use crate::session::Network;
 use crate::test_support::{
-    orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_derivation, v5_plan,
+    orchard_action_vector, orchard_trailer_vector, p2pkh_script, transparent_change_derivation,
+    transparent_derivation, v5_plan,
 };
-use zcash_protocol::consensus::NetworkType;
+use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
+use zcash_protocol::consensus::{BranchId, NetworkType};
 
 // ---------------------------------------------------------------------------
 // Limits and capabilities
@@ -24,6 +26,238 @@ fn device_caps_thresholds() {
     let full = DeviceCaps::from_version(3, 9, 2);
     assert!(full.pczt());
     assert!(full.ironwood());
+}
+
+#[test]
+fn output_extension_capabilities_follow_their_firmware_introductions() {
+    for (version, account, address) in [
+        (MIN_VERSION_MEMO_HASH_FIX, false, false),
+        (MIN_VERSION_SPLIT_CHANGE, true, false),
+        (MIN_VERSION_USER_ADDRESS, true, true),
+        (FIRMWARE_PIN, true, true),
+        ((3, 12, 1), true, true),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        assert_eq!(caps.account_extension(), account, "{version:?}");
+        assert_eq!(caps.user_address_extension(), address, "{version:?}");
+    }
+}
+
+#[test]
+fn destination_account_budget_is_shared_by_both_shielded_pools() {
+    let mut plan = v5_plan();
+    plan.header.tx_version = V6_TX_VERSION;
+    plan.header.version_group_id = V6_VERSION_GROUP_ID;
+    plan.header.pczt_version = PCZT_VERSION_V6;
+    plan.header.consensus_branch_id = BranchId::Nu6_3.into();
+
+    let output = |index| {
+        orchard_action_vector().with_destination_account(
+            zip32::AccountId::try_from(index).expect("an unhardened account"),
+            None,
+        )
+    };
+    let mut ironwood = orchard_action_vector();
+    ironwood.note_plaintext_version = Some(NOTE_VERSION_IRONWOOD);
+    let ironwood_output = |index| {
+        ironwood.clone().with_destination_account(
+            zip32::AccountId::try_from(index).expect("an unhardened account"),
+            None,
+        )
+    };
+    plan.orchard_actions = vec![output(1u32), output(2), output(3)];
+    plan.ironwood_actions = Some(vec![
+        ironwood_output(3u32),
+        ironwood_output(4),
+        ironwood_output(5),
+    ]);
+    let trailer = |actions: usize| BundleTrailerRecord {
+        value_sum: orchard_trailer_vector().value_sum * i64::try_from(actions).unwrap(),
+        ..orchard_trailer_vector()
+    };
+    plan.orchard_trailer = Some(trailer(plan.orchard_actions.len()));
+    plan.ironwood_trailer = Some(trailer(plan.ironwood_actions().unwrap().len()));
+
+    let max = DeviceBounds::V3_12_0.declared_accounts();
+    assert_eq!(max, 4);
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_12_0),
+        Err(vec![LimitViolation::TooManyDeclaredAccounts {
+            got: 5,
+            max
+        }])
+    );
+
+    plan.ironwood_actions.as_mut().unwrap().pop();
+    plan.ironwood_trailer = Some(trailer(plan.ironwood_actions().unwrap().len()));
+    assert_eq!(validate_records(&plan, &DeviceBounds::V3_12_0), Ok(()));
+    let (major, minor, patch) = MIN_VERSION_MEMO_HASH_FIX;
+    let caps = DeviceCaps::from_version(major, minor, patch);
+    let rejected = validate_against_caps(&plan, &caps).expect_err("no destination tag");
+    assert!(
+        rejected.contains(&LimitViolation::OutputExtensionUnsupported {
+            section: Section::Ironwood,
+            index: 0,
+            tag: OUTPUT_EXTENSION_DESTINATION_ACCOUNT,
+            version: caps.version(),
+        })
+    );
+    let rejected = validate_records(&plan, &DeviceBounds::V3_9_4).expect_err("bounds forbid tag");
+    assert!(
+        rejected.contains(&LimitViolation::OutputExtensionUnsupportedByBounds {
+            section: Section::Orchard,
+            index: 0,
+            tag: OUTPUT_EXTENSION_DESTINATION_ACCOUNT,
+        })
+    );
+}
+
+#[test]
+fn effective_output_extension_support_respects_version_and_selected_bounds() {
+    /// A release above the firmware pin.
+    const FUTURE: (u8, u8, u8) = (3, 12, 1);
+    for (version, expected) in [
+        (MIN_VERSION_MEMO_HASH_FIX, OutputExtensionSupport::None),
+        (
+            MIN_VERSION_SPLIT_CHANGE,
+            OutputExtensionSupport::DestinationAccount,
+        ),
+        (MIN_VERSION_USER_ADDRESS, OutputExtensionSupport::Separate),
+        (V3_11_2, OutputExtensionSupport::Separate),
+        (
+            MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS,
+            OutputExtensionSupport::Combined,
+        ),
+        (FIRMWARE_PIN, OutputExtensionSupport::Combined),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        let bounds = caps.bounds().unwrap();
+        assert_eq!(bounds.output_extension_support(), expected);
+        assert_eq!(
+            DeviceBounds::V3_12_0
+                .for_unknown_version(version)
+                .output_extension_support(),
+            expected
+        );
+        assert_eq!(
+            bounds
+                .for_unknown_version(FUTURE)
+                .output_extension_support(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn combined_metadata_requires_combined_support_at_both_boundaries() {
+    let mut plan = v5_plan();
+    let action = orchard_action_vector();
+    let address = Address::try_from_items(
+        Revision::R0,
+        vec![Uitem::Data(Receiver::Orchard(action.recipient))],
+    )
+    .unwrap();
+    plan.orchard_actions =
+        vec![action.with_destination_account(zip32::AccountId::const_from_u32(1), Some(&address))];
+    for (version, expected_tag) in [
+        (
+            MIN_VERSION_MEMO_HASH_FIX,
+            Some(OUTPUT_EXTENSION_DESTINATION_ACCOUNT),
+        ),
+        (V3_11_2, Some(OUTPUT_EXTENSION_USER_ADDRESS)),
+        (MIN_VERSION_COMBINED_OUTPUT_EXTENSIONS, None),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        let bounds = caps.bounds().unwrap();
+        assert_eq!(
+            validate_records(&plan, &bounds),
+            expected_tag.map_or(Ok(()), |tag| Err(vec![
+                LimitViolation::OutputExtensionUnsupportedByBounds {
+                    section: Section::Orchard,
+                    index: 0,
+                    tag,
+                }
+            ]))
+        );
+        assert_eq!(
+            validate_against_caps(&plan, &caps),
+            expected_tag.map_or(Ok(()), |tag| Err(vec![
+                LimitViolation::OutputExtensionUnsupported {
+                    section: Section::Orchard,
+                    index: 0,
+                    tag,
+                    version,
+                }
+            ]))
+        );
+    }
+    plan.orchard_actions[0].value = 0;
+    plan.orchard_trailer.as_mut().unwrap().value_sum =
+        i64::try_from(plan.orchard_actions[0].spend_value).unwrap();
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_12_0),
+        Err(vec![LimitViolation::ZeroValuedOutputNotReviewed {
+            section: Section::Orchard,
+            index: 0,
+        }])
+    );
+    let legacy = &DeviceBounds::V3_11_0;
+    assert_eq!(
+        validate_records(&plan, legacy),
+        Err(vec![
+            LimitViolation::ZeroValuedOutputNotReviewed {
+                section: Section::Orchard,
+                index: 0,
+            },
+            LimitViolation::OutputExtensionUnsupportedByBounds {
+                section: Section::Orchard,
+                index: 0,
+                tag: OUTPUT_EXTENSION_USER_ADDRESS,
+            },
+        ])
+    );
+    let mut zero = orchard_action_vector();
+    zero.value = 0;
+    plan.orchard_actions = vec![zero.with_user_address(ShieldedPool::Orchard, &address)];
+    assert_eq!(validate_records(&plan, legacy), Ok(()));
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_12_0),
+        Err(vec![LimitViolation::ZeroValuedOutputNotReviewed {
+            section: Section::Orchard,
+            index: 0,
+        }])
+    );
+}
+
+#[test]
+fn fallback_bounds_cannot_cross_historical_introductions() {
+    let permissive = DeviceBounds::V3_12_0;
+    for (version, expected) in [
+        ((3, 9, 5), DeviceBounds::V3_9_4),
+        ((3, 10, 1), DeviceBounds::NU7),
+        ((3, 11, 4), DeviceBounds::COMBINED_NU7),
+        ((3, 12, 1), DeviceBounds::V3_12_0),
+    ] {
+        let caps = DeviceCaps::from_version(version.0, version.1, version.2);
+        assert_eq!(caps.bounds(), None, "{version:?}");
+        assert_eq!(
+            permissive.for_unknown_version(version),
+            expected,
+            "{version:?}"
+        );
+        let strictest = DeviceBounds::MOST_RESTRICTIVE;
+        assert_eq!(
+            strictest.for_unknown_version(version),
+            DeviceBounds {
+                rules: DeviceRules {
+                    shielded_output_policy: expected.shielded_output_policy(),
+                    ..strictest.rules
+                },
+                ..strictest
+            },
+            "{version:?}"
+        );
+    }
 }
 
 #[test]
@@ -79,10 +313,152 @@ fn v5_plan_puts_the_finished_marker_on_the_orchard_command() {
 fn v6_plan() -> StreamPlan {
     let mut plan = v5_plan();
     plan.header.pczt_version = PCZT_VERSION_V6;
-    plan.header.tx_version = 6;
+    plan.header.tx_version = V6_TX_VERSION;
     plan.header.version_group_id = V6_VERSION_GROUP_ID;
+    plan.header.consensus_branch_id = u32::from(BranchId::Nu6_3);
     plan.ironwood_actions = Some(Vec::new());
     plan
+}
+
+#[test]
+fn the_wire_header_requires_a_known_branch_that_carries_its_transaction_version() {
+    let bounds = &DeviceBounds::V3_9_4;
+    let mut v5 = v5_plan();
+    v5.header.consensus_branch_id = u32::from(BranchId::Canopy);
+    assert_eq!(
+        validate_records(&v5, bounds),
+        Err(vec![LimitViolation::BranchIdVersionMismatch {
+            branch: BranchId::Canopy,
+            tx_version: V5_TX_VERSION,
+        }])
+    );
+
+    let mut v6 = v6_plan();
+    v6.header.consensus_branch_id = u32::from(BranchId::Nu6_2);
+    assert_eq!(
+        validate_records(&v6, bounds),
+        Err(vec![LimitViolation::BranchIdVersionMismatch {
+            branch: BranchId::Nu6_2,
+            tx_version: V6_TX_VERSION,
+        }])
+    );
+
+    let unknown = u32::MAX;
+    v6.header.consensus_branch_id = unknown;
+    assert_eq!(
+        validate_records(&v6, bounds),
+        Err(vec![LimitViolation::UnknownBranchId { got: unknown }])
+    );
+
+    let nu8 = u32::from(BranchId::Nu8);
+    v6.header.consensus_branch_id = nu8;
+    assert_eq!(
+        validate_records(&v6, &DeviceBounds::NU7),
+        Err(vec![LimitViolation::BranchIdUnsupportedByDevice {
+            got: nu8
+        }])
+    );
+    validate_records(&v6, &DeviceBounds::V3_12_0)
+        .expect("v3.12.0 accepts the NU8 header on the standard stream");
+}
+
+#[test]
+fn orchard_deposits_are_refused_from_nu6_3_but_ironwood_deposits_are_open() {
+    let bounds = &DeviceBounds::V3_9_4;
+    let mut deposit = orchard_action_vector();
+    core::mem::swap(&mut deposit.spend_value, &mut deposit.value);
+    let mut trailer = orchard_trailer_vector();
+    trailer.value_sum = -trailer.value_sum;
+    let input = TransparentInputRecord {
+        value: trailer.value_sum.unsigned_abs(),
+        ..transparent_input_record()
+    };
+
+    let mut v5 = v5_plan();
+    v5.transparent_inputs.push(input.clone());
+    v5.orchard_actions = vec![deposit.clone()];
+    v5.orchard_trailer = Some(trailer.clone());
+    v5.header.consensus_branch_id = u32::from(BranchId::Nu6_2);
+    assert_eq!(validate_records(&v5, bounds), Ok(()));
+    v5.header.consensus_branch_id = u32::from(BranchId::Nu6_3);
+    assert_eq!(
+        validate_records(&v5, bounds),
+        Err(vec![LimitViolation::OrchardPoolClosedToDeposits {
+            branch: BranchId::Nu6_3,
+        }])
+    );
+
+    let mut v6 = v6_plan();
+    v6.transparent_inputs.push(input);
+    v6.orchard_actions = v5.orchard_actions;
+    v6.orchard_trailer = v5.orchard_trailer;
+    assert_eq!(
+        validate_records(&v6, bounds),
+        Err(vec![LimitViolation::OrchardPoolClosedToDeposits {
+            branch: BranchId::Nu6_3,
+        }])
+    );
+    v6.orchard_actions.clear();
+    v6.orchard_trailer = None;
+    v6.ironwood_actions = Some(vec![deposit]);
+    v6.ironwood_trailer = Some(trailer);
+    assert_eq!(validate_records(&v6, bounds), Ok(()));
+}
+
+#[test]
+fn raw_shielded_paths_match_across_pools_and_skip_malformed_paths() {
+    const OTHER_ACCOUNT: u32 = HARDENED | 1;
+    let mut plan = v6_plan();
+    plan.ironwood_actions = Some(vec![orchard_action_vector()]);
+    plan.ironwood_trailer = Some(orchard_trailer_vector());
+    let bounds = &DeviceBounds::V3_9_4;
+    assert_eq!(validate_records(&plan, bounds), Ok(()));
+
+    let ironwood = &mut plan.ironwood_actions.as_mut().unwrap()[0];
+    ironwood.zip32_derivation.path.0[2] = OTHER_ACCOUNT;
+    assert_eq!(
+        validate_records(&plan, bounds),
+        Err(vec![LimitViolation::ShieldedPathMismatch {
+            section: Section::Ironwood,
+            index: 0,
+        }])
+    );
+
+    plan.orchard_actions[0].zip32_derivation.path.0.clear();
+    assert_eq!(
+        validate_records(&plan, bounds),
+        Err(vec![LimitViolation::NonCompliantPath {
+            section: Section::Orchard,
+            index: 0,
+            reason: "a shielded path must have three ZIP 32 components",
+        }])
+    );
+}
+
+#[test]
+fn raw_trailers_must_match_their_actions_and_cannot_hide_orchard_deposits() {
+    let mut plan = v6_plan();
+    let mut deposit = orchard_action_vector();
+    core::mem::swap(&mut deposit.spend_value, &mut deposit.value);
+    plan.orchard_actions[0] = deposit;
+    plan.ironwood_actions = Some(vec![orchard_action_vector()]);
+    let mut wrong_ironwood_trailer = orchard_trailer_vector();
+    wrong_ironwood_trailer.value_sum = 0;
+    plan.ironwood_trailer = Some(wrong_ironwood_trailer);
+    assert_eq!(
+        validate_records(&plan, &DeviceBounds::V3_9_4),
+        Err(vec![
+            LimitViolation::ShieldedValueSumMismatch {
+                section: Section::Orchard,
+            },
+            LimitViolation::ShieldedValueSumMismatch {
+                section: Section::Ironwood,
+            },
+            LimitViolation::OrchardPoolClosedToDeposits {
+                branch: BranchId::Nu6_3,
+            },
+        ])
+    );
 }
 
 #[test]
@@ -164,11 +540,7 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
         sighash_type: SIGHASH_ALL,
         derivation: transparent_derivation(),
     };
-    let output = || TransparentOutputRecord {
-        value: 40_000,
-        script_pubkey: p2pkh_script(),
-        derivation: None,
-    };
+    let output = || TransparentOutputRecord::new(40_000, p2pkh_script(), None);
     let sections = [
         Section::TransparentInput,
         Section::TransparentOutput,
@@ -179,6 +551,7 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
         ("3.9.2", DeviceBounds::V3_9_2),
         ("3.9.3", DeviceBounds::V3_9_3),
         ("3.9.4", DeviceBounds::V3_9_4),
+        ("3.12.0", DeviceBounds::V3_12_0),
         ("most restrictive", DeviceBounds::MOST_RESTRICTIVE),
         ("most permissive", DeviceBounds::MOST_PERMISSIVE),
     ] {
@@ -250,9 +623,12 @@ fn every_record_bound_is_enforced_on_every_bounds_set() {
 #[test]
 fn the_fallback_bounds_bracket_every_real_set() {
     let real = [
+        DeviceBounds::V3_6_0,
         DeviceBounds::V3_9_2,
         DeviceBounds::V3_9_3,
         DeviceBounds::V3_9_4,
+        DeviceBounds::NU7,
+        DeviceBounds::V3_12_0,
     ];
     let most = DeviceBounds::MOST_PERMISSIVE;
     let strictest = DeviceBounds::MOST_RESTRICTIVE;
@@ -281,13 +657,28 @@ fn the_fallback_bounds_bracket_every_real_set() {
         strictest.hashed_memo_review(),
         real.iter().all(DeviceBounds::hashed_memo_review)
     );
-    // Likewise a branch: NU7 is known to no real app, so to neither set.
-    assert_eq!(most.nu7_branch(), real.iter().any(DeviceBounds::nu7_branch));
-    assert_eq!(
-        strictest.nu7_branch(),
-        real.iter().all(DeviceBounds::nu7_branch)
-    );
-    assert!(!most.nu7_branch());
+    for branch in [
+        BranchId::Sprout,
+        BranchId::Overwinter,
+        BranchId::Sapling,
+        BranchId::Blossom,
+        BranchId::Heartwood,
+        BranchId::Canopy,
+        BranchId::Nu5,
+        BranchId::Nu6,
+        BranchId::Nu6_1,
+        BranchId::Nu6_2,
+        BranchId::Nu6_3,
+        BranchId::Nu7,
+        BranchId::Nu8,
+    ] {
+        let accepts =
+            |bounds: &DeviceBounds| bounds.branch_support(branch) == BranchSupport::Accepted;
+        assert_eq!(accepts(&most), real.iter().any(accepts), "{branch:?}");
+        assert_eq!(accepts(&strictest), real.iter().all(accepts), "{branch:?}");
+    }
+    assert!(most.nu7_branch());
+    assert!(!strictest.nu7_branch());
 
     for bounds in [most, strictest].iter().chain(real.iter()) {
         assert_eq!(
@@ -295,10 +686,13 @@ fn the_fallback_bounds_bracket_every_real_set() {
             MAX_DISPLAYED_SHIELDED_OUTPUTS
         );
         assert_eq!(bounds.retained_memo_bytes(), MAX_RETAINED_MEMO_BYTES);
-        // One change output on every known version (`is_change_found`).
-        assert_eq!(bounds.change_outputs(), MAX_CHANGE_OUTPUTS);
     }
     assert_eq!(MAX_CHANGE_OUTPUTS, 1);
+    assert_eq!(strictest.retained_shielded_outputs(), None);
+    assert_eq!(DeviceBounds::V3_9_4.retained_shielded_outputs(), None);
+    assert_eq!(DeviceBounds::NU7.retained_shielded_outputs(), Some(6));
+    assert_eq!(DeviceBounds::V3_12_0.retained_shielded_outputs(), Some(6));
+    assert_eq!(most.retained_shielded_outputs(), Some(6));
     // The budgets are the firmware's, exactly (`src/consts.rs` and
     // `src/parser/pczt.rs` @ `22dc385`).
     assert_eq!(MAX_DISPLAYED_SHIELDED_OUTPUTS, 4);
@@ -331,11 +725,11 @@ fn an_oversized_script_is_rejected() {
 #[test]
 fn a_non_standard_output_script_is_rejected() {
     let mut plan = v5_plan();
-    plan.transparent_outputs.push(TransparentOutputRecord {
-        value: 1,
-        script_pubkey: vec![0x6A, 0x04, 1, 2, 3, 4], // OP_RETURN
-        derivation: None,
-    });
+    plan.transparent_outputs.push(TransparentOutputRecord::new(
+        1,
+        vec![0x6A, 0x04, 1, 2, 3, 4], // OP_RETURN
+        None,
+    ));
     let errs = validate_records(&plan, &DeviceBounds::V3_9_2).unwrap_err();
     assert!(errs
         .iter()
@@ -348,11 +742,8 @@ fn a_non_standard_output_script_is_rejected() {
 #[test]
 fn a_zero_valued_transparent_output_is_rejected() {
     let mut plan = v5_plan();
-    plan.transparent_outputs.push(TransparentOutputRecord {
-        value: 0,
-        script_pubkey: p2pkh_script(),
-        derivation: None,
-    });
+    plan.transparent_outputs
+        .push(TransparentOutputRecord::new(0, p2pkh_script(), None));
     let errs = validate_records(&plan, &DeviceBounds::V3_9_3).unwrap_err();
     assert_eq!(
         errs,
@@ -399,13 +790,13 @@ fn an_input_whose_derivation_does_not_pay_its_script_is_rejected() {
 #[test]
 fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     let mut plan = v5_plan();
-    let mut derivation = transparent_derivation();
+    let mut derivation = transparent_change_derivation();
     derivation.pubkey[1] ^= 0xFF;
-    plan.transparent_outputs.push(TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(derivation),
-    });
+    plan.transparent_outputs.push(TransparentOutputRecord::new(
+        1,
+        p2pkh_script(),
+        Some(derivation),
+    ));
     let errs = validate_records(&plan, &DeviceBounds::V3_9_2).unwrap_err();
     assert_eq!(
         errs,
@@ -419,11 +810,8 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     let mut p2sh = vec![0xA9, 0x14];
     p2sh.extend_from_slice(&[0x33; 20]);
     p2sh.push(0x87);
-    plan.transparent_outputs[0] = TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2sh,
-        derivation: Some(transparent_derivation()),
-    };
+    plan.transparent_outputs[0] =
+        TransparentOutputRecord::new(1, p2sh, Some(transparent_change_derivation()));
     let errs = validate_records(&plan, &DeviceBounds::V3_9_2).unwrap_err();
     assert_eq!(
         errs,
@@ -434,11 +822,8 @@ fn an_output_whose_derivation_does_not_pay_its_script_is_rejected() {
     );
 
     // Consistent, and without a derivation at all, both pass.
-    plan.transparent_outputs[0] = TransparentOutputRecord {
-        value: 1,
-        script_pubkey: p2pkh_script(),
-        derivation: Some(transparent_derivation()),
-    };
+    plan.transparent_outputs[0] =
+        TransparentOutputRecord::new(1, p2pkh_script(), Some(transparent_change_derivation()));
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_2), Ok(()));
     plan.transparent_outputs[0].derivation = None;
     assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_2), Ok(()));
@@ -522,6 +907,7 @@ fn an_unknown_coin_type_is_rejected() {
     for coin_type in [COIN_TYPE_MAINNET, COIN_TYPE_TESTNET] {
         let mut plan = v5_plan();
         plan.header.coin_type = coin_type;
+        plan.orchard_actions[0].zip32_derivation.path.0[1] = coin_type | HARDENED;
         assert_eq!(
             validate_records(&plan, &DeviceBounds::V3_9_2),
             Ok(()),
@@ -604,16 +990,64 @@ fn an_over_long_input_path_is_rejected() {
         "{errs:?}"
     );
 
-    // At the bound, the path is fine.
+    // At the APDU width bound it is still the wrong shape for an input.
     let mut plan = v5_plan();
     let mut input = transparent_input_record();
     input.derivation.path = DerivationPath(vec![0x8000_002C; MAX_PATH_COMPONENTS]);
     plan.transparent_inputs = vec![input];
-    assert!(!validate_records(&plan, &DeviceBounds::V3_9_2)
-        .err()
-        .unwrap_or_default()
+    assert!(matches!(
+        validate_records(&plan, &DeviceBounds::V3_9_2)
+            .unwrap_err()
+            .as_slice(),
+        [LimitViolation::NonCompliantPath {
+            section: Section::TransparentInput,
+            index: 0,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn records_require_the_path_kind_for_each_section() {
+    let mut plan = v6_plan();
+    let transparent = transparent_input_record();
+    let bip44 = transparent.derivation.path.clone();
+    let zip32 = plan.orchard_actions[0].zip32_derivation.path.clone();
+    plan.transparent_inputs.push(transparent);
+    plan.transparent_outputs.push(TransparentOutputRecord::new(
+        plan.transparent_inputs[0].value,
+        p2pkh_script(),
+        Some(transparent_change_derivation()),
+    ));
+    plan.ironwood_actions = Some(vec![orchard_action_vector()]);
+    plan.ironwood_trailer = Some(orchard_trailer_vector());
+    assert_eq!(validate_records(&plan, &DeviceBounds::V3_9_4), Ok(()));
+
+    plan.transparent_inputs[0].derivation.path = zip32;
+    plan.transparent_outputs[0].derivation = Some(transparent_derivation());
+    plan.orchard_actions[0].zip32_derivation.path = bip44;
+    plan.ironwood_actions.as_mut().unwrap()[0]
+        .zip32_derivation
+        .path = DerivationPath(vec![]);
+    let violations = validate_records(&plan, &DeviceBounds::V3_9_4).unwrap_err();
+    let sections: Vec<_> = violations
         .iter()
-        .any(|e| matches!(e, LimitViolation::PathTooLong { .. })));
+        .map(|violation| match violation {
+            LimitViolation::NonCompliantPath {
+                section, index: 0, ..
+            } => *section,
+            other => panic!("unexpected violation: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sections,
+        [
+            Section::TransparentInput,
+            Section::TransparentOutput,
+            Section::Orchard,
+            Section::Ironwood,
+        ]
+    );
 }
 
 /// A transaction version the device has no parser for is refused at the
@@ -682,11 +1116,7 @@ fn main_and_test_map_and_regtest_is_refused() {
 /// `P2_PCZT_FINISHED`, after everything has been streamed.
 #[test]
 fn a_negative_fee_is_rejected() {
-    let paying = |value: u64| TransparentOutputRecord {
-        value,
-        script_pubkey: p2pkh_script(),
-        derivation: None,
-    };
+    let paying = |value: u64| TransparentOutputRecord::new(value, p2pkh_script(), None);
     let negative_fee = |errs: &[LimitViolation]| {
         errs.iter()
             .any(|e| matches!(e, LimitViolation::NegativeFee))
@@ -720,6 +1150,8 @@ fn a_negative_fee_is_rejected() {
     // A negative shielded balance — a shielded output paid from transparent
     // inputs — counts against the fee the same way.
     let mut plan = v5_plan();
+    let deposit = &mut plan.orchard_actions[0];
+    core::mem::swap(&mut deposit.spend_value, &mut deposit.value);
     plan.orchard_trailer.as_mut().expect("a trailer").value_sum = -10_000_000;
     plan.transparent_inputs = vec![TransparentInputRecord {
         value: 9_999_999,
