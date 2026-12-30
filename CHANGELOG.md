@@ -208,6 +208,9 @@ and this library adheres to Rust's notion of
   the note commitment of an output with a `user_address`, and returns
   `ApplyError::Signer` when it does not match. A plan already refuses the PCZTs that could fail it,
   so only a PCZT that skipped the plan reaches it.
+- The crate also builds against librustzcash revisions that rename
+  `zcash_address::unified::Receiver::PqP2sh`. A `user_address` with a receiver
+  the extension cannot carry still leaves the extension off.
 
 ### Fixed
 - `session::LedgerSignSession::pending_user_action` now returns `None` once the session has ended

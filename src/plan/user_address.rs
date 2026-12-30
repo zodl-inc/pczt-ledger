@@ -198,7 +198,7 @@ pub(crate) fn user_address_receivers(
             Receiver::Orchard(bytes) => UserAddressReceiver::Orchard(bytes),
             // Neither a post-quantum P2SH receiver nor an unknown one is a
             // receiver the extension can carry.
-            Receiver::PqP2sh(_) | Receiver::Unknown { .. } => return Ok(None),
+            _ => return Ok(None),
         });
     }
     others.sort_by_key(UserAddressReceiver::typecode);
