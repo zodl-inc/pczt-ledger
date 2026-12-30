@@ -5,7 +5,7 @@ use alloc::{
 };
 
 use zcash_address::{
-    unified::{self, Encoding, MetadataItem, Receiver, Revision, Uitem},
+    unified::{self, Container, Encoding, MetadataItem, Receiver, Revision, Uitem},
     ToAddress, ZcashAddress,
 };
 use zcash_protocol::consensus::NetworkType;
@@ -30,6 +30,11 @@ const P2PKH: [u8; UA_TRANSPARENT_RECEIVER_LEN] = [0x11; UA_TRANSPARENT_RECEIVER_
 const UNKNOWN_TYPECODE: u32 = 0x1f;
 /// An expiry height for a metadata item.
 const EXPIRY_HEIGHT: u32 = 1_000_000;
+/// A Revision 0 testnet address holding [`PAID_ORCHARD`] and a post-quantum
+/// P2SH receiver (typecode `0x04`, scheme `0x01`, commitment `0x22` repeated).
+/// It is written out because `zcash_address` decodes such an address but
+/// refuses to build one.
+const R0_WITH_POST_QUANTUM: &str = "utest1sqe6xu0ff89787x7dxngejkzu47wxrqdpyfr7p5wt6ha4j23dxh52gghh5sjkd0mcvd3fzw3zpmr9p8slfc6ngazhmuceqnnlmqwrutktjwx8exq35nxtplxyxx7yxglzavusl303e4244uvptevjxn5sgl923d6";
 
 fn unified(revision: Revision, items: Vec<Uitem<Receiver>>, net: NetworkType) -> String {
     unified::Address::try_from_items(revision, items)
@@ -204,6 +209,23 @@ fn an_address_the_app_cannot_rebuild_gets_no_extension() {
             "{address}"
         );
     }
+}
+
+/// The receiver's variant is not named, since librustzcash revisions name it
+/// differently.
+#[test]
+fn a_post_quantum_receiver_leaves_the_extension_off() {
+    let (_, revision, decoded) = unified::Address::decode(R0_WITH_POST_QUANTUM).expect("decodes");
+    assert_eq!(revision, Revision::R0);
+    let receivers = decoded.items();
+    assert_eq!(receivers.len(), 2);
+    assert!(!receivers
+        .iter()
+        .any(|receiver| matches!(receiver, Receiver::Unknown { .. })));
+    assert_eq!(
+        user_address_receivers(R0_WITH_POST_QUANTUM, &paid_orchard(), NET),
+        Ok(None)
+    );
 }
 
 /// ZIP 374 allows any encoding; a plain address that is the paid one is

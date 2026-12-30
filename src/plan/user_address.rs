@@ -197,7 +197,10 @@ pub(crate) fn user_address_receivers(
             Receiver::Sapling(bytes) => UserAddressReceiver::Sapling(bytes),
             Receiver::Orchard(bytes) => UserAddressReceiver::Orchard(bytes),
             // Neither a post-quantum P2SH receiver nor an unknown one is a
-            // receiver the extension can carry.
+            // receiver the extension can carry, and a type added later
+            // leaves the extension off too. Keep the wildcard and do not name
+            // the post-quantum variant: librustzcash revisions name it
+            // differently, and only a wildcard builds with all of them.
             _ => return Ok(None),
         });
     }
