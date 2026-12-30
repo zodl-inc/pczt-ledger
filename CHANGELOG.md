@@ -137,7 +137,8 @@ and this library adheres to Rust's notion of
   for another network, or does not contain the receiver the output pays is refused
   (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
   displayed, nonzero output that is not declared to another account is sent as the user address
-  output extension, on a shielded output only when the plan is built with the account's viewing
+  output extension, if it encodes back to the entered string (letter case and surrounding
+  whitespace aside), on a shielded output only when the plan is built with the account's viewing
   keys, which rule out change. A declared output carries its declaration first; when it pays an
   external address of the declared account, its user address follows the declaration for an app
   from v3.11.3, and for an older app takes the declaration's place only when a session removes the

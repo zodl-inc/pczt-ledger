@@ -1,4 +1,5 @@
 use alloc::{
+    format,
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -35,6 +36,10 @@ const EXPIRY_HEIGHT: u32 = 1_000_000;
 /// It is written out because `zcash_address` decodes such an address but
 /// refuses to build one.
 const R0_WITH_POST_QUANTUM: &str = "utest1sqe6xu0ff89787x7dxngejkzu47wxrqdpyfr7p5wt6ha4j23dxh52gghh5sjkd0mcvd3fzw3zpmr9p8slfc6ngazhmuceqnnlmqwrutktjwx8exq35nxtplxyxx7yxglzavusl303e4244uvptevjxn5sgl923d6";
+/// A Revision 0 testnet address holding [`PAID_ORCHARD`] and a birthday item
+/// (typecode `0xC0`, height 1,000,000). It is written out since a decoder that
+/// ignores the item cannot encode it again.
+const R0_WITH_BIRTHDAY: &str = "utest12rs58ukhaglz2rflkqrwa03zwk84kyu5xtes6z27a6jjn8fd3yl662r4euhgysjky267ft6h0y93pnr7cj0cfmpqacz38knnezg7vk89h2ns6x9ssl";
 
 fn unified(revision: Revision, items: Vec<Uitem<Receiver>>, net: NetworkType) -> String {
     unified::Address::try_from_items(revision, items)
@@ -226,6 +231,42 @@ fn a_post_quantum_receiver_leaves_the_extension_off() {
         user_address_receivers(R0_WITH_POST_QUANTUM, &paid_orchard(), NET),
         Ok(None)
     );
+}
+
+/// Some librustzcash revisions drop the item while decoding, so the address
+/// shows no metadata; the app would rebuild it without the item.
+#[test]
+fn an_address_with_a_birthday_item_gets_no_extension() {
+    let (_, revision, decoded) = unified::Address::decode(R0_WITH_BIRTHDAY).expect("decodes");
+    assert_eq!(revision, Revision::R0);
+    assert_eq!(decoded.items(), vec![Receiver::Orchard(PAID_ORCHARD)]);
+    assert_eq!(
+        user_address_receivers(R0_WITH_BIRTHDAY, &paid_orchard(), NET),
+        Ok(None)
+    );
+}
+
+/// Neither changes which address was entered.
+#[test]
+fn letter_case_and_surrounding_whitespace_keep_the_extension() {
+    let address = unified(
+        Revision::R0,
+        data(vec![
+            Receiver::Orchard(PAID_ORCHARD),
+            Receiver::Sapling(SAPLING),
+        ]),
+        NET,
+    );
+    let expected = user_address_receivers(&address, &paid_orchard(), NET);
+    assert!(matches!(expected, Ok(Some(_))), "{expected:?}");
+    let upper = address.to_uppercase();
+    for written in [format!(" {address}\n"), format!("\t{upper} "), upper] {
+        assert_eq!(
+            user_address_receivers(&written, &paid_orchard(), NET),
+            expected,
+            "{written:?}"
+        );
+    }
 }
 
 /// ZIP 374 allows any encoding; a plain address that is the paid one is

@@ -10,7 +10,7 @@
 use alloc::{string::String, vec::Vec};
 
 use zcash_address::{
-    unified::{self, Container, Receiver, Revision},
+    unified::{self, Container, Encoding, Receiver, Revision},
     ConversionError, TryFromAddress, ZcashAddress,
 };
 use zcash_protocol::consensus::NetworkType;
@@ -155,7 +155,10 @@ impl TryFromAddress for UserAddressKind {
 /// `Ok(None)` when the address is valid but the app cannot reproduce it: any
 /// encoding but a unified address, a unified address of a revision other than
 /// 0, or one holding a metadata item or a receiver of a type the extension
-/// cannot carry. The device then shows the paid receiver alone.
+/// cannot carry. The same holds for a unified address that does not encode back
+/// to the entered string, letter case and surrounding whitespace aside, since a
+/// decoder may drop an item it ignores. The device then shows the paid receiver
+/// alone.
 ///
 /// # Errors
 ///
@@ -183,6 +186,15 @@ pub(crate) fn user_address_receivers(
     };
 
     if unified.revision() != Revision::R0 || !unified.metadata_items().is_empty() {
+        return Ok(None);
+    }
+    // Some librustzcash revisions drop an ignored item, such as a birthday
+    // height, so an empty list does not show that the address held none.
+    // `ZcashAddress` trims the string before decoding it, hence the trim here.
+    if !unified
+        .encode(&network)
+        .eq_ignore_ascii_case(user_address.trim())
+    {
         return Ok(None);
     }
     let paid_receiver = paid.as_receiver();
