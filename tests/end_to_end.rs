@@ -8393,6 +8393,8 @@ fn responses_are_split_at_the_status_word() {
 mod pairing_flow {
     use super::*;
 
+    use zcash_address::unified::{Container, Receiver};
+
     /// The unified full viewing key a device exports for the fixture account
     /// on `network`, in `revision`: the Orchard item and the P2PKH item,
     /// which is what `GET_VK` returns and what makes the string long enough
@@ -9028,6 +9030,61 @@ mod pairing_flow {
         assert!(exchange.is_failed());
         assert!(!exchange.is_complete());
         assert_eq!(exchange.next_apdu(), None);
+    }
+
+    /// Testnet viewing keys of Revision 0 with an Orchard item of made-up bytes
+    /// and one more item. They are written out since the encoder refuses to
+    /// build the two that the decoder refuses.
+    const UFVK_WITH_POST_QUANTUM: &str = "uviewtest1ut87apea9pa8mn79wylfhulpljaxc79xnf4wxes75gaz23yalknfqdvgcvvx93el7rwxzvsxl7uzkq5tgnwhtrk7r30nl6vkq3xzpn3w6rr2u440hw8pc2rf2974aeckwd8nsfu3e5kq8m2yzq3v3f354vzks3uc5rzlazh33exv73dakcayykwwg47svvacc9y7mgw40eukwj4x38dhse6qvdplakwjf7cpqpm4w2f5hnchm7zsm";
+    /// See [`UFVK_WITH_POST_QUANTUM`]. The birthday item has 4 bytes of data.
+    const UFVK_WITH_BIRTHDAY: &str = "uviewtest1gs7fcvvwhkkeyhrgavag0v23q6ldduc5rrcj2947c77lggdsqksyvfnu7025eua79p2lu7nt8f3nfkde4vk7ct72pz6gcvzul2al96v3pjqle6tmvdnl242pvn6gxwy0dsjvw8fc9rttnnqasxx8rcrvnxh0skkru2da79c9pmcza20lllp5c6d4fetxr7he23dgrn";
+    /// See [`UFVK_WITH_POST_QUANTUM`]. The birthday item has 2 bytes of data.
+    const UFVK_WITH_SHORT_BIRTHDAY: &str = "uviewtest1m23dxk4pvn0xwf8dy6r9sfpdtu6sg6eaxec7r6l5xq7790w7f8spavm7gv73wxuewxftsrgmwejyf50xmktjd9gyy4hcd2wwungthz4mes2rz2qarxu58me6e9m2v08r4zqqx3afq7yfeslxvxgmklcl2ss0wamxcewkwmpqhn6v65znhwj3sakfrnld6nk3zxj";
+    /// Testnet addresses of Revision 0 with an Orchard receiver of made-up
+    /// bytes, and a post-quantum receiver or a birthday item beside it.
+    const ADDRESS_WITH_POST_QUANTUM: &str = "utest1r5zj3yy6pdd6hjmgraslh2weqngkgd3w7fl3j9sw5mz9dk5p976rvf807fdz7m8yvqq2dxwmc2kf6sm83zjq79paqw8tk4yjygax82dcs4x0wg7wdppj4lpu3fezdd89js56uxm3n32lqqln9m2xxls96qnzf5z2";
+    /// See [`ADDRESS_WITH_POST_QUANTUM`].
+    const ADDRESS_WITH_BIRTHDAY: &str = "utest1lq57x2qqxj0lkkhyn35eqver7lr7vpph3796udrqefqag7gj3zldclqgfhca2zpgn444glwfsttqrq2ezlxf9lyaen0qrhughtaefg7e809q47wh3h";
+
+    /// A Revision 0 viewing key has no post-quantum item, and a birthday item
+    /// holds a height, which is 4 bytes. The decoder's refusal ends the
+    /// exchange, so the wallet never gets such a key.
+    #[test]
+    fn a_viewing_key_export_with_an_item_the_decoder_refuses_fails() {
+        for refused in [UFVK_WITH_POST_QUANTUM, UFVK_WITH_SHORT_BIRTHDAY] {
+            let (result, exchange) = deliver_ufvk(refused);
+            assert!(
+                matches!(result, Err(pairing::PairingError::UnifiedViewingKey(_))),
+                "{result:?}"
+            );
+            assert!(exchange.is_failed());
+            assert!(!exchange.is_complete());
+        }
+
+        let (result, exchange) = deliver_ufvk(UFVK_WITH_BIRTHDAY);
+        assert!(matches!(result, Ok(VkStep::Complete(_))), "{result:?}");
+        assert!(exchange.is_complete());
+    }
+
+    /// What a caller gets of an address reply that holds more than the pinned
+    /// app sends: the post-quantum receiver by its type, and nothing of a
+    /// birthday item.
+    #[test]
+    fn an_address_reply_names_a_post_quantum_receiver_and_drops_a_birthday() {
+        let address =
+            pairing::parse_unified_address(&string_reply(ADDRESS_WITH_POST_QUANTUM), Network::Test)
+                .expect("parses");
+        let receivers = address.items();
+        assert_eq!(receivers.len(), 2);
+        assert!(receivers
+            .iter()
+            .any(|receiver| matches!(receiver, Receiver::Zip273(_))));
+
+        let address =
+            pairing::parse_unified_address(&string_reply(ADDRESS_WITH_BIRTHDAY), Network::Test)
+                .expect("parses");
+        assert!(matches!(address.items().as_slice(), [Receiver::Orchard(_)]));
+        assert!(address.metadata_items().is_empty());
     }
 
     /// A raw Orchard address reply is 43 bytes whose `pk_d` half has to be a

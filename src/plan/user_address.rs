@@ -10,7 +10,7 @@
 use alloc::{string::String, vec::Vec};
 
 use zcash_address::{
-    unified::{self, Container, Receiver, Revision},
+    unified::{self, Container, Encoding, Receiver, Revision},
     ConversionError, TryFromAddress, ZcashAddress,
 };
 use zcash_protocol::consensus::NetworkType;
@@ -155,7 +155,10 @@ impl TryFromAddress for UserAddressKind {
 /// `Ok(None)` when the address is valid but the app cannot reproduce it: any
 /// encoding but a unified address, a unified address of a revision other than
 /// 0, or one holding a metadata item or a receiver of a type the extension
-/// cannot carry. The device then shows the paid receiver alone.
+/// cannot carry. The same holds for a unified address that does not encode back
+/// to the entered string, letter case and surrounding whitespace aside, since a
+/// decoder may drop an item it ignores. The device then shows the paid receiver
+/// alone.
 ///
 /// # Errors
 ///
@@ -185,6 +188,15 @@ pub(crate) fn user_address_receivers(
     if unified.revision() != Revision::R0 || !unified.metadata_items().is_empty() {
         return Ok(None);
     }
+    // The decoder drops an ignored item, such as a birthday height, so an
+    // empty list does not show that the address held none.
+    // `ZcashAddress` trims the string before decoding it, hence the trim here.
+    if !unified
+        .encode(&network)
+        .eq_ignore_ascii_case(user_address.trim())
+    {
+        return Ok(None);
+    }
     let paid_receiver = paid.as_receiver();
     let mut others = Vec::new();
     for receiver in unified.items() {
@@ -196,9 +208,8 @@ pub(crate) fn user_address_receivers(
             Receiver::P2sh(hash) => UserAddressReceiver::P2sh(hash),
             Receiver::Sapling(bytes) => UserAddressReceiver::Sapling(bytes),
             Receiver::Orchard(bytes) => UserAddressReceiver::Orchard(bytes),
-            // Neither a post-quantum P2SH receiver nor an unknown one is a
-            // receiver the extension can carry.
-            Receiver::PqP2sh(_) | Receiver::Unknown { .. } => return Ok(None),
+            // The extension cannot carry a receiver of this type.
+            Receiver::Zip273(_) | Receiver::Unknown { .. } => return Ok(None),
         });
     }
     others.sort_by_key(UserAddressReceiver::typecode);

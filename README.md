@@ -100,7 +100,7 @@ engineering rules.
 
 ## Minimum Supported Rust Version
 
-Rust **1.91** or newer.
+Rust **1.92** or newer.
 
 ## License
 

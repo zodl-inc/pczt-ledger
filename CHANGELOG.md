@@ -58,7 +58,7 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::apply::ApplyError::InvalidPczt`
 
 ### Changed
-- MSRV: 1.88 -> 1.91.
+- MSRV: 1.88 -> 1.92.
 - A zero-valued shielded output the account's external OVK opens, on an app
   that does not review zero-valued outputs (from v3.11.1, and under
   `DeviceBounds::MOST_RESTRICTIVE`), is now refused with
@@ -67,33 +67,46 @@ and this library adheres to Rust's notion of
 - `pczt_ledger::limits::DeviceBounds::nu7_branch() -> bool` is replaced by
   `DeviceBounds::branch_support(BranchId::Nu7) -> BranchSupport`: `true` is
   `BranchSupport::Accepted` and `false` is `BranchSupport::RefusedAtHeader`.
-- Requires `pczt` 0.11, and with it one generation of the librustzcash crates:
-  `pczt` 0.10.0-pre.0 -> 0.11, `zcash_protocol` 0.11.0-pre.0 -> 0.12,
-  `zcash_transparent` 0.11.0-pre.0 -> 0.13, `zcash_address` 0.14.0-pre.0 ->
-  0.15, `zcash_encoding` 0.5 -> 0.6 and `orchard` 0.16 -> 0.17. New
-  dependency: `zcash_keys` 0.18, which now provides the transparent account
-  keys that were in `zcash_transparent::keys`. For the tests,
-  `zcash_primitives` 0.31.0-pre.0 -> 0.32 and `sapling-crypto` 0.9 -> 0.10.
-  `zcash_script` moves to 0.7 through `zcash_transparent`. A consumer must
-  resolve these crates to the same versions as this crate does, or their types
-  do not interconvert. Types from these crates in this
-  crate's API, such as `zcash_protocol::consensus::BranchId` and
+- Requires `pczt` 0.12.0-pre.0, and with it one generation of the librustzcash
+  crates: `pczt` 0.10.0-pre.0 -> 0.12.0-pre.0, `zcash_protocol` 0.11.0-pre.0 ->
+  0.13.0-pre.0, `zcash_transparent` 0.11.0-pre.0 -> 0.13.2, `zcash_address`
+  0.14.0-pre.0 -> 0.16.0-pre.0, `zcash_encoding` 0.5 -> 0.6.1 and `orchard`
+  0.16 -> 0.17. New dependency: `zcash_keys` 0.19.0-pre.0, which now provides
+  the transparent account keys that were in `zcash_transparent::keys`. For the
+  tests, `zcash_primitives` 0.31.0-pre.0 -> 0.33.0-pre.0 and `sapling-crypto`
+  0.9 -> 0.10. `zcash_script` moves to 0.7 through `zcash_transparent`. A
+  consumer must resolve these crates to the same versions as this crate does, or
+  their types do not interconvert. Types from these crates in this crate's API,
+  such as `zcash_protocol::consensus::BranchId` and
   `zcash_address::unified::Address`, are the new versions'. The bytes sent to
   the device are unchanged, but what the pairing parsers accept from the device
-  changes; see the next three bullets.
+  changes; see the next four bullets and the one on Bech32m padding bits.
 - A post-quantum P2SH receiver (typecode `0x04`) in a Revision 0 unified address
-  now comes back from `pairing::parse_unified_address` as `Receiver::PqP2sh`
+  now comes back from `pairing::parse_unified_address` as `Receiver::Zip273`
   instead of `Receiver::Unknown`. Such an address is now refused with
   `PairingError::UnifiedAddress` when that receiver has the wrong length, has no
   Orchard receiver beside it, or sits beside a P2PKH, P2SH or Sapling receiver.
-  The pinned app produces none of these. Revision 2 addresses and keys are still
-  refused with `PairingError::UnsupportedUnifiedRevision`.
+  A `pairing::VkExchange` export of a Revision 0 unified full viewing key with
+  an item of that typecode is now refused with
+  `PairingError::UnifiedViewingKey`. The pinned app produces none of these.
+  Revision 2 addresses and keys are still refused with
+  `PairingError::UnsupportedUnifiedRevision`.
+- A Revision 0 unified address or unified full viewing key that holds only
+  transparent and unknown items is now refused, with
+  `PairingError::UnifiedAddress` or `PairingError::UnifiedViewingKey`. An item
+  of an unknown typecode counted as a shielded one before. The pinned app sends
+  neither.
 - An all-uppercase reply now decodes: `pairing::parse_unified_address` returns
   an all-uppercase unified address, and a `pairing::VkExchange` export accepts
   an all-uppercase unified full viewing key and hands it back in uppercase, as
   the device sent it. Both were refused before, with
   `PairingError::UnifiedAddress` and `PairingError::UnifiedViewingKey`. The
   pinned app sends lowercase.
+- A birthday height item (typecode `0xC0`) is no longer part of the address
+  `pairing::parse_unified_address` returns, where it was an unknown metadata
+  item, and a `pairing::VkExchange` export whose unified full viewing key holds
+  such an item with other than 4 bytes of data is now refused with
+  `PairingError::UnifiedViewingKey`.
 - The firmware pin moves from `LedgerHQ/app-zcash` v3.9.4 to v3.12.0. `DeviceBounds::for_caps`
   now returns `V3_10_0` for v3.10.0 and v3.11.0, `V3_11_1` for v3.11.1 and v3.11.2, `V3_11_3` for
   v3.11.3, and `V3_12_0` for v3.12.0, where it returned `None` before; v3.9.5, v3.10.1 and anything above
@@ -135,9 +148,11 @@ and this library adheres to Rust's notion of
   the app accepts at most `max` across all pools and refuses the next one mid-stream.
 - An output's ZIP 374 `user_address` is now checked: an address that is not a Zcash address, is
   for another network, or does not contain the receiver the output pays is refused
-  (`PlanError::UserAddressRefused`). A valid Revision 0 unified address of known receivers on a
-  displayed, nonzero output that is not declared to another account is sent as the user address
-  output extension, on a shielded output only when the plan is built with the account's viewing
+  (`PlanError::UserAddressRefused`). A valid Revision 0 unified address, with no receiver but
+  P2PKH, P2SH, Sapling and Orchard ones, on a displayed, nonzero output that is not declared to
+  another account is sent as the user address
+  output extension, if it encodes back to the entered string (letter case and surrounding
+  whitespace aside), on a shielded output only when the plan is built with the account's viewing
   keys, which rule out change. A declared output carries its declaration first; when it pays an
   external address of the declared account, its user address follows the declaration for an app
   from v3.11.3, and for an older app takes the declaration's place only when a session removes the
