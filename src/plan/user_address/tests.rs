@@ -216,25 +216,23 @@ fn an_address_the_app_cannot_rebuild_gets_no_extension() {
     }
 }
 
-/// The receiver's variant is not named, since librustzcash revisions name it
-/// differently.
 #[test]
 fn a_post_quantum_receiver_leaves_the_extension_off() {
     let (_, revision, decoded) = unified::Address::decode(R0_WITH_POST_QUANTUM).expect("decodes");
     assert_eq!(revision, Revision::R0);
     let receivers = decoded.items();
     assert_eq!(receivers.len(), 2);
-    assert!(!receivers
+    assert!(receivers
         .iter()
-        .any(|receiver| matches!(receiver, Receiver::Unknown { .. })));
+        .any(|receiver| matches!(receiver, Receiver::Zip273(_))));
     assert_eq!(
         user_address_receivers(R0_WITH_POST_QUANTUM, &paid_orchard(), NET),
         Ok(None)
     );
 }
 
-/// Some librustzcash revisions drop the item while decoding, so the address
-/// shows no metadata; the app would rebuild it without the item.
+/// The decoder drops the item, so the address shows no metadata; the app would
+/// rebuild it without the item.
 #[test]
 fn an_address_with_a_birthday_item_gets_no_extension() {
     let (_, revision, decoded) = unified::Address::decode(R0_WITH_BIRTHDAY).expect("decodes");

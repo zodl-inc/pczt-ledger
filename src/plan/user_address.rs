@@ -188,8 +188,8 @@ pub(crate) fn user_address_receivers(
     if unified.revision() != Revision::R0 || !unified.metadata_items().is_empty() {
         return Ok(None);
     }
-    // Some librustzcash revisions drop an ignored item, such as a birthday
-    // height, so an empty list does not show that the address held none.
+    // The decoder drops an ignored item, such as a birthday height, so an
+    // empty list does not show that the address held none.
     // `ZcashAddress` trims the string before decoding it, hence the trim here.
     if !unified
         .encode(&network)
@@ -208,12 +208,8 @@ pub(crate) fn user_address_receivers(
             Receiver::P2sh(hash) => UserAddressReceiver::P2sh(hash),
             Receiver::Sapling(bytes) => UserAddressReceiver::Sapling(bytes),
             Receiver::Orchard(bytes) => UserAddressReceiver::Orchard(bytes),
-            // Neither a post-quantum P2SH receiver nor an unknown one is a
-            // receiver the extension can carry, and a type added later
-            // leaves the extension off too. Keep the wildcard and do not name
-            // the post-quantum variant: librustzcash revisions name it
-            // differently, and only a wildcard builds with all of them.
-            _ => return Ok(None),
+            // The extension cannot carry a receiver of this type.
+            Receiver::Zip273(_) | Receiver::Unknown { .. } => return Ok(None),
         });
     }
     others.sort_by_key(UserAddressReceiver::typecode);
