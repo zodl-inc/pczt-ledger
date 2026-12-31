@@ -8393,6 +8393,8 @@ fn responses_are_split_at_the_status_word() {
 mod pairing_flow {
     use super::*;
 
+    use zcash_address::unified::{Container, Receiver};
+
     /// The unified full viewing key a device exports for the fixture account
     /// on `network`, in `revision`: the Orchard item and the P2PKH item,
     /// which is what `GET_VK` returns and what makes the string long enough
@@ -9069,8 +9071,6 @@ mod pairing_flow {
     /// birthday item.
     #[test]
     fn an_address_reply_names_a_post_quantum_receiver_and_drops_a_birthday() {
-        use zcash_address::unified::{Container, Receiver};
-
         let address =
             pairing::parse_unified_address(&string_reply(ADDRESS_WITH_POST_QUANTUM), Network::Test)
                 .expect("parses");

@@ -1234,6 +1234,9 @@ pub fn unified_address_apdu(
 /// prints the receivers — an address is what the user is about to be shown,
 /// but an embedding that logs replies should know it is there.
 ///
+/// A birthday height item in a reply is not part of the returned address, and
+/// nothing reports it. The pinned app sends none.
+///
 /// # Errors
 ///
 /// [`PairingError::UnifiedAddress`] when the reply is not a unified address,
