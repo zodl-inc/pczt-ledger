@@ -80,7 +80,7 @@ and this library adheres to Rust's notion of
   such as `zcash_protocol::consensus::BranchId` and
   `zcash_address::unified::Address`, are the new versions'. The bytes sent to
   the device are unchanged, but what the pairing parsers accept from the device
-  changes; see the next three bullets and the one on Bech32m padding bits.
+  changes; see the next four bullets and the one on Bech32m padding bits.
 - A post-quantum P2SH receiver (typecode `0x04`) in a Revision 0 unified address
   now comes back from `pairing::parse_unified_address` as `Receiver::Zip273`
   instead of `Receiver::Unknown`. Such an address is now refused with
@@ -91,6 +91,11 @@ and this library adheres to Rust's notion of
   `PairingError::UnifiedViewingKey`. The pinned app produces none of these.
   Revision 2 addresses and keys are still refused with
   `PairingError::UnsupportedUnifiedRevision`.
+- A Revision 0 unified address or unified full viewing key that holds only
+  transparent and unknown items is now refused, with
+  `PairingError::UnifiedAddress` or `PairingError::UnifiedViewingKey`. An item
+  of an unknown typecode counted as a shielded one before. The pinned app sends
+  neither.
 - An all-uppercase reply now decodes: `pairing::parse_unified_address` returns
   an all-uppercase unified address, and a `pairing::VkExchange` export accepts
   an all-uppercase unified full viewing key and hands it back in uppercase, as
